@@ -28,13 +28,17 @@ impl std::fmt::Debug for Vault {
     }
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf {
+        // SAFETY: `byte` is a valid aligned mutable reference into `buf`.
+        unsafe { std::ptr::write_volatile(byte, 0u8) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 impl Drop for Vault {
     fn drop(&mut self) {
-        for byte in &mut self.key {
-            // SAFETY: `byte` is a valid aligned mutable reference into `self.key`.
-            unsafe { std::ptr::write_volatile(byte, 0u8) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        zeroize_bytes(&mut self.key);
     }
 }
 
@@ -49,10 +53,13 @@ impl Vault {
     }
 
     pub fn from_env_or_files(import_dir: Option<&Path>) -> Option<Self> {
-        if let Ok(k) = std::env::var("ENCRYPTION_KEY")
+        if let Ok(mut k) = std::env::var("ENCRYPTION_KEY")
             && !k.is_empty()
         {
-            return Some(Self::new(&k));
+            let vault = Self::new(&k);
+            // SAFETY: Zeroizing ASCII/UTF-8 bytes in place sets every byte to 0x00 (valid UTF-8) before drop.
+            unsafe { zeroize_bytes(k.as_bytes_mut()) };
+            return Some(vault);
         }
 
         if let Some(dir) = import_dir
@@ -65,24 +72,49 @@ impl Vault {
     }
 
     fn read_key_file(path: &Path) -> Option<Self> {
-        let meta = fs::symlink_metadata(path).ok()?;
-        if !meta.file_type().is_file() {
+        use std::io::Read as _;
+
+        const MAX_KEY_FILE_BYTES: usize = 8192;
+
+        let sym_meta = fs::symlink_metadata(path).ok()?;
+        if !sym_meta.file_type().is_file() {
+            return None;
+        }
+        let file = fs::File::open(path).ok()?;
+        let f_meta = file.metadata().ok()?;
+        if !f_meta.file_type().is_file() {
             return None;
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if (sym_meta.dev(), sym_meta.ino()) != (f_meta.dev(), f_meta.ino()) {
+                return None;
+            }
+            if f_meta.permissions().mode() & 0o077 != 0 {
                 return None;
             }
         }
-        let raw = fs::read_to_string(path).ok()?;
-        let trimmed = raw.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(Self::new(trimmed))
+        let mut buf = Vec::with_capacity(128);
+        if file
+            .take((MAX_KEY_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() > MAX_KEY_FILE_BYTES
+        {
+            zeroize_bytes(&mut buf);
+            return None;
         }
+        let vault = std::str::from_utf8(&buf).ok().and_then(|raw| {
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(Self::new(trimmed))
+            }
+        });
+        zeroize_bytes(&mut buf);
+        vault
     }
 
     pub fn encrypt(&self, plaintext: &str) -> Result<Vec<u8>> {
@@ -244,5 +276,29 @@ mod tests {
 
     fn bytes_to_hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_key_file_enforces_0600_and_size_cap() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("tm-vault-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("tm_encryption.key");
+        fs::write(&key_path, "my-secret-vault-key\n").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Vault::read_key_file(&key_path).is_none());
+
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let loaded = Vault::read_key_file(&key_path).expect("0600 key file should load");
+        let blob = loaded.encrypt("hello").unwrap();
+        assert_eq!(Vault::new("my-secret-vault-key").decrypt(&blob).unwrap(), "hello");
+
+        fs::write(&key_path, "x".repeat(9000)).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Vault::read_key_file(&key_path).is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

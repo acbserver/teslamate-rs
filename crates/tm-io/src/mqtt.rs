@@ -613,6 +613,19 @@ pub fn spawn_mqtt_client(
     spawn_mqtt_client_with_units(cfg, car_ids, summary_rx, cmd_tx, shutdown_rx, status, None)
 }
 
+fn discovery_fingerprint(summary: &VehicleSummary) -> u64 {
+    let mut h = FxHasher::default();
+    summary.display_name.hash(&mut h);
+    summary.model.hash(&mut h);
+    summary.trim_badging.hash(&mut h);
+    summary.exterior_color.hash(&mut h);
+    summary.wheel_type.hash(&mut h);
+    summary.spoiler_type.hash(&mut h);
+    summary.version.hash(&mut h);
+    summary.vin.hash(&mut h);
+    h.finish()
+}
+
 pub fn spawn_mqtt_client_with_units(
     mut cfg: MqttConfig,
     car_ids: Vec<i16>,
@@ -654,7 +667,7 @@ pub fn spawn_mqtt_client_with_units(
         let mut discovery_dirty = DirtyTracker::default();
         let mut legacy_cleared: FxHashSet<i16> = FxHashSet::default();
         let mut last_summaries: FxHashMap<i16, VehicleSummary> = FxHashMap::default();
-        let mut discovery_keys: FxHashMap<i16, Vec<Option<String>>> = FxHashMap::default();
+        let mut discovery_keys: FxHashMap<i16, u64> = FxHashMap::default();
         let mut offline_buf: VecDeque<OutgoingMessage> = VecDeque::new();
         let mut connected = false;
         let sub_topic = build_command_subscription(cfg.namespace.as_deref());
@@ -711,6 +724,7 @@ pub fn spawn_mqtt_client_with_units(
                                             status.mark_published();
                                         }
                                     }
+                                    discovery_keys.insert(summary.car_id, discovery_fingerprint(summary));
                                 }
                                 if connected && !offline_buf.is_empty() {
                                     drain_offline(&client, &mut offline_buf, &status, 16);
@@ -753,6 +767,7 @@ pub fn spawn_mqtt_client_with_units(
                                             status.mark_published();
                                         }
                                     }
+                                    discovery_keys.insert(summary.car_id, discovery_fingerprint(summary));
                                 }
                             }
                             for summary in last_summaries.values() {
@@ -821,17 +836,8 @@ pub fn spawn_mqtt_client_with_units(
                                 }
                             }
                         }
-                        let fp = vec![
-                            summary.display_name.clone(),
-                            summary.model.clone(),
-                            summary.trim_badging.clone(),
-                            summary.exterior_color.clone(),
-                            summary.wheel_type.clone(),
-                            summary.spoiler_type.clone(),
-                            summary.version.clone(),
-                            Some(summary.vin.clone()),
-                        ];
-                        if discovery_keys.get(&summary.car_id) != Some(&fp) {
+                        let fp = discovery_fingerprint(&summary);
+                        if discovery_keys.get(&summary.car_id).copied() != Some(fp) {
                             let (topic, payload) = build_device_discovery_message(&cfg, &summary);
                             if discovery_dirty.should_publish(&topic, &payload, false) {
                                 let msg = OutgoingMessage {
@@ -847,7 +853,6 @@ pub fn spawn_mqtt_client_with_units(
                             discovery_keys.insert(summary.car_id, fp);
                         }
                     }
-                    last_summaries.insert(summary.car_id, summary.clone());
 
                     let msgs = summary_to_messages(
                         &summary,
@@ -855,6 +860,7 @@ pub fn spawn_mqtt_client_with_units(
                         cfg.default_geofence.as_deref(),
                         &mut dirty,
                     );
+                    last_summaries.insert(summary.car_id, summary);
                     for msg in msgs {
                         if publish_or_queue(&client, &mut offline_buf, connected, msg) {
                             status.mark_published();
@@ -1112,5 +1118,22 @@ mod tests {
             parse_command_topic(None, "teslamate/cars/notanint/command/logging", b"suspend"),
             None
         );
+    }
+
+    #[test]
+    fn discovery_fingerprint_tracks_device_metadata_without_false_collisions() {
+        let mut s = VehicleSummary {
+            car_id: 1,
+            vin: "5YJ3E1EA7MF000001".to_owned(),
+            display_name: Some("Model 3".to_owned()),
+            version: Some("2026.26.1".to_owned()),
+            speed: Some(60),
+            ..Default::default()
+        };
+        let fp0 = discovery_fingerprint(&s);
+        s.speed = Some(100);
+        assert_eq!(discovery_fingerprint(&s), fp0);
+        s.version = Some("2026.26.2".to_owned());
+        assert_ne!(discovery_fingerprint(&s), fp0);
     }
 }

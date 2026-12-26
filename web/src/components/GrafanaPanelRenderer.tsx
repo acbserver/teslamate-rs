@@ -1,5 +1,5 @@
 import { memo } from 'preact/compat';
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import {
   applyGrafanaTransformations,
   applyValueMappings,
@@ -13,6 +13,7 @@ import {
   translatePanelDescription,
 } from '../lib/i18n';
 import { useThemeColors } from '../lib/themeStore';
+import { useIsMobileViewport } from '../lib/useViewport';
 import { LazyEChart } from './LazyEChart';
 import { StateTimelinePanel } from './GrafanaWidgets';
 import { GeomapPanel } from './grafana/GeomapPanel';
@@ -33,21 +34,6 @@ import {
   trimTrailingComma,
 } from './grafana/utils';
 import { XyChartPanel } from './grafana/XyChartPanel';
-
-function useIsMobileViewport(): boolean {
-  const [isMobile, setIsMobile] = useState(
-    () => typeof window !== 'undefined' && window.innerWidth <= 768
-  );
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return;
-    const mq = window.matchMedia('(max-width: 768px)');
-    const sync = () => setIsMobile(mq.matches);
-    sync();
-    mq.addEventListener?.('change', sync);
-    return () => mq.removeEventListener?.('change', sync);
-  }, []);
-  return isMobile;
-}
 
 export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
   panel,
@@ -128,6 +114,44 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
     [panel, table.columns, vars, varTexts, dynamicConfig, isLight]
   );
 
+  const pieComputed = useMemo(() => {
+    if (panel.panel_type !== 'piechart') return null;
+    const strIdx = table.columns.findIndex((c) => c.kind === 'string');
+    const numIdx = table.columns.findIndex((c) => c.kind === 'number');
+    let pieData: { name: string; value: number; itemStyle?: { color: string } }[] = [];
+    if (table.rows.length === 1 && table.columns.filter((c) => c.kind === 'number').length > 1) {
+      pieData = table.columns
+        .map((c, ci) => ({
+          name: resolveColLabel(colConfigs[ci], c.name, lang),
+          value: Number(table.rows[0][ci] ?? 0),
+          ...(colConfigs[ci]?.color ? { itemStyle: { color: colConfigs[ci].color! } } : {}),
+        }))
+        .filter((x) => Number.isFinite(x.value));
+    } else {
+      pieData = table.rows
+        .map((r, i) => {
+          const rawSlice = strIdx >= 0 ? String(r[strIdx] ?? `#${i + 1}`) : `#${i + 1}`;
+          const sliceFc = resolveFieldConfig(
+            panel,
+            { name: rawSlice, kind: 'number' },
+            vars,
+            dynamicConfig,
+            varTexts,
+            isLight
+          );
+          return {
+            name: trimTrailingComma(translateGrafanaLabel(lang, rawSlice)),
+            value: Number(r[numIdx >= 0 ? numIdx : 0] ?? 0),
+            ...(sliceFc.color ? { itemStyle: { color: sliceFc.color } } : {}),
+          };
+        })
+        .filter((x) => Number.isFinite(x.value));
+    }
+    const pieFc = numIdx >= 0 ? colConfigs[numIdx] : colConfigs[0];
+    const pieTotal = pieData.reduce((s, d) => s + (d.value > 0 ? d.value : 0), 0);
+    return { pieData, pieFc, pieTotal };
+  }, [panel, table, colConfigs, lang, vars, dynamicConfig, varTexts, isLight]);
+
   const rawTitle = replaceTitleVars(panel.title || '', vars, varTexts);
   const titleKey = panel.panel_type === 'table' && rawTitle.trim() === 'Drive' ? 'Drives' : rawTitle;
   const title = translateGrafanaLabel(lang, titleKey);
@@ -165,7 +189,7 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
   } ${isNarrow ? 'is-narrow' : ''} ${isUltraNarrow ? 'is-ultra-narrow' : ''}`;
   const popoverAlignLeft = (panel.grid_pos?.x ?? 0) < 12;
   const chartPalette = theme.palette?.length ? theme.palette : PALETTE;
-  const toggleInfo = () => setInfoOpen((v) => !v);
+  const toggleInfo = useCallback(() => setInfoOpen((v) => !v), []);
 
   if (panel.panel_type === 'text') {
     const content = String(panel.options?.content || '');
@@ -357,39 +381,8 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
     );
   }
 
-  if (panel.panel_type === 'piechart') {
-    const strIdx = table.columns.findIndex((c) => c.kind === 'string');
-    const numIdx = table.columns.findIndex((c) => c.kind === 'number');
-    let pieData: { name: string; value: number; itemStyle?: { color: string } }[] = [];
-    if (table.rows.length === 1 && table.columns.filter((c) => c.kind === 'number').length > 1) {
-      pieData = table.columns
-        .map((c, ci) => ({
-          name: resolveColLabel(colConfigs[ci], c.name, lang),
-          value: Number(table.rows[0][ci] ?? 0),
-          ...(colConfigs[ci]?.color ? { itemStyle: { color: colConfigs[ci].color! } } : {}),
-        }))
-        .filter((x) => Number.isFinite(x.value));
-    } else {
-      pieData = table.rows
-        .map((r, i) => {
-          const rawSlice = strIdx >= 0 ? String(r[strIdx] ?? `#${i + 1}`) : `#${i + 1}`;
-          const sliceFc = resolveFieldConfig(
-            panel,
-            { name: rawSlice, kind: 'number' },
-            vars,
-            dynamicConfig,
-            varTexts
-          );
-          return {
-            name: trimTrailingComma(translateGrafanaLabel(lang, rawSlice)),
-            value: Number(r[numIdx >= 0 ? numIdx : 0] ?? 0),
-            ...(sliceFc.color ? { itemStyle: { color: sliceFc.color } } : {}),
-          };
-        })
-        .filter((x) => Number.isFinite(x.value));
-    }
-    const pieFc = numIdx >= 0 ? colConfigs[numIdx] : colConfigs[0];
-    const pieTotal = pieData.reduce((s, d) => s + (d.value > 0 ? d.value : 0), 0);
+  if (panel.panel_type === 'piechart' && pieComputed) {
+    const { pieData, pieFc, pieTotal } = pieComputed;
     const pieLegendH = pieData.length > 0 ? Math.min(96, pieData.length * 22 + 12) : 0;
     const rawPieH = Math.max(110, chartHeight - pieLegendH - 8);
     const pieChartH = isMobile ? Math.min(rawPieH, 175) : rawPieH;

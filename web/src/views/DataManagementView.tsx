@@ -57,6 +57,7 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
     run: () => Promise<void>;
   } | null>(null);
   const dlgRef = useRef<HTMLDialogElement>(null);
+  const modalTimerRef = useRef<number | undefined>();
   const reqSeqRef = useRef(0);
 
   async function refreshAll() {
@@ -89,11 +90,36 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
   }, [journeysOpen, JourneysComp]);
 
   useEffect(() => {
+    return () => {
+      if (modalTimerRef.current) clearTimeout(modalTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!backups?.running) return;
-    const t = window.setInterval(() => {
-      dataApi.backups().then(setBackups).catch(() => {});
-    }, 2500);
-    return () => clearInterval(t);
+    let alive = true;
+    let timer: number | undefined;
+    const poll = () => {
+      dataApi
+        .backups()
+        .then((st) => {
+          if (!alive) return;
+          setBackups(st);
+          if (st.running) {
+            timer = window.setTimeout(poll, 2500);
+          }
+        })
+        .catch(() => {
+          if (alive) {
+            timer = window.setTimeout(poll, 2500);
+          }
+        });
+    };
+    timer = window.setTimeout(poll, 2500);
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
   }, [backups?.running]);
 
   function askConfirm(
@@ -104,7 +130,8 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
   ) {
     setConfirmText('');
     setPendingAction({ title, detail, requirePhrase, run });
-    setTimeout(() => dlgRef.current?.showModal(), 0);
+    if (modalTimerRef.current) clearTimeout(modalTimerRef.current);
+    modalTimerRef.current = window.setTimeout(() => dlgRef.current?.showModal(), 0);
   }
 
   async function confirmExecute() {

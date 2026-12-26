@@ -73,7 +73,7 @@ pub fn resolve_pg_dump_bin(override_bin: Option<&str>) -> Option<PathBuf> {
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_env) {
             let cand = dir.join(exe_name);
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(cand);
             }
         }
@@ -103,7 +103,7 @@ pub fn resolve_pg_dump_bin(override_bin: Option<&str>) -> Option<PathBuf> {
     ];
     for candidate in fixed {
         let p = PathBuf::from(candidate);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }
@@ -178,12 +178,14 @@ pub fn create_backup_blocking(
         .ok_or_else(|| "pg_dump executable not found in PATH or standard locations".to_owned())?;
     fs::create_dir_all(dir).map_err(|e| format!("failed to create backup directory: {e}"))?;
 
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
     let mut filename = format!("teslamate-backup-{stamp}.sql.gz");
     if dir.join(&filename).exists() {
         filename = format!("teslamate-backup-{stamp}-{}.sql.gz", Utc::now().timestamp_subsec_millis());
     }
-    let tmp_path = dir.join(format!("{filename}.tmp"));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = dir.join(format!("{filename}.{}.{seq}.tmp", std::process::id()));
     let final_path = dir.join(&filename);
 
     let mut cmd = Command::new(&pg_dump);
@@ -200,10 +202,11 @@ pub fn create_backup_blocking(
         let _ = child.wait();
         return Err("pg_dump stdout unavailable".to_owned());
     };
-    let stderr_thread = child.stderr.take().map(|se| {
+    let stderr_thread = child.stderr.take().map(|mut se| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = se.take(64 * 1024).read_to_end(&mut buf);
+            let _ = (&mut se).take(64 * 1024).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut se, &mut std::io::sink());
             String::from_utf8_lossy(&buf).into_owned()
         })
     });
@@ -466,7 +469,7 @@ fn prune_managed_backups(dir: &Path, retention: usize) -> usize {
     }
     let mut removed = 0usize;
     for old in &managed[retention..] {
-        if fs::remove_file(dir.join(&old.filename)).is_ok() {
+        if delete_backup(dir, &old.filename).is_ok() {
             removed += 1;
         }
     }

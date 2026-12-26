@@ -30,12 +30,47 @@ use crate::backup::{
     resolve_pg_dump_bin, validate_backup_filename, verify_backup_blocking,
 };
 use crate::cloud_backup::{
-    CloudBackupConfigPatch, CloudBackupProgress, CloudSnapshotManifest, MaskedCloudBackupConfig,
-    RemoteStorage, check_snapshot_key, chunk_rel_path_for_ref, decode_chunk_strict,
-    is_valid_chunk_hash, load_config as load_cloud_config, manifest_chunk_ref,
+    CloudBackupConfig, CloudBackupConfigPatch, CloudBackupProgress, CloudSnapshotManifest,
+    MaskedCloudBackupConfig, RemoteStorage, check_snapshot_key, chunk_rel_path_for_ref,
+    decode_chunk_strict, is_valid_chunk_hash, load_config as load_cloud_config, manifest_chunk_ref,
     run_incremental_cloud_backup, save_config as save_cloud_config, sha256_hex, validate_manifest,
+    validate_snapshot_id,
 };
 use crate::web::ApiRes;
+
+struct RunningFlagGuard(Arc<AtomicBool>);
+impl Drop for RunningFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+struct CloudRunGuard {
+    flag: Arc<AtomicBool>,
+    progress: Arc<tokio::sync::RwLock<CloudBackupProgress>>,
+    armed: bool,
+}
+
+impl CloudRunGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.flag.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CloudRunGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::SeqCst);
+        if self.armed
+            && let Ok(mut p) = self.progress.try_write()
+            && p.running
+        {
+            p.running = false;
+            p.phase = "error".to_owned();
+            p.message.get_or_insert_with(|| "Cloud backup task aborted".to_owned());
+        }
+    }
+}
 
 #[derive(Serialize)]
 pub(crate) struct ImportStatusResp {
@@ -56,12 +91,12 @@ pub(crate) async fn build_import_status(state: &AppState) -> ImportStatusResp {
         .import_dir
         .as_ref()
         .map(|p| p.display().to_string());
-    let files = state
-        .config
-        .import_dir
-        .as_deref()
-        .map(list_importable_csv_files)
-        .unwrap_or_default();
+    let files = match state.config.import_dir.clone() {
+        Some(dir) => tokio::task::spawn_blocking(move || list_importable_csv_files(&dir))
+            .await
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let latest_run = get_latest_import_run(&state.pool).await.ok().flatten();
     let completed_set: HashSet<(String, String)> = if let Some(ref r) = latest_run {
         list_completed_import_files(&state.pool, r.id)
@@ -133,12 +168,6 @@ pub(crate) async fn import_run(
         .unwrap_or(0)
         .clamp(-840, 840)
         .saturating_mul(60);
-    struct RunningFlagGuard(Arc<AtomicBool>);
-    impl Drop for RunningFlagGuard {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
-        }
-    }
     let st = Arc::clone(&state);
     tokio::spawn(async move {
         let _running_guard = RunningFlagGuard(Arc::clone(&st.import_running));
@@ -249,7 +278,12 @@ pub(crate) async fn execute_csv_import(
                     Ok(())
                 },
                 |rej| {
-                    let _ = chunk_tx.blocking_send(Err(rej));
+                    if chunk_tx.blocking_send(Err(rej)).is_err() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "import receiver closed",
+                        ));
+                    }
                     Ok(())
                 },
             )
@@ -260,21 +294,26 @@ pub(crate) async fn execute_csv_import(
             Ok(())
         });
 
+        const MAX_RECORDED_REJECTIONS_PER_FILE: usize = 1_000;
+        let mut recorded_rejections = 0usize;
         let mut batcher = PositionBatcher::new_bulk_import(state.pool.clone());
         while let Some(item) = chunk_rx.recv().await {
             match item {
                 Err(rej) => {
                     total_rejected += 1;
-                    let _ = record_import_rejection(
-                        &state.pool,
-                        run.id,
-                        &file_info.filename,
-                        &fp,
-                        rej.row_number as i32,
-                        &rej.reason,
-                        &rej.fields,
-                    )
-                    .await;
+                    if recorded_rejections < MAX_RECORDED_REJECTIONS_PER_FILE {
+                        recorded_rejections += 1;
+                        let _ = record_import_rejection(
+                            &state.pool,
+                            run.id,
+                            &file_info.filename,
+                            &fp,
+                            rej.row_number as i32,
+                            &rej.reason,
+                            &rej.fields,
+                        )
+                        .await;
+                    }
                 }
                 Ok(chunk) => {
                     for (row, precomputed_elev) in chunk {
@@ -411,7 +450,11 @@ pub(crate) async fn backups_create(State(state): State<Arc<AppState>>) -> ApiRes
     let Some(dir) = state.config.backup_dir.clone() else {
         return Err((StatusCode::BAD_REQUEST, "BACKUP_DIR is not configured".to_owned()));
     };
-    if resolve_pg_dump_bin(state.config.pg_dump_bin.as_deref()).is_none() {
+    let pg_bin_check = state.config.pg_dump_bin.clone();
+    let pg_avail = tokio::task::spawn_blocking(move || resolve_pg_dump_bin(pg_bin_check.as_deref()).is_some())
+        .await
+        .unwrap_or(false);
+    if !pg_avail {
         return Err((
             StatusCode::BAD_REQUEST,
             "pg_dump executable not found".to_owned(),
@@ -431,15 +474,9 @@ pub(crate) async fn backups_create(State(state): State<Arc<AppState>>) -> ApiRes
             state.backup_running.store(false, Ordering::SeqCst);
             (StatusCode::BAD_REQUEST, e)
         })?;
-    struct BackupFlagGuard(Arc<AtomicBool>);
-    impl Drop for BackupFlagGuard {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
-        }
-    }
     let st = Arc::clone(&state);
     tokio::spawn(async move {
-        let _running_guard = BackupFlagGuard(Arc::clone(&st.backup_running));
+        let _running_guard = RunningFlagGuard(Arc::clone(&st.backup_running));
         let dir_c = dir.clone();
         let pg_bin = st.config.pg_dump_bin.clone();
         let ret = st.config.backup_retention_count;
@@ -478,11 +515,14 @@ pub(crate) async fn backups_download(
         .ok_or((StatusCode::BAD_REQUEST, "BACKUP_DIR is not configured".to_owned()))?;
     validate_backup_filename(&filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let path = dir.join(&filename);
-    let mut f = crate::backup::open_regular_readonly(&path)
-        .map_err(|_| (StatusCode::NOT_FOUND, "backup file not found".to_owned()))?;
-    let meta = f
-        .metadata()
-        .map_err(|_| (StatusCode::NOT_FOUND, "backup file not found".to_owned()))?;
+    let (mut f, file_len) = tokio::task::spawn_blocking(move || {
+        let f = crate::backup::open_regular_readonly(&path).ok()?;
+        let len = f.metadata().ok()?.len();
+        Some((f, len))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .ok_or_else(|| (StatusCode::NOT_FOUND, "backup file not found".to_owned()))?;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     tokio::task::spawn_blocking(move || {
@@ -515,7 +555,7 @@ pub(crate) async fn backups_download(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, ct)
-        .header(header::CONTENT_LENGTH, meta.len().to_string())
+        .header(header::CONTENT_LENGTH, file_len.to_string())
         .header(header::CONTENT_DISPOSITION, disp)
         .body(Body::from_stream(body_stream))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
@@ -546,9 +586,13 @@ pub(crate) async fn backups_delete(
     let dir = state
         .config
         .backup_dir
-        .as_deref()
+        .clone()
         .ok_or((StatusCode::BAD_REQUEST, "BACKUP_DIR is not configured".to_owned()))?;
-    delete_backup(dir, &filename).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let fname = filename.clone();
+    tokio::task::spawn_blocking(move || delete_backup(&dir, &fname))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     *state.backup_message.write().await = Some(format!("已删除备份 {filename}"));
     Ok(Json(build_backups_status(&state).await))
 }
@@ -557,8 +601,8 @@ pub(crate) async fn backups_delete(
 // Pure-Rust Incremental Cloud Backup Endpoints
 // ============================================================================
 
-pub(crate) fn cloud_cfg_dir(state: &AppState) -> Result<&std::path::Path, (StatusCode, String)> {
-    state.config.backup_dir.as_deref().ok_or_else(|| {
+pub(crate) fn cloud_cfg_dir(state: &AppState) -> Result<std::path::PathBuf, (StatusCode, String)> {
+    state.config.backup_dir.clone().ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
             "BACKUP_DIR is not configured".to_owned(),
@@ -566,12 +610,21 @@ pub(crate) fn cloud_cfg_dir(state: &AppState) -> Result<&std::path::Path, (Statu
     })
 }
 
+async fn load_cloud_config_async(
+    state: &AppState,
+) -> Result<CloudBackupConfig, (StatusCode, String)> {
+    let dir = cloud_cfg_dir(state)?;
+    let vault = state.vault.clone();
+    tokio::task::spawn_blocking(move || load_cloud_config(&dir, vault.as_ref()))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
 pub(crate) async fn cloud_config_get(
     State(state): State<Arc<AppState>>,
 ) -> ApiRes<MaskedCloudBackupConfig> {
-    let dir = cloud_cfg_dir(&state)?;
-    let cfg = load_cloud_config(dir, state.vault.as_ref())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let cfg = load_cloud_config_async(&state).await?;
     Ok(Json(cfg.to_masked()))
 }
 
@@ -579,28 +632,33 @@ pub(crate) async fn cloud_config_put(
     State(state): State<Arc<AppState>>,
     Json(patch): Json<CloudBackupConfigPatch>,
 ) -> ApiRes<MaskedCloudBackupConfig> {
+    let _cfg_guard = state.cloud_config_lock.lock().await;
     let dir = cloud_cfg_dir(&state)?;
-    let cfg_path = dir.join(".cloud_backup_config.enc");
-    let mut cfg = if cfg_path.exists() {
-        load_cloud_config(dir, state.vault.as_ref()).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("refusing to overwrite unreadable existing cloud config: {e}"),
-            )
-        })?
-    } else {
-        load_cloud_config(dir, state.vault.as_ref()).unwrap_or_default()
-    };
-    cfg.apply_patch(patch);
-    save_cloud_config(dir, state.vault.as_ref(), &cfg)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(cfg.to_masked()))
+    let vault = state.vault.clone();
+    let masked = tokio::task::spawn_blocking(move || -> Result<MaskedCloudBackupConfig, (StatusCode, String)> {
+        let cfg_path = dir.join(".cloud_backup_config.enc");
+        let mut cfg = if cfg_path.exists() {
+            load_cloud_config(&dir, vault.as_ref()).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("refusing to overwrite unreadable existing cloud config: {e}"),
+                )
+            })?
+        } else {
+            load_cloud_config(&dir, vault.as_ref()).unwrap_or_default()
+        };
+        cfg.apply_patch(patch);
+        save_cloud_config(&dir, vault.as_ref(), &cfg)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(cfg.to_masked())
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(masked))
 }
 
 pub(crate) async fn connect_cloud(state: &AppState) -> Result<RemoteStorage, (StatusCode, String)> {
-    let dir = cloud_cfg_dir(state)?;
-    let cfg = load_cloud_config(dir, state.vault.as_ref())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let cfg = load_cloud_config_async(state).await?;
     RemoteStorage::connect(state.http.clone(), cfg)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
@@ -620,11 +678,20 @@ pub(crate) async fn cloud_status(State(state): State<Arc<AppState>>) -> Json<Clo
 }
 
 pub(crate) async fn cloud_run(State(state): State<Arc<AppState>>) -> ApiRes<CloudBackupProgress> {
+    if state
+        .cloud_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(Json(state.cloud_progress.read().await.clone()));
+    }
+    let mut run_guard = CloudRunGuard {
+        flag: Arc::clone(&state.cloud_running),
+        progress: Arc::clone(&state.cloud_progress),
+        armed: true,
+    };
     {
         let mut cur = state.cloud_progress.write().await;
-        if cur.running {
-            return Ok(Json(cur.clone()));
-        }
         *cur = CloudBackupProgress {
             running: true,
             phase: "starting".to_owned(),
@@ -632,46 +699,33 @@ pub(crate) async fn cloud_run(State(state): State<Arc<AppState>>) -> ApiRes<Clou
             ..Default::default()
         };
     }
-    let dir = match cloud_cfg_dir(&state) {
-        Ok(d) => d,
-        Err(e) => {
-            let mut p = state.cloud_progress.write().await;
-            p.running = false;
-            p.phase = "error".to_owned();
-            p.message = Some(e.1.clone());
-            return Err(e);
+    let setup_res: Result<(CloudBackupConfig, tm_db::DbConfig, Arc<RemoteStorage>), (StatusCode, String)> = async {
+        let cfg = load_cloud_config_async(&state).await?;
+        let db_cfg = state
+            .config
+            .to_db_config()
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let storage = RemoteStorage::connect(state.http.clone(), cfg.clone())
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        Ok((cfg, db_cfg, Arc::new(storage)))
+    }
+    .await;
+
+    let (cfg, db_cfg, storage) = match setup_res {
+        Ok(triple) => triple,
+        Err((code, msg)) => {
+            {
+                let mut p = state.cloud_progress.write().await;
+                p.running = false;
+                p.phase = "error".to_owned();
+                p.message = Some(msg.clone());
+            }
+            run_guard.disarm();
+            return Err((code, msg));
         }
     };
-    let cfg = match load_cloud_config(dir, state.vault.as_ref()) {
-        Ok(c) => c,
-        Err(e) => {
-            let mut p = state.cloud_progress.write().await;
-            p.running = false;
-            p.phase = "error".to_owned();
-            p.message = Some(e.clone());
-            return Err((StatusCode::BAD_REQUEST, e));
-        }
-    };
-    let db_cfg = match state.config.to_db_config() {
-        Ok(c) => c,
-        Err(e) => {
-            let mut p = state.cloud_progress.write().await;
-            p.running = false;
-            p.phase = "error".to_owned();
-            p.message = Some(e.clone());
-            return Err((StatusCode::BAD_REQUEST, e));
-        }
-    };
-    let storage = match RemoteStorage::connect(state.http.clone(), cfg.clone()).await {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            let mut p = state.cloud_progress.write().await;
-            p.running = false;
-            p.phase = "error".to_owned();
-            p.message = Some(e.clone());
-            return Err((StatusCode::BAD_REQUEST, e));
-        }
-    };
+
     let schema_ver: Option<(i64,)> =
         sqlx::query_as("SELECT COALESCE(MAX(version), 0) FROM public.schema_migrations")
             .fetch_optional(&state.pool)
@@ -684,6 +738,7 @@ pub(crate) async fn cloud_run(State(state): State<Arc<AppState>>) -> ApiRes<Clou
     let prog = Arc::clone(&state.cloud_progress);
 
     tokio::spawn(async move {
+        let mut bg_guard = run_guard;
         if let Err(err) = run_incremental_cloud_backup(
             storage,
             db_cfg,
@@ -700,6 +755,7 @@ pub(crate) async fn cloud_run(State(state): State<Arc<AppState>>) -> ApiRes<Clou
             p.phase = "error".to_owned();
             p.message = Some(format!("Incremental cloud backup failed: {err}"));
         }
+        bg_guard.disarm();
     });
 
     Ok(Json(state.cloud_progress.read().await.clone()))
@@ -742,7 +798,14 @@ pub(crate) async fn cloud_snapshot_download(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Response, (StatusCode, String)> {
-    let st = Arc::new(connect_cloud(&state).await?);
+    validate_snapshot_id(&id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let cfg = load_cloud_config_async(&state).await?;
+    let prefix = cfg.prefix.clone();
+    let st = Arc::new(
+        RemoteStorage::connect(state.http.clone(), cfg)
+            .await
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?,
+    );
     let (snap, gmap) = st
         .get_snapshot_by_id(&id)
         .await
@@ -750,11 +813,6 @@ pub(crate) async fn cloud_snapshot_download(
     validate_manifest(&snap).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let enc_key = state.config.encryption_key.clone().filter(|s| !s.is_empty());
     check_snapshot_key(&snap, enc_key.as_deref()).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-
-    let dir = cloud_cfg_dir(&state)?;
-    let cfg = load_cloud_config(dir, state.vault.as_ref())
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let prefix = cfg.prefix;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     tokio::spawn(async move {
@@ -878,14 +936,23 @@ pub(crate) async fn cloud_snapshot_delete(
 }
 
 pub(crate) async fn cloud_prune(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
+    if state
+        .cloud_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "Another cloud backup or prune operation is already running".to_owned(),
+        ));
+    }
+    let mut prune_guard = CloudRunGuard {
+        flag: Arc::clone(&state.cloud_running),
+        progress: Arc::clone(&state.cloud_progress),
+        armed: true,
+    };
     {
         let mut p = state.cloud_progress.write().await;
-        if p.running {
-            return Err((
-                StatusCode::CONFLICT,
-                "Another cloud backup or prune operation is already running".to_owned(),
-            ));
-        }
         p.running = true;
         p.phase = "pruning".to_owned();
         p.message = Some("Pruning unreferenced cloud chunks…".to_owned());
@@ -913,6 +980,7 @@ pub(crate) async fn cloud_prune(State(state): State<Arc<AppState>>) -> ApiRes<se
             }
         }
     }
+    prune_guard.disarm();
     let (deleted_chunks, kept_chunks) = res?;
     Ok(Json(serde_json::json!({
         "deleted_chunks": deleted_chunks,

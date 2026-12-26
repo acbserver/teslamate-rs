@@ -297,7 +297,10 @@ impl ComponentBuilder {
     }
 
     fn sensor(&mut self, component_id: &str, state_key: &str, name: &str, extra: Value) {
-        let mut map = extra.as_object().cloned().unwrap_or_default();
+        let mut map = match extra {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
         map.insert("state_topic".to_owned(), json!(self.topic(state_key)));
         map.insert("name".to_owned(), json!(name));
         self.insert(component_id, "sensor", map);
@@ -310,7 +313,10 @@ impl ComponentBuilder {
         name: &str,
         extra: Value,
     ) {
-        let mut map = extra.as_object().cloned().unwrap_or_default();
+        let mut map = match extra {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
         map.insert("state_topic".to_owned(), json!(self.topic(state_key)));
         map.insert("name".to_owned(), json!(name));
         map.insert("payload_on".to_owned(), json!("true"));

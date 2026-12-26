@@ -1379,6 +1379,7 @@ pub async fn delete_tokens(pool: &PgPool) -> Result<()> {
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct LatestPosition {
+    pub id: i32,
     pub latitude: Decimal,
     pub longitude: Decimal,
     pub odometer: Option<f64>,
@@ -1390,7 +1391,7 @@ pub struct LatestPosition {
 
 pub async fn get_latest_position(pool: &PgPool, car_id: i16) -> Result<Option<LatestPosition>> {
     let row: Option<LatestPosition> = sqlx::query_as(
-        "SELECT latitude, longitude, odometer, battery_level,
+        "SELECT id::int4 AS id, latitude, longitude, odometer, battery_level,
                 ideal_battery_range_km, rated_battery_range_km, date
          FROM public.positions
          WHERE car_id = $1
@@ -1637,7 +1638,48 @@ pub async fn get_latest_vehicle_snapshot(
 }
 
 /// Derives and persists `cars.efficiency` (kWh/km) from historical charging
-/// processes matching upstream `TeslaMate.Log.recalculate_efficiency/3`.
+fn select_modal_efficiency_factor(ratios: &[Decimal]) -> Option<f64> {
+    use rust_decimal::RoundingStrategy;
+    use rust_decimal::prelude::ToPrimitive;
+    use std::collections::HashMap;
+
+    for (precision, threshold) in [(5u32, 8usize), (4, 5), (3, 3), (2, 2)] {
+        if ratios.len() < threshold {
+            continue;
+        }
+        let mut counts: HashMap<Decimal, usize> = HashMap::with_capacity(ratios.len());
+        let mut best: Option<(Decimal, usize)> = None;
+        for r in ratios {
+            let rounded =
+                r.round_dp_with_strategy(precision, RoundingStrategy::MidpointAwayFromZero);
+            if rounded <= Decimal::ZERO {
+                continue;
+            }
+            let n = {
+                let e = counts.entry(rounded).or_insert(0);
+                *e += 1;
+                *e
+            };
+            let take = match best {
+                None => true,
+                Some((best_val, best_n)) => n > best_n || (n == best_n && rounded > best_val),
+            };
+            if take {
+                best = Some((rounded, n));
+            }
+        }
+        if let Some((factor_dec, n)) = best
+            && n >= threshold
+            && let Some(factor) = factor_dec.to_f64()
+            && factor > 0.0
+        {
+            return Some(factor);
+        }
+    }
+    None
+}
+
+/// processes matching upstream `TeslaMate.Log.recalculate_efficiency/3` in a single DB scan.
 pub async fn recalculate_efficiency(pool: &PgPool, car_id: i16) -> Result<Option<f64>> {
     let settings = get_global_settings(pool).await?;
     let (start_col, end_col) = match settings.preferred_range {
@@ -1645,50 +1687,34 @@ pub async fn recalculate_efficiency(pool: &PgPool, car_id: i16) -> Result<Option
         PreferredRange::Rated => ("start_rated_range_km", "end_rated_range_km"),
     };
 
-    let tiers = [(5i32, 8i64), (4, 5), (3, 3), (2, 2)];
-    for (precision, threshold) in tiers {
-        let sql = format!(
-            "SELECT
-                round(
-                    c.charge_energy_added / NULLIF(c.{end_col} - c.{start_col}, 0),
-                    $2
-                )::float8 AS factor,
-                count(*)::bigint AS n
-             FROM public.charging_processes c
-             WHERE c.car_id = $1
-               AND c.duration_min > 10
-               AND c.end_battery_level <= 95
-               AND c.{end_col} IS NOT NULL
-               AND c.{start_col} IS NOT NULL
-               AND c.{end_col} > c.{start_col}
-               AND c.charge_energy_added > 0.0
-             GROUP BY 1
-             ORDER BY 2 DESC
-             LIMIT 1"
-        );
+    let sql = format!(
+        "SELECT (c.charge_energy_added / NULLIF(c.{end_col} - c.{start_col}, 0))::numeric
+         FROM public.charging_processes c
+         WHERE c.car_id = $1
+           AND c.duration_min > 10
+           AND c.end_battery_level <= 95
+           AND c.{end_col} IS NOT NULL
+           AND c.{start_col} IS NOT NULL
+           AND c.{end_col} > c.{start_col}
+           AND c.charge_energy_added > 0.0"
+    );
+    let ratios: Vec<Decimal> = sqlx::query_scalar(&sql)
+        .bind(car_id)
+        .fetch_all(pool)
+        .await?;
 
-        let row: Option<(Option<f64>, i64)> = sqlx::query_as(&sql)
-            .bind(car_id)
-            .bind(precision)
-            .fetch_optional(pool)
-            .await?;
-
-        if let Some((Some(factor), n)) = row
-            && n >= threshold
-            && factor > 0.0
-        {
-            sqlx::query(
-                "UPDATE public.cars
-                 SET efficiency = $2,
-                     updated_at = NOW() AT TIME ZONE 'UTC'
-                 WHERE id = $1",
-            )
-            .bind(car_id)
-            .bind(factor)
-            .execute(pool)
-            .await?;
-            return Ok(Some(factor));
-        }
+    if let Some(factor) = select_modal_efficiency_factor(&ratios) {
+        sqlx::query(
+            "UPDATE public.cars
+             SET efficiency = $2,
+                 updated_at = NOW() AT TIME ZONE 'UTC'
+             WHERE id = $1",
+        )
+        .bind(car_id)
+        .bind(factor)
+        .execute(pool)
+        .await?;
+        return Ok(Some(factor));
     }
 
     Ok(None)
@@ -2233,5 +2259,25 @@ mod tests {
             set_val.usable_kwh_new,
             Some(Some(Decimal::new(7850, 2)))
         );
+    }
+
+    #[test]
+    fn modal_efficiency_factor_selects_highest_qualifying_precision_tier() {
+        assert_eq!(select_modal_efficiency_factor(&[Decimal::new(15234, 5)]), None);
+
+        // 3 samples identical at 3 decimal places (0.152), distinct at 4-5 decimals -> tier (3, 3)
+        let samples = vec![
+            Decimal::new(15211, 5),
+            Decimal::new(15229, 5),
+            Decimal::new(15244, 5),
+            Decimal::new(16100, 5),
+        ];
+        let f = select_modal_efficiency_factor(&samples).expect("tier (3, 3) match");
+        assert!((f - 0.152).abs() < 1e-9);
+
+        // 8 samples identical at 5 decimal places -> tier (5, 8) takes precedence
+        let tight = vec![Decimal::new(14875, 5); 8];
+        let f5 = select_modal_efficiency_factor(&tight).expect("tier (5, 8) match");
+        assert!((f5 - 0.14875).abs() < 1e-9);
     }
 }

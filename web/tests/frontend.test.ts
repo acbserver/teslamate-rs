@@ -14,6 +14,7 @@ import {
 } from '../src/lib/grafanaTransforms';
 import { selectSeriesIndices, simplifyTrackPolyline } from '../src/lib/downsample';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../src/lib/coords';
+import { isMobileWidth } from '../src/lib/useViewport';
 import {
   mapTimeFromToPresetKey,
   persistTimeRangeSelection,
@@ -425,4 +426,13 @@ test('applyGrafanaTransformations preserves upstream mutations across chained me
     },
   ]);
   assert.equal(grouped.table.rows.length, 2);
+});
+
+test('isMobileWidth classifies mobile breakpoint accurately and rejects non-finite values', () => {
+  assert.equal(isMobileWidth(375), true);
+  assert.equal(isMobileWidth(768), true);
+  assert.equal(isMobileWidth(769), false);
+  assert.equal(isMobileWidth(1440), false);
+  assert.equal(isMobileWidth(Number.NaN), false);
+  assert.equal(isMobileWidth(Number.POSITIVE_INFINITY), false);
 });

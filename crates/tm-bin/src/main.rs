@@ -6,10 +6,13 @@ mod config;
 mod device_auth;
 mod grafana_store;
 mod mcp;
+mod telemetry_convert;
 mod token_manager;
 mod weather;
 mod web;
+mod web_accounts;
 mod web_exports;
+mod web_maintenance;
 mod web_middleware;
 mod web_push;
 mod web_storage;
@@ -205,6 +208,8 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         import_message: Arc::new(RwLock::new(None)),
         backup_running: Arc::new(AtomicBool::new(false)),
         backup_message: Arc::new(RwLock::new(None)),
+        cloud_running: Arc::new(AtomicBool::new(false)),
+        cloud_config_lock: Arc::new(tokio::sync::Mutex::new(())),
         cloud_progress: Arc::new(RwLock::new(CloudBackupProgress::default())),
         grafana: Arc::new(GrafanaStore::load(grafana_dir)),
         feature_prefs: Arc::new(RwLock::new(initial_feature_prefs)),

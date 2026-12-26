@@ -720,18 +720,20 @@ pub fn compile_grafana_sql_with_texts_and_tz(
     let from_ts_sql = format!("TIMESTAMP '{from_naive}'");
     let to_ts_sql = format!("TIMESTAMP '{to_naive}'");
     let interval_str = auto_interval_for_span(from_ms, to_ms);
+    let interval_ms_str = (parse_interval_secs(&interval_str, from_ms, to_ms) * 1000).to_string();
     let tz_str = tz_override
         .and_then(sanitize_iana_tz_syntax)
         .map(str::to_owned)
         .unwrap_or_else(|| format_tz_offset(tz_mins));
 
-    // Step 1: Substitute built-in time/interval tokens first
+    // Step 1: Substitute built-in time/interval tokens first (`$__interval_ms` before `$__interval`)
     let mut s = raw_sql.to_owned();
     s = s
         .replace("${__from:date:seconds}", &from_sec)
         .replace("${__to:date:seconds}", &to_sec)
         .replace("${__from:date:iso}", &quote_sql_literal(&from_iso))
         .replace("${__to:date:iso}", &quote_sql_literal(&to_iso))
+        .replace("$__interval_ms", &interval_ms_str)
         .replace("$__interval", &interval_str)
         .replace("$__timezone", &tz_str)
         .replace("$__unixEpochFrom()", &from_sec)
@@ -775,10 +777,7 @@ pub fn compile_grafana_sql_with_texts_and_tz(
     });
 
     // Step 3: Single-pass template variable substitution (never re-expands substituted values)
-    let allows_multi_car = {
-        let low = s.to_ascii_lowercase();
-        low.contains("in ($car_id)") || low.contains("in (${car_id})")
-    };
+    let allows_multi_car = sql_allows_multi_car(&s);
     let mut prepared: HashMap<String, crate::grafana_security::PreparedVarValues> =
         HashMap::with_capacity(vars.len());
     for (key, val) in vars {
@@ -820,11 +819,10 @@ pub fn compile_grafana_sql_with_texts_and_tz(
     if to_ms.saturating_sub(from_ms) >= 14 * 86_400_000 {
         let sql_lower = s.to_ascii_lowercase();
         let is_geo_query = sql_lower.contains("latitude") && sql_lower.contains("longitude");
-        let geo_iv = match to_ms.saturating_sub(from_ms) / 86_400_000 {
-            0..=1 => "5 seconds",
-            2..=7 => "15 seconds",
-            8..=30 => "30 seconds",
-            _ => "60 seconds",
+        let geo_iv = if to_ms.saturating_sub(from_ms) <= 30 * 86_400_000 {
+            "30 seconds"
+        } else {
+            "60 seconds"
         };
         let auto_iv = format!("'{interval_str}'::interval");
         let pos_iv = if is_geo_query {
@@ -1056,6 +1054,18 @@ pub async fn resolve_dashboard_vars(
     (vars, trusted_raw, list)
 }
 
+fn sql_allows_multi_car(sql: &str) -> bool {
+    let compact: String = sql
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    compact.contains("in($car_id)")
+        || compact.contains("in(${car_id})")
+        || compact.contains("array[$car_id]")
+        || compact.contains("array[${car_id}]")
+}
+
 pub async fn resolve_dashboard_vars_full(
     pool: &PgPool,
     dash: &NormalizedDashboard,
@@ -1068,6 +1078,25 @@ pub async fn resolve_dashboard_vars_full(
     HashSet<String>,
     Vec<GrafanaTemplateVar>,
     Option<String>,
+) {
+    let (vars, texts, trusted, list, err, _tz) =
+        resolve_dashboard_vars_with_tz(pool, dash, req, from_ms, to_ms).await;
+    (vars, texts, trusted, list, err)
+}
+
+async fn resolve_dashboard_vars_with_tz(
+    pool: &PgPool,
+    dash: &NormalizedDashboard,
+    req: &GrafanaQueryRequest,
+    from_ms: i64,
+    to_ms: i64,
+) -> (
+    HashMap<String, String>,
+    HashMap<String, String>,
+    HashSet<String>,
+    Vec<GrafanaTemplateVar>,
+    Option<String>,
+    String,
 ) {
     let settings = get_global_settings(pool).await.ok();
     let tz_mins = req.tz_offset_mins.unwrap_or(0);
@@ -1308,8 +1337,19 @@ pub async fn resolve_dashboard_vars_full(
                     Some(&tz_verified),
                 );
                 if validate_read_only_sql(&compiled).is_ok() {
+                    let sp_ok = sqlx::query("SAVEPOINT tm_var_sp")
+                        .persistent(false)
+                        .execute(&mut **tx)
+                        .await
+                        .is_ok();
                     match execute_on_conn(tx, "var", &compiled, QueryExecMode::TableOrShared).await {
                         Ok(df) => {
+                            if sp_ok {
+                                let _ = sqlx::query("RELEASE SAVEPOINT tm_var_sp")
+                                    .persistent(false)
+                                    .execute(&mut **tx)
+                                    .await;
+                            }
                             let val_col_idx = df
                                 .columns
                                 .iter()
@@ -1350,12 +1390,20 @@ pub async fn resolve_dashboard_vars_full(
                         Err(e) => {
                             pending_unresolved += 1;
                             last_errs.insert(pv.name.clone(), format!("var '${}' query failed: {e}", pv.name));
-                            if let Some(prev_tx) = tx_opt.take() {
-                                let _ = prev_tx.rollback().await;
-                            }
-                            match begin_readonly_tx(pool).await {
-                                Ok(new_tx) => tx_opt = Some(new_tx),
-                                Err(_) => break,
+                            let rolled_back = sp_ok
+                                && sqlx::query("ROLLBACK TO SAVEPOINT tm_var_sp")
+                                    .persistent(false)
+                                    .execute(&mut **tx)
+                                    .await
+                                    .is_ok();
+                            if !rolled_back {
+                                if let Some(prev_tx) = tx_opt.take() {
+                                    let _ = prev_tx.rollback().await;
+                                }
+                                match begin_readonly_tx(pool).await {
+                                    Ok(new_tx) => tx_opt = Some(new_tx),
+                                    Err(_) => break,
+                                }
                             }
                         }
                     }
@@ -1511,7 +1559,14 @@ pub async fn resolve_dashboard_vars_full(
         vars.entry(k.to_owned()).or_insert_with(|| v.to_owned());
     }
 
-    (vars, var_texts, trusted_raw, resolved_list, hidden_var_err)
+    (
+        vars,
+        var_texts,
+        trusted_raw,
+        resolved_list,
+        hidden_var_err,
+        tz_verified,
+    )
 }
 
 fn json_val_to_plain_str(v: &Value) -> String {
@@ -1862,7 +1917,7 @@ async fn execute_on_conn(
     }
 
     let mut col_defs: Vec<ColumnDef> = Vec::new();
-    let mut col_types: Vec<String> = Vec::new();
+    let mut col_kinds: Vec<PgColKind> = Vec::new();
     let mut cols: Vec<Vec<Value>> = Vec::new();
     let mut row_count = 0usize;
     let mut seen = 0usize;
@@ -1870,6 +1925,10 @@ async fn execute_on_conn(
     let mut last_row_taken = true;
     let mut last_skipped_row: Option<sqlx::postgres::PgRow> = None;
     let mut query_err: Option<String> = None;
+    let init_cap = match mode {
+        QueryExecMode::Series | QueryExecMode::Geomap => 256,
+        QueryExecMode::TableOrShared | QueryExecMode::StateTimeline => 64,
+    };
 
     {
         let mut stream = sqlx::query(sql).persistent(false).fetch(&mut *conn);
@@ -1878,28 +1937,20 @@ async fn execute_on_conn(
                 Ok(Some(row)) => {
                     if col_defs.is_empty() {
                         let row_cols = row.columns();
-                        col_types = Vec::with_capacity(row_cols.len());
+                        col_kinds = Vec::with_capacity(row_cols.len());
                         col_defs = row_cols
                             .iter()
                             .map(|col| {
-                                let tname = col.type_info().name();
-                                col_types.push(tname.to_owned());
-                                let kind = match tname {
-                                    "TIMESTAMPTZ" | "TIMESTAMP" => "time",
-                                    "INT2" | "INT4" | "INT8" | "FLOAT4" | "FLOAT8" | "NUMERIC" => {
-                                        "number"
-                                    }
-                                    "BOOL" => "boolean",
-                                    _ => "string",
-                                };
+                                let ck = PgColKind::from_pg_name(col.type_info().name());
+                                col_kinds.push(ck);
                                 ColumnDef {
                                     name: col.name().to_owned(),
-                                    kind: kind.to_owned(),
+                                    kind: ck.column_kind_str().to_owned(),
                                 }
                             })
                             .collect();
                         cols = (0..col_defs.len())
-                            .map(|_| Vec::with_capacity(64))
+                            .map(|_| Vec::with_capacity(init_cap))
                             .collect();
                     }
 
@@ -1907,8 +1958,8 @@ async fn execute_on_conn(
                     match mode {
                         QueryExecMode::TableOrShared => {
                             if row_count < MAX_TABLE_ROWS {
-                                for (c_idx, tname) in col_types.iter().enumerate() {
-                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, tname));
+                                for (c_idx, &ck) in col_kinds.iter().enumerate() {
+                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, ck));
                                 }
                                 row_count += 1;
                             } else {
@@ -1918,8 +1969,8 @@ async fn execute_on_conn(
                         }
                         QueryExecMode::StateTimeline => {
                             if row_count < MAX_STATE_ROWS {
-                                for (c_idx, tname) in col_types.iter().enumerate() {
-                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, tname));
+                                for (c_idx, &ck) in col_kinds.iter().enumerate() {
+                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, ck));
                                 }
                                 row_count += 1;
                             } else {
@@ -1928,8 +1979,8 @@ async fn execute_on_conn(
                             }
                         }
                         QueryExecMode::Series => {
-                            for (c_idx, tname) in col_types.iter().enumerate() {
-                                cols[c_idx].push(decode_pg_cell(&row, c_idx, tname));
+                            for (c_idx, &ck) in col_kinds.iter().enumerate() {
+                                cols[c_idx].push(decode_pg_cell(&row, c_idx, ck));
                             }
                             row_count += 1;
                             if row_count >= MAX_SERIES_ROWS * 2 {
@@ -1951,8 +2002,8 @@ async fn execute_on_conn(
                                     compact_cols_half(&mut cols, &mut row_count);
                                     stride *= 2;
                                 }
-                                for (c_idx, tname) in col_types.iter().enumerate() {
-                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, tname));
+                                for (c_idx, &ck) in col_kinds.iter().enumerate() {
+                                    cols[c_idx].push(decode_pg_cell(&row, c_idx, ck));
                                 }
                                 row_count += 1;
                                 last_row_taken = true;
@@ -1987,10 +2038,10 @@ async fn execute_on_conn(
         && let Some(tail_row) = last_skipped_row
         && !cols.is_empty()
     {
-        let tail_vals: Vec<Value> = col_types
+        let tail_vals: Vec<Value> = col_kinds
             .iter()
             .enumerate()
-            .map(|(c_idx, tname)| decode_pg_cell(&tail_row, c_idx, tname))
+            .map(|(c_idx, &ck)| decode_pg_cell(&tail_row, c_idx, ck))
             .collect();
         if row_count < MAX_GEOMAP_ROWS {
             for (c_idx, val) in tail_vals.into_iter().enumerate() {
@@ -2021,61 +2072,114 @@ async fn execute_on_conn(
     })
 }
 
-fn decode_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, type_name: &str) -> Value {
-    match type_name {
-        "BOOL" => match row.try_get::<Option<bool>, _>(idx) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PgColKind {
+    Bool,
+    Int2,
+    Int4,
+    Int8,
+    Float4,
+    Float8,
+    Numeric,
+    Timestamptz,
+    Timestamp,
+    Date,
+    Json,
+    TextOrOther,
+}
+
+impl PgColKind {
+    fn from_pg_name(tname: &str) -> Self {
+        match tname {
+            "BOOL" => Self::Bool,
+            "INT2" => Self::Int2,
+            "INT4" => Self::Int4,
+            "INT8" => Self::Int8,
+            "FLOAT4" => Self::Float4,
+            "FLOAT8" => Self::Float8,
+            "NUMERIC" => Self::Numeric,
+            "TIMESTAMPTZ" => Self::Timestamptz,
+            "TIMESTAMP" => Self::Timestamp,
+            "DATE" => Self::Date,
+            "JSON" | "JSONB" => Self::Json,
+            _ => Self::TextOrOther,
+        }
+    }
+
+    fn column_kind_str(self) -> &'static str {
+        match self {
+            Self::Timestamptz | Self::Timestamp => "time",
+            Self::Int2 | Self::Int4 | Self::Int8 | Self::Float4 | Self::Float8 | Self::Numeric => {
+                "number"
+            }
+            Self::Bool => "boolean",
+            Self::Date | Self::Json | Self::TextOrOther => "string",
+        }
+    }
+}
+
+fn decode_pg_cell(row: &sqlx::postgres::PgRow, idx: usize, kind: PgColKind) -> Value {
+    match kind {
+        PgColKind::Bool => match row.try_get::<Option<bool>, _>(idx) {
             Ok(Some(b)) => Value::Bool(b),
             _ => Value::Null,
         },
-        "INT2" => match row.try_get::<Option<i16>, _>(idx) {
+        PgColKind::Int2 => match row.try_get::<Option<i16>, _>(idx) {
             Ok(Some(v)) => Value::from(v),
             _ => Value::Null,
         },
-        "INT4" => match row.try_get::<Option<i32>, _>(idx) {
+        PgColKind::Int4 => match row.try_get::<Option<i32>, _>(idx) {
             Ok(Some(v)) => Value::from(v),
             _ => Value::Null,
         },
-        "INT8" => match row.try_get::<Option<i64>, _>(idx) {
+        PgColKind::Int8 => match row.try_get::<Option<i64>, _>(idx) {
             Ok(Some(v)) => Value::from(v),
             _ => Value::Null,
         },
-        "FLOAT4" => match row.try_get::<Option<f32>, _>(idx) {
+        PgColKind::Float4 => match row.try_get::<Option<f32>, _>(idx) {
             Ok(Some(v)) => serde_json::Number::from_f64(v as f64)
                 .map(Value::Number)
                 .unwrap_or(Value::Null),
             _ => Value::Null,
         },
-        "FLOAT8" => match row.try_get::<Option<f64>, _>(idx) {
+        PgColKind::Float8 => match row.try_get::<Option<f64>, _>(idx) {
             Ok(Some(v)) => serde_json::Number::from_f64(v)
                 .map(Value::Number)
                 .unwrap_or(Value::Null),
             _ => Value::Null,
         },
-        "NUMERIC" => match row.try_get::<Option<Decimal>, _>(idx) {
+        PgColKind::Numeric => match row.try_get::<Option<Decimal>, _>(idx) {
             Ok(Some(d)) => d
                 .to_f64()
                 .and_then(serde_json::Number::from_f64)
                 .map(Value::Number)
                 .unwrap_or_else(|| Value::String(d.to_string())),
-            _ => Value::Null,
+            Ok(None) => Value::Null,
+            Err(_) => row
+                .try_get::<Option<f64>, _>(idx)
+                .ok()
+                .flatten()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
         },
-        "TIMESTAMPTZ" => match row.try_get::<Option<DateTime<Utc>>, _>(idx) {
+        PgColKind::Timestamptz => match row.try_get::<Option<DateTime<Utc>>, _>(idx) {
             Ok(Some(dt)) => Value::from(dt.timestamp_millis()),
             _ => Value::Null,
         },
-        "TIMESTAMP" => match row.try_get::<Option<NaiveDateTime>, _>(idx) {
+        PgColKind::Timestamp => match row.try_get::<Option<NaiveDateTime>, _>(idx) {
             Ok(Some(ndt)) => Value::from(ndt.and_utc().timestamp_millis()),
             _ => Value::Null,
         },
-        "DATE" => match row.try_get::<Option<NaiveDate>, _>(idx) {
+        PgColKind::Date => match row.try_get::<Option<NaiveDate>, _>(idx) {
             Ok(Some(d)) => Value::String(d.to_string()),
             _ => Value::Null,
         },
-        "JSON" | "JSONB" => match row.try_get::<Option<Value>, _>(idx) {
+        PgColKind::Json => match row.try_get::<Option<Value>, _>(idx) {
             Ok(Some(v)) => v,
             _ => Value::Null,
         },
-        _ => {
+        PgColKind::TextOrOther => {
             if let Ok(opt) = row.try_get::<Option<String>, _>(idx) {
                 return opt.map(Value::String).unwrap_or(Value::Null);
             }
@@ -2560,12 +2664,34 @@ async fn execute_drive_details_all_fast(
             // Exact parallel queries for short/medium spans (<= 350k rows)
             if want(35) {
                 let q35 = format!(
-                    "SELECT (ROUND((p.speed::double precision * {len_factor}) / 10.0) * 10)::bigint AS \"Speed\", \
-                     count(*)::double precision * 100.0 / NULLIF(SUM(count(*)) OVER (), 0)::double precision AS \"Elapsed\", \
-                     TO_CHAR(((count(*)::double precision * $4::double precision / NULLIF(SUM(count(*)) OVER (), 0)) || ' second')::interval, 'HH24:MI:SS') AS \"Time\" \
-                     FROM positions p WHERE p.car_id = $1 AND p.drive_id IS NOT NULL AND p.date >= $2 AND p.date <= $3 \
-                       AND p.speed IS NOT NULL AND (ROUND((p.speed::double precision * {len_factor}) / 10.0) * 10) > 0 \
-                     GROUP BY 1 ORDER BY 1"
+                    "WITH weighted AS ( \
+                         SELECT \
+                             (ROUND((s.speed::double precision * {len_factor}) / 10.0) * 10)::bigint AS bucket, \
+                             CASE \
+                                 WHEN s.raw_dt IS NULL THEN 1.0 \
+                                 WHEN s.raw_dt <= 0.0 THEN 0.0 \
+                                 WHEN s.raw_dt > 300.0 THEN 300.0 \
+                                 ELSE s.raw_dt \
+                             END AS w_s \
+                         FROM ( \
+                             SELECT \
+                                 p.speed, \
+                                 EXTRACT(EPOCH FROM (LEAD(p.date) OVER (PARTITION BY p.drive_id ORDER BY p.date) - p.date))::double precision AS raw_dt \
+                             FROM positions p \
+                             WHERE p.car_id = $1 AND p.drive_id IS NOT NULL AND p.date >= $2 AND p.date <= $3 \
+                         ) s \
+                         WHERE s.speed IS NOT NULL \
+                     ), agg AS ( \
+                         SELECT bucket, SUM(w_s)::double precision AS w \
+                         FROM weighted \
+                         WHERE bucket > 0 AND w_s > 0.0 \
+                         GROUP BY bucket \
+                     ) \
+                     SELECT \
+                         bucket AS \"Speed\", \
+                         w * 100.0 / NULLIF(SUM(w) OVER (), 0.0) AS \"Elapsed\", \
+                         TO_CHAR((ROUND(w * $4::double precision / NULLIF(SUM(w) OVER (), 0.0)) || ' second')::interval, 'HH24:MI:SS') AS \"Time\" \
+                     FROM agg ORDER BY 1"
                 );
                 let t0 = Instant::now();
                 let res = async {
@@ -2599,8 +2725,8 @@ async fn execute_drive_details_all_fast(
             if want(40) {
                 let q40 = "WITH data AS ( \
                         SELECT p.power, extract(epoch FROM p.date - lag(p.date) OVER (PARTITION BY p.drive_id ORDER BY p.date)) AS seconds \
-                        FROM positions p WHERE p.car_id = $1 AND p.drive_id IS NOT NULL AND p.date >= $2 AND p.date <= $3 AND p.power < 0 \
-                    ) SELECT COALESCE(sum(power * (seconds / 3600.0)) * -1, 0)::float8 FROM data WHERE seconds IS NOT NULL AND seconds > 0 AND seconds < 1.5";
+                        FROM positions p WHERE p.car_id = $1 AND p.drive_id IS NOT NULL AND p.date >= $2 AND p.date <= $3 \
+                    ) SELECT COALESCE(sum(power * (seconds / 3600.0)) * -1, 0)::float8 FROM data WHERE power < 0 AND seconds IS NOT NULL AND seconds > 0 AND seconds < 5.0";
                 let t0 = Instant::now();
                 let res = async {
                     let _permit = global_sql_worker_semaphore(&p4).acquire_owned().await.ok();
@@ -2933,11 +3059,13 @@ async fn execute_projected_range_fast(
     let sql = format!(
         "WITH pos AS ( \
             SELECT date_bin(make_interval(secs => $4), date, TIMESTAMP '1970-01-01 00:00:00') AS b, \
-                sum({rng_col})::float8 AS sum_rng, max({rng_col})::float8 AS max_rng, \
-                sum(battery_level)::float8 AS sum_batt, count(battery_level)::bigint AS cnt_batt, \
-                max(battery_level)::float8 AS max_batt, \
-                sum(coalesce(usable_battery_level, battery_level))::float8 AS sum_u_a, \
-                count(coalesce(usable_battery_level, battery_level))::bigint AS cnt_u_a, \
+                (sum({rng_col}) FILTER (WHERE {rng_col} IS NOT NULL AND battery_level IS NOT NULL))::float8 AS sum_rng, \
+                (max({rng_col}) FILTER (WHERE {rng_col} IS NOT NULL AND battery_level IS NOT NULL))::float8 AS max_rng, \
+                (sum(battery_level) FILTER (WHERE {rng_col} IS NOT NULL AND battery_level IS NOT NULL))::float8 AS sum_batt, \
+                (count(battery_level) FILTER (WHERE {rng_col} IS NOT NULL AND battery_level IS NOT NULL))::bigint AS cnt_batt, \
+                (max(battery_level) FILTER (WHERE {rng_col} IS NOT NULL AND battery_level IS NOT NULL))::float8 AS max_batt, \
+                (sum(coalesce(usable_battery_level, battery_level)) FILTER (WHERE {rng_col} IS NOT NULL AND battery_level IS NOT NULL))::float8 AS sum_u_a, \
+                (count(coalesce(usable_battery_level, battery_level)) FILTER (WHERE {rng_col} IS NOT NULL AND battery_level IS NOT NULL))::bigint AS cnt_u_a, \
                 sum(coalesce(usable_battery_level, battery_level))::float8 AS sum_u_b, \
                 count(coalesce(usable_battery_level, battery_level))::bigint AS cnt_u_b, \
                 sum(odometer)::float8 AS sum_odo, count(odometer)::bigint AS cnt_odo, \
@@ -2947,13 +3075,15 @@ async fn execute_projected_range_fast(
             GROUP BY 1 \
         ), chg AS ( \
             SELECT date_bin(make_interval(secs => $4), c.date, TIMESTAMP '1970-01-01 00:00:00') AS b, \
-                sum(c.{rng_col})::float8 AS sum_rng, max(c.{rng_col})::float8 AS max_rng, \
-                sum(c.battery_level)::float8 AS sum_batt, count(c.battery_level)::bigint AS cnt_batt, \
-                max(c.battery_level)::float8 AS max_batt, \
-                sum(coalesce(c.usable_battery_level, c.battery_level))::float8 AS sum_u_a, \
-                count(coalesce(c.usable_battery_level, c.battery_level))::bigint AS cnt_u_a, \
-                sum(c.battery_level)::float8 AS sum_u_b, \
-                count(c.battery_level)::bigint AS cnt_u_b \
+                (sum(c.{rng_col}) FILTER (WHERE c.{rng_col} IS NOT NULL AND c.battery_level IS NOT NULL))::float8 AS sum_rng, \
+                (max(c.{rng_col}) FILTER (WHERE c.{rng_col} IS NOT NULL AND c.battery_level IS NOT NULL))::float8 AS max_rng, \
+                (sum(c.battery_level) FILTER (WHERE c.{rng_col} IS NOT NULL AND c.battery_level IS NOT NULL))::float8 AS sum_batt, \
+                (count(c.battery_level) FILTER (WHERE c.{rng_col} IS NOT NULL AND c.battery_level IS NOT NULL))::bigint AS cnt_batt, \
+                (max(c.battery_level) FILTER (WHERE c.{rng_col} IS NOT NULL AND c.battery_level IS NOT NULL))::float8 AS max_batt, \
+                (sum(coalesce(c.usable_battery_level, c.battery_level)) FILTER (WHERE c.{rng_col} IS NOT NULL AND c.battery_level IS NOT NULL))::float8 AS sum_u_a, \
+                (count(coalesce(c.usable_battery_level, c.battery_level)) FILTER (WHERE c.{rng_col} IS NOT NULL AND c.battery_level IS NOT NULL))::bigint AS cnt_u_a, \
+                sum(coalesce(c.usable_battery_level, c.battery_level))::float8 AS sum_u_b, \
+                count(coalesce(c.usable_battery_level, c.battery_level))::bigint AS cnt_u_b \
             FROM charges c \
             JOIN charging_processes p ON p.id = c.charging_process_id \
             WHERE p.car_id = $1 AND c.date >= $2 AND c.date <= $3 \
@@ -3105,11 +3235,10 @@ pub async fn query_grafana_dashboard(
 ) -> Result<GrafanaQueryResponse> {
     let t0 = Instant::now();
     let (mut from_ms, mut to_ms) = resolve_time_bounds(req, &norm.time_from);
-    let (mut vars, mut var_texts, trusted_raw, _, hidden_var_err) =
-        resolve_dashboard_vars_full(pool, norm, req, from_ms, to_ms).await;
+    let (mut vars, mut var_texts, trusted_raw, _, hidden_var_err, tz_verified_str) =
+        resolve_dashboard_vars_with_tz(pool, norm, req, from_ms, to_ms).await;
     let tz_mins = req.tz_offset_mins.unwrap_or(0);
-    let tz_verified: Arc<str> =
-        Arc::from(resolve_verified_timezone(pool, req.tz_name.as_deref(), tz_mins).await);
+    let tz_verified: Arc<str> = Arc::from(tz_verified_str);
 
     // Scope internal detail dashboards automatically to the requested record OR latest record in [from_ms, to_ms]
     let mut from_dt = DateTime::<Utc>::from_timestamp_millis(from_ms).map(|dt| dt.naive_utc());
@@ -3993,5 +4122,25 @@ mod tests {
             Some("Invalid'; --"),
         );
         assert!(compiled_fallback.contains("'UTC-08:00'"));
+    }
+
+    #[test]
+    fn compiler_expands_interval_ms_before_interval_and_detects_spaced_multi_car() {
+        let mut vars = HashMap::new();
+        vars.insert("car_id".to_owned(), "1,2,3".to_owned());
+        let compiled = compile_grafana_sql_with_texts_and_tz(
+            "SELECT $__interval_ms AS ms, '$__interval' AS iv FROM drives WHERE car_id IN ( $car_id )",
+            1_700_000_000_000,
+            1_700_086_400_000,
+            0,
+            &vars,
+            &HashMap::new(),
+            &HashSet::new(),
+            Some("UTC"),
+        );
+        assert!(!compiled.contains("_ms"), "compiled SQL still had _ms suffix: {compiled}");
+        assert!(compiled.contains("IN ( 1,2,3 )"), "spaced IN ( $car_id ) should preserve multi-car list: {compiled}");
+        assert_eq!(PgColKind::from_pg_name("NUMERIC").column_kind_str(), "number");
+        assert_eq!(PgColKind::from_pg_name("TIMESTAMPTZ").column_kind_str(), "time");
     }
 }

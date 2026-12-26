@@ -8,8 +8,8 @@ pub use chunking::{
     manifest_chunk_ref, sha256_hex, validate_manifest,
 };
 pub use config::{
-    CloudBackupConfigPatch, CloudBackupProgress, CloudSnapshotManifest, MaskedCloudBackupConfig,
-    load_config, save_config,
+    CloudBackupConfig, CloudBackupConfigPatch, CloudBackupProgress, CloudSnapshotManifest,
+    MaskedCloudBackupConfig, load_config, save_config, validate_snapshot_id,
 };
 pub use runner::run_incremental_cloud_backup;
 pub use storage::RemoteStorage;
@@ -30,7 +30,7 @@ use chunking::{
     encode_chunk, stream_fastcdc_chunks,
 };
 #[cfg(test)]
-use config::{CloudBackupConfig, CloudProvider, snapshot_rel_path};
+use config::{CloudProvider, snapshot_rel_path};
 #[cfg(test)]
 use runner::upload_snapshot_from_rx;
 #[cfg(test)]

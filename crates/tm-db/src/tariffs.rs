@@ -178,6 +178,23 @@ async fn resolve_tz(pool: &PgPool, tz: &str) -> Result<ResolvedTz> {
         .ok_or_else(|| DbError::Config(format!("unknown timezone: {}", tz.trim())))
 }
 
+type OffsetChange = (DateTime<Utc>, i32);
+type OffsetWindow<'a> = (&'a [OffsetChange], DateTime<Utc>, DateTime<Utc>);
+type OwnedOffsetWindow = (Vec<OffsetChange>, DateTime<Utc>, DateTime<Utc>);
+
+fn collapse_offset_rows(rows: Vec<OffsetChange>, min_utc: DateTime<Utc>) -> Vec<OffsetChange> {
+    let mut changes = Vec::new();
+    for (ts, off) in rows {
+        if changes.last().is_none_or(|&(_, prev_off)| prev_off != off) {
+            changes.push((ts, off));
+        }
+    }
+    if changes.is_empty() {
+        changes.push((min_utc, 0));
+    }
+    changes
+}
+
 async fn load_offset_changes<'e, E>(
     exec: E,
     tz: &ResolvedTz,
@@ -190,7 +207,7 @@ where
     match tz {
         ResolvedTz::Fixed(secs) => Ok(vec![(min_utc, *secs)]),
         ResolvedTz::Iana(name) => {
-            // Clamp series window at 60 days so corrupt multi-year open intervals can't explode generate_series.
+            // Clamp single-session window at 60 days so corrupt multi-year open intervals can't explode generate_series.
             let max_clamped = if (max_utc - min_utc) > Duration::days(60) {
                 min_utc + Duration::days(60)
             } else {
@@ -211,16 +228,62 @@ where
             .bind(name)
             .fetch_all(exec)
             .await?;
-            let mut changes = Vec::new();
-            for (ts, off) in rows {
-                if changes.last().is_none_or(|&(_, prev_off)| prev_off != off) {
-                    changes.push((ts, off));
-                }
+            Ok(collapse_offset_rows(rows, min_utc))
+        }
+    }
+}
+
+/// Coarse-to-fine (6h -> 15m around transitions) DST offset table loader for multi-year batch TOU runs.
+async fn load_offset_changes_batch(
+    pool: &PgPool,
+    tz: &ResolvedTz,
+    min_utc: DateTime<Utc>,
+    max_utc: DateTime<Utc>,
+) -> Result<Option<OwnedOffsetWindow>> {
+    let hi = max_utc.max(min_utc);
+    if (hi - min_utc) > Duration::days(366 * 25) {
+        return Ok(None);
+    }
+    match tz {
+        ResolvedTz::Fixed(secs) => Ok(Some((vec![(min_utc, *secs)], min_utc, hi))),
+        ResolvedTz::Iana(name) => {
+            if (hi - min_utc) <= Duration::days(60) {
+                let c = load_offset_changes(pool, tz, min_utc, hi).await?;
+                return Ok(Some((c, min_utc, hi)));
             }
-            if changes.is_empty() {
-                changes.push((min_utc, 0));
-            }
-            Ok(changes)
+            let rows: Vec<(DateTime<Utc>, i32)> = sqlx::query_as(
+                "WITH coarse AS (
+                     SELECT gs AS t,
+                            round(EXTRACT(EPOCH FROM ((gs AT TIME ZONE $3) - (gs AT TIME ZONE 'UTC'))))::int4 AS off_secs
+                     FROM generate_series(
+                         date_trunc('hour', $1::timestamptz) - interval '6 hours',
+                         date_trunc('hour', $2::timestamptz) + interval '6 hours',
+                         interval '6 hours'
+                     ) AS gs
+                 ),
+                 pivots AS (
+                     SELECT t FROM (
+                         SELECT t, off_secs, lag(off_secs) OVER (ORDER BY t) AS prev_off
+                         FROM coarse
+                     ) s
+                     WHERE prev_off IS NULL OR off_secs <> prev_off
+                 )
+                 SELECT DISTINCT ON (gs) gs,
+                        round(EXTRACT(EPOCH FROM ((gs AT TIME ZONE $3) - (gs AT TIME ZONE 'UTC'))))::int4 AS off_secs
+                 FROM pivots p
+                 CROSS JOIN LATERAL generate_series(
+                     p.t - interval '6 hours',
+                     p.t + interval '15 minutes',
+                     interval '15 minutes'
+                 ) AS gs
+                 ORDER BY gs ASC",
+            )
+            .bind(min_utc)
+            .bind(hi)
+            .bind(name)
+            .fetch_all(pool)
+            .await?;
+            Ok(Some((collapse_offset_rows(rows, min_utc), min_utc, hi)))
         }
     }
 }
@@ -530,13 +593,14 @@ pub async fn apply_tou_cost_for_charge(
     charging_process_id: i32,
     tz_offset_secs: i32,
 ) -> Result<Option<f64>> {
-    apply_tou_cost_for_charge_with_rules(
+    let (cost_opt, _) = apply_tou_cost_for_charge_with_ctx(
         pool,
         charging_process_id,
         &ResolvedTz::Fixed(tz_offset_secs),
         None,
     )
-    .await
+    .await?;
+    Ok(cost_opt)
 }
 
 /// Applies Time-of-Use tariff pricing using a configured TZ string (fixed offset or PostgreSQL IANA zone).
@@ -546,27 +610,43 @@ pub async fn apply_tou_cost_for_charge_in_tz(
     tz: &str,
 ) -> Result<Option<f64>> {
     let resolved = resolve_tz(pool, tz).await?;
-    apply_tou_cost_for_charge_with_rules(pool, charging_process_id, &resolved, None).await
+    let (cost_opt, _) = apply_tou_cost_for_charge_with_ctx(pool, charging_process_id, &resolved, None).await?;
+    Ok(cost_opt)
 }
 
-async fn apply_tou_cost_for_charge_with_rules(
+struct TouBatchCtx<'a> {
+    has_tariffs: bool,
+    has_manual: bool,
+    rules: &'a [TariffRule],
+    offset_window: Option<OffsetWindow<'a>>,
+}
+
+async fn apply_tou_cost_for_charge_with_ctx(
     pool: &PgPool,
     charging_process_id: i32,
     tz: &ResolvedTz,
-    preloaded_rules: Option<&[TariffRule]>,
-) -> Result<Option<f64>> {
+    batch_ctx: Option<&TouBatchCtx<'_>>,
+) -> Result<(Option<f64>, bool)> {
     let mut tx = pool.begin().await?;
-    let has_tariffs: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.tm_geofence_tariffs') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
-    if !has_tariffs && preloaded_rules.is_none_or(|r| r.is_empty()) {
-        return Ok(None);
+    let has_tariffs = match batch_ctx {
+        Some(ctx) => ctx.has_tariffs,
+        None => {
+            sqlx::query_scalar("SELECT to_regclass('public.tm_geofence_tariffs') IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await?
+        }
+    };
+    if !has_tariffs && batch_ctx.is_none_or(|c| c.rules.is_empty()) {
+        return Ok((None, false));
     }
-    let has_manual: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.tm_manual_charge_costs') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
+    let has_manual = match batch_ctx {
+        Some(ctx) => ctx.has_manual,
+        None => {
+            sqlx::query_scalar("SELECT to_regclass('public.tm_manual_charge_costs') IS NOT NULL")
+                .fetch_one(&mut *tx)
+                .await?
+        }
+    };
     let cp_sql = if has_manual {
         "SELECT
             cp.geofence_id,
@@ -613,34 +693,34 @@ async fn apply_tou_cost_for_charge_with_rules(
         .await?;
 
     let Some(cp) = cp_row else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let is_completed: bool = cp.try_get("is_completed")?;
     let is_manual_cost: bool = cp.try_get("is_manual_cost")?;
     if !is_completed || is_manual_cost {
-        return Ok(None);
+        return Ok((None, false));
     }
     let Some(geofence_id) = cp.try_get::<Option<i32>, _>("geofence_id")? else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let billing: Option<BillingType> = cp.try_get("billing_type")?;
     if billing == Some(BillingType::PerMinute) {
-        return Ok(None);
+        return Ok((None, false));
     }
 
     let owned_rules;
-    let rules = match preloaded_rules {
-        Some(r) => r,
+    let rules = match batch_ctx {
+        Some(ctx) => ctx.rules,
         None => {
             if !has_tariffs {
-                return Ok(None);
+                return Ok((None, false));
             }
             owned_rules = list_geofence_tariffs_exec(&mut *tx, geofence_id).await?;
             &owned_rules
         }
     };
     if rules.is_empty() {
-        return Ok(None);
+        return Ok((None, false));
     }
 
     let free_sc: bool = cp.try_get("free_supercharging")?;
@@ -657,7 +737,7 @@ async fn apply_tou_cost_for_charge_with_rules(
         .fetch_one(&mut *tx)
         .await?;
         if is_supercharger {
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE public.charging_processes
                  SET cost = 0
                  WHERE id = $1 AND cost IS DISTINCT FROM 0",
@@ -666,7 +746,7 @@ async fn apply_tou_cost_for_charge_with_rules(
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
-            return Ok(Some(0.0));
+            return Ok((Some(0.0), res.rows_affected() > 0));
         }
     }
 
@@ -686,6 +766,7 @@ async fn apply_tou_cost_for_charge_with_rules(
     let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>, f64)> =
         Vec::with_capacity(sample_rows.len().max(1));
     let mut prev_dt: Option<DateTime<Utc>> = None;
+    let mut prev_pwr: Option<f64> = None;
     let mut prev_added: Option<f64> = None;
     let mut first_dt: Option<DateTime<Utc>> = None;
     let mut last_dt: Option<DateTime<Utc>> = None;
@@ -699,7 +780,15 @@ async fn apply_tou_cost_for_charge_with_rules(
         let added: Option<f64> = r.try_get("added_kwh")?;
         if let Some(t0) = prev_dt {
             let dt_h = (dt - t0).num_milliseconds() as f64 / 3_600_000.0;
-            let kwh = if let Some(p) = pwr_kw.filter(|v| *v > 0.0 && dt_h > 0.0 && dt_h < 1.0) {
+            let avg_pwr = match (prev_pwr, pwr_kw) {
+                (Some(p0), Some(p1)) if p0 >= 0.0 && p1 >= 0.0 && (p0 > 0.0 || p1 > 0.0) => {
+                    Some(0.5 * (p0 + p1))
+                }
+                (_, Some(p1)) if p1 > 0.0 => Some(p1),
+                (Some(p0), _) if p0 > 0.0 => Some(p0),
+                _ => None,
+            };
+            let kwh = if let Some(p) = avg_pwr.filter(|_| dt_h > 0.0 && dt_h < 1.0) {
                 p * dt_h
             } else if let (Some(a0), Some(a1)) = (prev_added, added) {
                 (a1 - a0).max(0.0)
@@ -712,6 +801,7 @@ async fn apply_tou_cost_for_charge_with_rules(
             }
         }
         prev_dt = Some(dt);
+        prev_pwr = pwr_kw;
         if added.is_some() {
             prev_added = added;
         }
@@ -750,7 +840,7 @@ async fn apply_tou_cost_for_charge_with_rules(
         .await?;
         let duration_min = cp.try_get::<Option<i16>, _>("duration_min")?.unwrap_or(0);
         if target_kwh <= 0.0 && raw_sum <= 0.0 && duration_min <= 0 {
-            return Ok(None);
+            return Ok((None, false));
         }
         let end_dt = cp_end_dt.unwrap_or(start_dt).max(start_dt);
         first_dt = Some(start_dt);
@@ -764,9 +854,16 @@ async fn apply_tou_cost_for_charge_with_rules(
 
     let (min_utc, max_utc) = match (first_dt, last_dt) {
         (Some(a), Some(b)) => (a, b.max(a)),
-        _ => return Ok(None),
+        _ => return Ok((None, false)),
     };
-    let offset_changes = load_offset_changes(&mut *tx, tz, min_utc, max_utc).await?;
+    let owned_offsets;
+    let offset_changes: &[(DateTime<Utc>, i32)] = match batch_ctx.and_then(|c| c.offset_window) {
+        Some((pre, w_min, w_max)) if min_utc >= w_min && max_utc <= w_max => pre,
+        _ => {
+            owned_offsets = load_offset_changes(&mut *tx, tz, min_utc, max_utc).await?;
+            &owned_offsets
+        }
+    };
 
     let fallback = cp.try_get::<Option<f64>, _>("cost_per_unit")?;
     let session_fee = cp.try_get::<Option<f64>, _>("session_fee")?.unwrap_or(0.0);
@@ -778,14 +875,14 @@ async fn apply_tou_cost_for_charge_with_rules(
     } else {
         0.0
     };
-    let energy_cost = compute_tou_cost_spans(&spans, rules, fallback, &offset_changes);
+    let energy_cost = compute_tou_cost_spans(&spans, rules, fallback, offset_changes);
     let raw_total = energy_cost + effective_fee;
 
     if let Some(dec_val) = Decimal::from_f64(raw_total).map(|d| d.round_dp(2)) {
         let dec = dec_val
             .to_f64()
             .unwrap_or(((raw_total * 100.0).round()) / 100.0);
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE public.charging_processes
              SET cost = $1
              WHERE id = $2 AND cost IS DISTINCT FROM $1",
@@ -795,10 +892,10 @@ async fn apply_tou_cost_for_charge_with_rules(
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        return Ok(Some(dec));
+        return Ok((Some(dec), res.rows_affected() > 0));
     }
     tx.commit().await?;
-    Ok(None)
+    Ok((None, false))
 }
 
 pub async fn recalculate_geofence_tou_costs(
@@ -859,7 +956,7 @@ pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> 
             continue;
         }
         let ids_sql = if has_manual {
-            "SELECT cp.id
+            "SELECT cp.id, (cp.start_date AT TIME ZONE 'UTC'), (cp.end_date AT TIME ZONE 'UTC')
              FROM public.charging_processes cp
              WHERE cp.geofence_id = $1
                AND cp.end_date IS NOT NULL
@@ -870,24 +967,33 @@ pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> 
                )
              ORDER BY cp.id DESC"
         } else {
-            "SELECT cp.id
+            "SELECT cp.id, (cp.start_date AT TIME ZONE 'UTC'), (cp.end_date AT TIME ZONE 'UTC')
              FROM public.charging_processes cp
              WHERE cp.geofence_id = $1
                AND cp.end_date IS NOT NULL
                AND cp.cost IS NULL
              ORDER BY cp.id DESC"
         };
-        let ids: Vec<i32> = sqlx::query_scalar(ids_sql)
+        let rows: Vec<(i32, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(ids_sql)
             .bind(gid)
             .fetch_all(pool)
             .await?;
-        for id in ids {
-            if apply_tou_cost_for_charge_with_rules(pool, id, &resolved, Some(&rules))
-                .await?
-                .is_some()
-            {
-                updated += 1;
-            }
+        if rows.is_empty() {
+            continue;
+        }
+        let b_min = rows.iter().map(|r| r.1).min().unwrap() - Duration::hours(1);
+        let b_max = rows.iter().map(|r| r.2).max().unwrap() + Duration::hours(1);
+        let pre_off = load_offset_changes_batch(pool, &resolved, b_min, b_max).await?;
+        let ctx = TouBatchCtx {
+            has_tariffs: true,
+            has_manual,
+            rules: &rules,
+            offset_window: pre_off.as_ref().map(|(v, lo, hi)| (v.as_slice(), *lo, *hi)),
+        };
+        for (id, _, _) in rows {
+            let (_, changed) =
+                apply_tou_cost_for_charge_with_ctx(pool, id, &resolved, Some(&ctx)).await?;
+            updated += u64::from(changed);
         }
     }
     Ok(updated)
@@ -968,25 +1074,34 @@ async fn recalculate_geofence_tou_costs_with_tz(
     }
 
     let ids_sql = format!(
-        "SELECT cp.id
+        "SELECT cp.id, (cp.start_date AT TIME ZONE 'UTC'), (cp.end_date AT TIME ZONE 'UTC')
          FROM public.charging_processes cp
          WHERE cp.geofence_id = $1
            AND cp.end_date IS NOT NULL{manual_clause}
          ORDER BY cp.id DESC"
     );
-    let ids: Vec<i32> = sqlx::query_scalar(&ids_sql)
+    let rows: Vec<(i32, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(&ids_sql)
         .bind(geofence_id)
         .fetch_all(pool)
         .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let b_min = rows.iter().map(|r| r.1).min().unwrap() - Duration::hours(1);
+    let b_max = rows.iter().map(|r| r.2).max().unwrap() + Duration::hours(1);
+    let pre_off = load_offset_changes_batch(pool, tz, b_min, b_max).await?;
+    let ctx = TouBatchCtx {
+        has_tariffs: true,
+        has_manual,
+        rules: &rules,
+        offset_window: pre_off.as_ref().map(|(v, lo, hi)| (v.as_slice(), *lo, *hi)),
+    };
 
     let mut updated = 0u64;
-    for id in ids {
-        if apply_tou_cost_for_charge_with_rules(pool, id, tz, Some(&rules))
-            .await?
-            .is_some()
-        {
-            updated += 1;
-        }
+    for (id, _, _) in rows {
+        let (_, changed) =
+            apply_tou_cost_for_charge_with_ctx(pool, id, tz, Some(&ctx)).await?;
+        updated += u64::from(changed);
     }
     Ok(updated)
 }

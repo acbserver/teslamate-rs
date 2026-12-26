@@ -346,17 +346,17 @@ pub(crate) async fn compress_api_json(req: Request, next: Next) -> Response {
         return res;
     }
 
+    const MAX_COMPRESS_BYTES: usize = 4 * 1024 * 1024;
     if let Some(cl) = res
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok())
-        && cl > 16 * 1024 * 1024
+        && cl > MAX_COMPRESS_BYTES
     {
         return res;
     }
 
-    const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
     let body = std::mem::replace(res.body_mut(), Body::empty());
     let mut body_stream = body.into_data_stream();
     let mut buf = Vec::new();
@@ -392,7 +392,7 @@ pub(crate) async fn compress_api_json(req: Request, next: Next) -> Response {
     res.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     let raw_len = raw.len();
-    let (raw, gz_opt) = if raw_len >= 32 * 1024 {
+    let (raw, gz_opt) = if raw_len >= 2048 {
         match tokio::task::spawn_blocking(move || {
             let gz = crate::grafana_store::gzip_bytes_fast(&raw).ok();
             (raw, gz)

@@ -532,8 +532,8 @@ fn parse_row(
                 None => invalid_fields.push("drive_state.power".to_owned()),
             },
             "heading" => match parse_i32_strict(val) {
-                Some(h) => snapshot.drive.heading = Some(h),
-                None => invalid_fields.push("drive_state.heading".to_owned()),
+                Some(h) if (0..=360).contains(&h) => snapshot.drive.heading = Some(h),
+                _ => invalid_fields.push("drive_state.heading".to_owned()),
             },
             "shift_state" => {
                 if !valid_text(val, None) {
@@ -543,12 +543,12 @@ fn parse_row(
                 }
             }
             "battery_level" => match parse_i16_rounded(val) {
-                Some(v) => snapshot.charge.battery_level = Some(v),
-                None => invalid_fields.push("charge_state.battery_level".to_owned()),
+                Some(v) if (0..=100).contains(&v) => snapshot.charge.battery_level = Some(v),
+                _ => invalid_fields.push("charge_state.battery_level".to_owned()),
             },
             "usable_battery_level" => match parse_i16_rounded(val) {
-                Some(v) => snapshot.charge.usable_battery_level = Some(v),
-                None => invalid_fields.push("charge_state.usable_battery_level".to_owned()),
+                Some(v) if (0..=100).contains(&v) => snapshot.charge.usable_battery_level = Some(v),
+                _ => invalid_fields.push("charge_state.usable_battery_level".to_owned()),
             },
             "ideal_battery_range" => match parse_f64_strict(val) {
                 Some(mi) => {
@@ -584,8 +584,10 @@ fn parse_row(
                 None => invalid_fields.push("charge_state.est_battery_range".to_owned()),
             },
             "odometer" => match parse_f64_strict(val) {
-                Some(mi) => snapshot.odometer_km = Some(miles_to_km(mi, 6)),
-                None => invalid_fields.push("vehicle_state.odometer".to_owned()),
+                Some(mi) if (0.0..6_200_000.0).contains(&mi) => {
+                    snapshot.odometer_km = Some(miles_to_km(mi, 6));
+                }
+                _ => invalid_fields.push("vehicle_state.odometer".to_owned()),
             },
             "charge_energy_added" => match parse_f64_strict(val) {
                 Some(kwh) if within_numeric(kwh, 8, 2) => {

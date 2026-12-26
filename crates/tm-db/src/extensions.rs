@@ -927,6 +927,49 @@ pub async fn list_journeys(
         legs_by_j.entry(jid).or_default().push((leg, lat, lon));
     }
 
+    let mut q_jids: Vec<i32> = Vec::new();
+    let mut q_cids: Vec<i16> = Vec::new();
+    let mut q_starts: Vec<NaiveDateTime> = Vec::new();
+    let mut q_ends: Vec<NaiveDateTime> = Vec::new();
+    for &(jid, cid, _, _) in &headers {
+        if let Some(entries) = legs_by_j.get(&jid)
+            && let (Some(first), Some(last)) = (entries.first(), entries.last())
+        {
+            let s = first.0.start_date;
+            let e = last.0.end_date.unwrap_or(last.0.start_date);
+            q_jids.push(jid);
+            q_cids.push(cid);
+            q_starts.push(s);
+            q_ends.push(e);
+        }
+    }
+    let mut charge_stats: HashMap<i32, (i64, f64)> = HashMap::with_capacity(q_jids.len());
+    if !q_jids.is_empty() {
+        let stat_rows: Vec<(i32, i64, f64)> = sqlx::query_as(
+            "SELECT
+                 q.jid,
+                 count(cp.id)::bigint,
+                 COALESCE(sum(cp.charge_energy_added), 0.0)::float8
+             FROM UNNEST($1::int4[], $2::int2[], $3::timestamp[], $4::timestamp[])
+                  AS q(jid, cid, s_dt, e_dt)
+             LEFT JOIN public.charging_processes cp
+               ON cp.car_id = q.cid
+              AND cp.start_date >= q.s_dt
+              AND cp.start_date <= q.e_dt
+             GROUP BY q.jid",
+        )
+        .bind(&q_jids)
+        .bind(&q_cids)
+        .bind(&q_starts)
+        .bind(&q_ends)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        for (jid, cnt, kwh) in stat_rows {
+            charge_stats.insert(jid, (cnt, kwh));
+        }
+    }
+
     let mut out = Vec::with_capacity(headers.len());
     for (jid, cid, title, notes) in headers {
         let entries = legs_by_j.remove(&jid).unwrap_or_default();
@@ -952,20 +995,7 @@ pub async fn list_journeys(
             legs.push(l);
         }
 
-        let (charge_count, charge_energy_kwh) = match (start_date, end_date) {
-            (Some(s), Some(e)) => sqlx::query_as::<_, (i64, f64)>(
-                "SELECT count(*)::bigint, COALESCE(sum(charge_energy_added), 0.0)::float8
-                 FROM public.charging_processes
-                 WHERE car_id = $1 AND start_date >= $2 AND start_date <= $3",
-            )
-            .bind(cid)
-            .bind(s)
-            .bind(e)
-            .fetch_one(pool)
-            .await
-            .unwrap_or((0, 0.0)),
-            _ => (0, 0.0),
-        };
+        let (charge_count, charge_energy_kwh) = charge_stats.get(&jid).copied().unwrap_or((0, 0.0));
 
         let efficiency_wh_per_dist = if distance > 0.1 {
             round1((consumption_kwh / distance) * 1000.0)
@@ -1150,13 +1180,14 @@ pub async fn create_journey(
     .fetch_one(&mut *tx)
     .await?;
 
-    for did in unique_ids {
+    if !unique_ids.is_empty() {
         sqlx::query(
             "INSERT INTO public.tm_journey_drives (journey_id, drive_id)
-             VALUES ($1, $2) ON CONFLICT DO NOTHING",
+             SELECT $1, UNNEST($2::int4[])
+             ON CONFLICT DO NOTHING",
         )
         .bind(jid)
-        .bind(did)
+        .bind(&unique_ids)
         .execute(&mut *tx)
         .await?;
     }
@@ -1226,13 +1257,14 @@ pub async fn update_journey(
             .bind(journey_id)
             .execute(&mut *tx)
             .await?;
-        for did in unique_ids {
+        if !unique_ids.is_empty() {
             sqlx::query(
                 "INSERT INTO public.tm_journey_drives (journey_id, drive_id)
-                 VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                 SELECT $1, UNNEST($2::int4[])
+                 ON CONFLICT DO NOTHING",
             )
             .bind(journey_id)
-            .bind(did)
+            .bind(&unique_ids)
             .execute(&mut *tx)
             .await?;
         }

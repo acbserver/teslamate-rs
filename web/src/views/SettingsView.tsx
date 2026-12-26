@@ -216,23 +216,34 @@ export function SettingsView({
   useEffect(() => {
     if (!cloudProg?.running) return;
     let alive = true;
-    const t = window.setInterval(() => {
+    let timer: number | undefined;
+    const poll = () => {
       cloudBackupApi
         .status()
         .then((st) => {
           if (!alive) return;
           setCloudProg(st);
           if (!st.running) {
-            cloudBackupApi.snapshots().then((s) => {
-              if (alive) setCloudSnaps(s);
-            }).catch(() => {});
+            cloudBackupApi
+              .snapshots()
+              .then((s) => {
+                if (alive) setCloudSnaps(s);
+              })
+              .catch(() => {});
+          } else {
+            timer = window.setTimeout(poll, 1500);
           }
         })
-        .catch(() => {});
-    }, 1500);
+        .catch(() => {
+          if (alive) {
+            timer = window.setTimeout(poll, 1500);
+          }
+        });
+    };
+    timer = window.setTimeout(poll, 1500);
     return () => {
       alive = false;
-      clearInterval(t);
+      if (timer) clearTimeout(timer);
     };
   }, [cloudProg?.running]);
 

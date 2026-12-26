@@ -100,8 +100,14 @@ pub fn optimize_panel_raw_sql<'a>(
                     ),
             );
         }
-        if ref_id == "C" && span_ms >= 90 * DAY_MS {
-            let min_bucket = if span_ms >= 180 * DAY_MS { 21600 } else { 14400 };
+        if ref_id == "C" {
+            let min_bucket = if span_ms >= 180 * DAY_MS {
+                21600
+            } else if span_ms >= 90 * DAY_MS {
+                14400
+            } else {
+                60
+            };
             return Cow::Owned(
                 raw_sql
                     .replace(
@@ -275,25 +281,34 @@ pub fn optimize_panel_raw_sql<'a>(
     }
 
     // Visited (`RG_DxSmgk`) Panel 10 Target Positions/A (GPS heatmap/track points):
-    // Coarsen 1-minute grouping on multi-week/yearly spans and quantize lat/lon to 5 decimals.
-    if uid == "RG_DxSmgk" && panel_id == 10 && matches!(ref_id, "A" | "Positions") && span_ms >= 14 * DAY_MS {
-        let bucket_secs = if span_ms >= 180 * DAY_MS {
-            1800
-        } else if span_ms >= 90 * DAY_MS {
-            900
-        } else {
-            300
-        };
-        return Cow::Owned(format!(
-            "SELECT \
-               to_timestamp(floor(extract(epoch FROM date) / {bucket_secs}) * {bucket_secs}) AS time, \
-               ROUND(avg(latitude)::numeric, 5)::float8 AS latitude, \
-               ROUND(avg(longitude)::numeric, 5)::float8 AS longitude \
-             FROM positions \
-             WHERE car_id = $car_id AND $__timeFilter(date) AND ideal_battery_range_km IS NOT NULL \
-             GROUP BY 1 \
-             ORDER BY 1"
-        ));
+    // Coarsen 1-minute grouping on multi-week/yearly spans and always apply partial-index predicate.
+    if uid == "RG_DxSmgk" && panel_id == 10 && matches!(ref_id, "A" | "Positions") {
+        if span_ms >= 14 * DAY_MS {
+            let bucket_secs = if span_ms >= 180 * DAY_MS {
+                1800
+            } else if span_ms >= 90 * DAY_MS {
+                900
+            } else {
+                300
+            };
+            return Cow::Owned(format!(
+                "SELECT \
+                   to_timestamp(floor(extract(epoch FROM date) / {bucket_secs}) * {bucket_secs}) AS time, \
+                   ROUND(avg(latitude)::numeric, 5)::float8 AS latitude, \
+                   ROUND(avg(longitude)::numeric, 5)::float8 AS longitude \
+                 FROM positions \
+                 WHERE car_id = $car_id AND $__timeFilter(date) AND ideal_battery_range_km IS NOT NULL \
+                 GROUP BY 1 \
+                 ORDER BY 1"
+            ));
+        }
+        if !raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
+            return Cow::Owned(replace_ws_flexible(
+                raw_sql,
+                "WHERE car_id = $car_id",
+                "WHERE car_id = $car_id AND ideal_battery_range_km IS NOT NULL",
+            ));
+        }
     }
 
     // Overview (`kOuP_Fggz`): partial index & interval coarsening.

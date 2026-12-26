@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.9.8
+
+- **Direct Logic Simplification, Zero-Alloc Discovery & Non-Blocking Runtime Hardening**:
+  - Extracted pure stateless telemetry & WGS-84/GCJ-02 coordinate conversion helpers into `telemetry_convert.rs`, unified 5 duplicate multi-account `401 Unauthorized` failover blocks in `actor.rs` into `handle_account_unauthorized`, added exponential backoff (`2s -> 30s`) on `close_drive` and `complete_charging_process` retry failures, lifted `parked_baseline_soc` on offline charges and upward BMS recalibrations, and reused `LatestPosition::id` without duplicate position inserts when offline charge snapshots lack GPS coordinates.
+  - Eliminated ~85 `serde_json::Map` clones per Home Assistant MQTT Device Discovery build, replaced per-tick `Vec<Option<String>>` discovery metadata clones with a zero-allocation 64-bit `FxHasher` `discovery_fingerprint`, and eliminated per-tick `VehicleSummary` clones in `mqtt.rs`.
+  - Enforced physical domain bounds (`heading` `0..=360`, `battery_level`/`usable_battery_level` `0..=100`, `odometer` `[0, 6.2M mi)`) in the TeslaFi CSV importer, stopped CSV parsing immediately on closed receiver pipes, and capped `record_import_rejection` DB writes at `1,000` sample rows per file.
+  - Hardened Web Push SSRF checks against IPv6 transition prefixes (`::/96`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, Teredo `2001::/32`, 6to4 `2002::/16`) and non-443 explicit ports, and parallelized `send_push_to_all` with bounded 4-way concurrency (`buffer_unordered(4)`).
+  - Drained `pg_dump` `stderr` to EOF in `backup.rs` to prevent `SIGPIPE` on verbose notices, enforced `is_executable_file` across all `pg_dump` resolution paths, added PID+sequence temp paths and symlink-safe pruning, and hardened `Vault::read_key_file` to single-handle `(dev, ino)` verification with volatile temporary buffer zeroization.
+- **Single-Pass SQL Simplifications, Coarse-to-Fine Batch TOU & Zero-Alloc Column Decoding**:
+  - Simplified `recalculate_efficiency` from 4 consecutive `GROUP BY` table scans into a single SQL scan with deterministic in-memory `MidpointAwayFromZero` multi-precision modal selection, collapsed `list_journeys` per-journey charging stats (`N+1` queries) and `tm_journey_drives` per-leg inserts into single `UNNEST` batch queries, and hoisted `to_regclass` probes + coarse-to-fine (`6h -> 15m`) DST transition tables out of bulk TOU recalculation loops with trapezoidal (`0.5 * (p0 + p1) * dt_h`) power integration.
+  - Replaced per-cell type-name `String` matching in `grafana_engine::execute_on_conn` with a pre-resolved `Copy` `PgColKind` enum (with `f64`/`NaN`-safe `NUMERIC` fallback), replaced read-only transaction teardown on template-variable errors with `SAVEPOINT tm_var_sp`, eliminated duplicate `resolve_verified_timezone` lookups, expanded `$__interval_ms` before `$__interval`, weighted `Drive Details` (`All`) speed histograms by elapsed seconds and moved `power < 0` after `LAG(date)` for accurate regen integration, and paired `Projected Range` numerator/denominator `FILTER` predicates.
+- **Cohesive Web Modules, RAII Cloud Guards & Shared Frontend Viewport Store**:
+  - Extracted cohesive `web_accounts.rs` and `web_maintenance.rs` modules from `web.rs`, added a `512 KiB` global `DefaultBodyLimit` (preserving `16 MiB` `/api/grafana/import` and `64 KiB` `/mcp` & `/api/auth/pair/redeem` route overrides), offloaded `>= 2 KiB` JSON gzip compression (`4 MiB` cap) and all remaining `web_storage.rs` filesystem operations to `spawn_blocking`, serialized `cloud_config_put`, and added panic/cancellation-safe `CloudRunGuard` + `validate_snapshot_id` checks on cloud backup endpoints.
+  - Replaced per-panel `matchMedia` listeners with a single shared `useViewport.ts` store, memoized `piechart` slices and `StateTimelinePanel` color/boundary lookups, converted `DataManagementView` and `SettingsView` status polling from `setInterval` to overlap-free sequential `setTimeout`, and added instant `online` + `CLOSING`/`CLOSED` WebSocket wake recovery in `App.tsx`.
+
 ## 0.9.7
 
 - **Bounded Memory, Race-Free Singleflight, Zero-Alloc MQTT & Non-Blocking Runtime Hardening**:

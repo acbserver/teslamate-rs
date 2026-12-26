@@ -220,20 +220,43 @@ export function StateTimelinePanel({
     return () => ro.disconnect();
   }, [spans, accent]);
 
-  const { minMs, maxMs, legendKeys } = useMemo(() => {
+  const { minMs, maxMs, legendKeys, stateColors, startLabel, endLabel } = useMemo(() => {
     if (!spans.length) {
-      return { minMs: 0, maxMs: 1, legendKeys: Object.keys(STATE_COLORS) };
+      return {
+        minMs: 0,
+        maxMs: 1,
+        legendKeys: Object.keys(STATE_COLORS),
+        stateColors: new Map<string, string>(),
+        startLabel: '',
+        endLabel: '',
+      };
     }
     const min = spans[0].start_ms;
     let max = min + 1;
+    const seenStates: string[] = [];
+    const colorMap = new Map<string, string>();
     for (let i = 0; i < spans.length; i++) {
-      if (spans[i].end_ms > max) max = spans[i].end_ms;
+      const sp = spans[i];
+      if (sp.end_ms > max) max = sp.end_ms;
+      if (!colorMap.has(sp.state)) {
+        const customCol = (sp as any).color;
+        if (customCol) colorMap.set(sp.state, customCol);
+      }
+      if (!seenStates.includes(sp.state)) {
+        seenStates.push(sp.state);
+      }
     }
-    const presentStates = Array.from(new Set(spans.map((s) => s.state)));
+    const fmtBound = (ms: number) => {
+      const d = new Date(ms);
+      return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    };
     return {
       minMs: min,
       maxMs: max,
-      legendKeys: presentStates.length ? presentStates : Object.keys(STATE_COLORS),
+      legendKeys: seenStates.length ? seenStates : Object.keys(STATE_COLORS),
+      stateColors: colorMap,
+      startLabel: fmtBound(min),
+      endLabel: fmtBound(max),
     };
   }, [spans]);
 
@@ -253,7 +276,7 @@ export function StateTimelinePanel({
     if (rect.width <= 0) return;
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const ts = minMs + ratio * (maxMs - minMs);
-    // Binary search or scan last span starting <= ts
+    // Binary search last span starting <= ts
     let lo = 0;
     let hi = spans.length - 1;
     let hit = spans[0];
@@ -296,14 +319,14 @@ export function StateTimelinePanel({
           />
         </div>
         <div class="is-flex is-justify-content-space-between is-size-7 has-text-grey mt-1 is-tabular" style={{ fontSize: '0.68rem' }}>
-          <span>{new Date(minMs).toLocaleDateString()} {new Date(minMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+          <span>{startLabel}</span>
           <span class="has-text-weight-medium" style={{ color: 'var(--bulma-text-strong)' }}>{hoverInfo || ''}</span>
-          <span>{new Date(maxMs).toLocaleDateString()} {new Date(maxMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+          <span>{endLabel}</span>
         </div>
       </div>
       <div class="is-flex is-flex-wrap-wrap mt-1 is-size-7" style={{ gap: '0.65rem' }}>
         {legendKeys.map((k) => {
-          const hitColor = (spans.find((sp) => sp.state === k) as any)?.color;
+          const hitColor = stateColors.get(k);
           return (
             <span key={k} class="is-inline-flex is-align-items-center" style={{ gap: '0.3rem' }}>
               <span style={{ width: '9px', height: '9px', background: hitColor || STATE_COLORS[k] || accent, borderRadius: '2px', display: 'inline-block' }} />

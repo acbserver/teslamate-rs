@@ -547,8 +547,21 @@ export function App() {
         }
       };
     }
-    const onVisibility = () => {
-      if (!closed && document.visibilityState === 'visible' && !ws) {
+    const onWake = () => {
+      if (closed || document.visibilityState === 'hidden') return;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (ws) {
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          ws = null;
+        }
         if (timer) {
           clearTimeout(timer);
           timer = undefined;
@@ -557,11 +570,13 @@ export function App() {
         connect();
       }
     };
-    document.addEventListener('visibilitychange', onVisibility);
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('online', onWake);
     connect();
     return () => {
       closed = true;
-      document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('online', onWake);
       if (timer) clearTimeout(timer);
       if (ws) {
         ws.onopen = null;

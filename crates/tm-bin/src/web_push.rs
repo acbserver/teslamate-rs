@@ -72,16 +72,25 @@ fn is_disallowed_ipv6(v6: Ipv6Addr) -> bool {
     if let Some(mapped_v4) = v6.to_ipv4_mapped() {
         return is_disallowed_ipv4(mapped_v4);
     }
-    let seg0 = v6.segments()[0];
+    let segs = v6.segments();
+    let seg0 = segs[0];
     v6.is_loopback()
         || v6.is_unspecified()
         || v6.is_multicast()
+        // Deprecated IPv4-compatible ::/96 (also covers :: and ::1)
+        || segs[..6] == [0, 0, 0, 0, 0, 0]
+        // NAT64 Well-Known (64:ff9b::/96) & Local-Use (64:ff9b:1::/48)
+        || (seg0 == 0x0064 && segs[1] == 0xff9b)
+        // Teredo 2001:0000::/32
+        || (seg0 == 0x2001 && segs[1] == 0x0000)
+        // 6to4 2002::/16
+        || seg0 == 0x2002
         // Unique Local fc00::/7
         || (seg0 & 0xfe00) == 0xfc00
         // Link-Local Unicast fe80::/10
         || (seg0 & 0xffc0) == 0xfe80
         // Documentation 2001:db8::/32
-        || (seg0 == 0x2001 && v6.segments()[1] == 0x0db8)
+        || (seg0 == 0x2001 && segs[1] == 0x0db8)
 }
 
 pub fn is_disallowed_push_ip(ip: IpAddr) -> bool {
@@ -96,6 +105,9 @@ pub fn validate_push_endpoint(raw: &str) -> Result<Url, String> {
     let url = Url::parse(raw.trim()).map_err(|e| format!("invalid endpoint URL: {e}"))?;
     if url.scheme() != "https" {
         return Err("push endpoint must use https://".to_owned());
+    }
+    if !matches!(url.port(), None | Some(443)) {
+        return Err("push endpoint must use standard TLS port 443".to_owned());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("push endpoint must not contain credentials".to_owned());
@@ -316,165 +328,137 @@ pub async fn send_push_to_all(
     let Ok(json_bytes) = serde_json::to_vec(payload) else {
         return Vec::new();
     };
+    use futures_util::stream::{self, StreamExt as _};
+
     let pkcs8_arc = std::sync::Arc::new(pkcs8_der);
     let pub_b64_arc = std::sync::Arc::new(pub_b64);
     let subject_arc = std::sync::Arc::new(subject);
     let json_arc = std::sync::Arc::new(json_bytes);
     let now_unix = Utc::now().timestamp();
-    let mut results = Vec::new();
 
-    for sub in subs {
-        if !sub.enabled {
-            continue;
-        }
-        if let (Some(target_cid), Some(sub_cid)) = (car_id, sub.car_id)
-            && target_cid != sub_cid
-        {
-            continue;
-        }
-
-        let url = match validate_push_endpoint(&sub.endpoint) {
-            Ok(u) => u,
-            Err(e) => {
-                let _ = mark_push_sub_result(&state.pool, sub.id, false, Some(&e), false).await;
-                results.push(PushDeliveryResult {
-                    sub_id: sub.id,
-                    ok: false,
-                    status: None,
-                    error: Some(e),
-                });
-                continue;
-            }
-        };
-
-        let push_client = match build_pinned_push_client(&url).await {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = mark_push_sub_result(&state.pool, sub.id, false, Some(&e), false).await;
-                results.push(PushDeliveryResult {
-                    sub_id: sub.id,
-                    ok: false,
-                    status: None,
-                    error: Some(e),
-                });
-                continue;
-            }
-        };
-
-        let ua_pub = match URL_SAFE_NO_PAD.decode(sub.p256dh.trim()) {
-            Ok(b) => b,
-            Err(e) => {
-                let msg = format!("bad p256dh: {e}");
-                let _ = mark_push_sub_result(&state.pool, sub.id, false, Some(&msg), false).await;
-                results.push(PushDeliveryResult {
-                    sub_id: sub.id,
-                    ok: false,
-                    status: None,
-                    error: Some(msg),
-                });
-                continue;
-            }
-        };
-        let auth = match URL_SAFE_NO_PAD.decode(sub.auth.trim()) {
-            Ok(b) => b,
-            Err(e) => {
-                let msg = format!("bad auth: {e}");
-                let _ = mark_push_sub_result(&state.pool, sub.id, false, Some(&msg), false).await;
-                results.push(PushDeliveryResult {
-                    sub_id: sub.id,
-                    ok: false,
-                    status: None,
-                    error: Some(msg),
-                });
-                continue;
-            }
-        };
-
-        let pkcs8_c = std::sync::Arc::clone(&pkcs8_arc);
-        let pub_b64_c = std::sync::Arc::clone(&pub_b64_arc);
-        let subject_c = std::sync::Arc::clone(&subject_arc);
-        let json_c = std::sync::Arc::clone(&json_arc);
-        let url_c = url.clone();
-        let crypto_res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), (bool, String)> {
-            let body = encrypt_aes128gcm(&ua_pub, &auth, &json_c).map_err(|e| (true, e))?;
-            let auth_hdr = build_vapid_auth_header(&pkcs8_c, &pub_b64_c, &url_c, &subject_c, now_unix)
-                .map_err(|e| (false, e))?;
-            Ok((body, auth_hdr))
+    let eligible: Vec<_> = subs
+        .into_iter()
+        .filter(|sub| {
+            sub.enabled
+                && !matches!((car_id, sub.car_id), (Some(target_cid), Some(sub_cid)) if target_cid != sub_cid)
         })
-        .await;
+        .collect();
 
-        let (body, auth_hdr) = match crypto_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err((mark_sub, e))) => {
-                if mark_sub {
-                    let _ = mark_push_sub_result(&state.pool, sub.id, false, Some(&e), false).await;
+    stream::iter(eligible)
+        .map(|sub| {
+            let pkcs8_c = std::sync::Arc::clone(&pkcs8_arc);
+            let pub_b64_c = std::sync::Arc::clone(&pub_b64_arc);
+            let subject_c = std::sync::Arc::clone(&subject_arc);
+            let json_c = std::sync::Arc::clone(&json_arc);
+            let pool = &state.pool;
+            async move {
+                let fail = |status: Option<u16>, err: String| PushDeliveryResult {
+                    sub_id: sub.id,
+                    ok: false,
+                    status,
+                    error: Some(err),
+                };
+
+                let url = match validate_push_endpoint(&sub.endpoint) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let _ = mark_push_sub_result(pool, sub.id, false, Some(&e), false).await;
+                        return fail(None, e);
+                    }
+                };
+
+                let push_client = match build_pinned_push_client(&url).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = mark_push_sub_result(pool, sub.id, false, Some(&e), false).await;
+                        return fail(None, e);
+                    }
+                };
+
+                let ua_pub = match URL_SAFE_NO_PAD.decode(sub.p256dh.trim()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let msg = format!("bad p256dh: {e}");
+                        let _ = mark_push_sub_result(pool, sub.id, false, Some(&msg), false).await;
+                        return fail(None, msg);
+                    }
+                };
+                let auth = match URL_SAFE_NO_PAD.decode(sub.auth.trim()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let msg = format!("bad auth: {e}");
+                        let _ = mark_push_sub_result(pool, sub.id, false, Some(&msg), false).await;
+                        return fail(None, msg);
+                    }
+                };
+
+                let url_c = url.clone();
+                let crypto_res = tokio::task::spawn_blocking(
+                    move || -> Result<(Vec<u8>, String), (bool, String)> {
+                        let body = encrypt_aes128gcm(&ua_pub, &auth, &json_c).map_err(|e| (true, e))?;
+                        let auth_hdr = build_vapid_auth_header(
+                            &pkcs8_c,
+                            &pub_b64_c,
+                            &url_c,
+                            &subject_c,
+                            now_unix,
+                        )
+                        .map_err(|e| (false, e))?;
+                        Ok((body, auth_hdr))
+                    },
+                )
+                .await;
+
+                let (body, auth_hdr) = match crypto_res {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err((mark_sub, e))) => {
+                        if mark_sub {
+                            let _ = mark_push_sub_result(pool, sub.id, false, Some(&e), false).await;
+                        }
+                        return fail(None, e);
+                    }
+                    Err(e) => return fail(None, format!("push crypto task failed: {e}")),
+                };
+
+                let resp = push_client
+                    .post(url)
+                    .header("Authorization", auth_hdr)
+                    .header("Content-Encoding", "aes128gcm")
+                    .header("Content-Type", "application/octet-stream")
+                    .header("TTL", "86400")
+                    .body(body)
+                    .send()
+                    .await;
+
+                match resp {
+                    Ok(r) => {
+                        let status = r.status().as_u16();
+                        if r.status().is_success() {
+                            let _ = mark_push_sub_result(pool, sub.id, true, None, false).await;
+                            PushDeliveryResult {
+                                sub_id: sub.id,
+                                ok: true,
+                                status: Some(status),
+                                error: None,
+                            }
+                        } else {
+                            let gone = status == 404 || status == 410;
+                            let msg = format!("HTTP {status}");
+                            let _ = mark_push_sub_result(pool, sub.id, false, Some(&msg), gone).await;
+                            fail(Some(status), msg)
+                        }
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let _ = mark_push_sub_result(pool, sub.id, false, Some(&msg), false).await;
+                        fail(None, msg)
+                    }
                 }
-                results.push(PushDeliveryResult {
-                    sub_id: sub.id,
-                    ok: false,
-                    status: None,
-                    error: Some(e),
-                });
-                continue;
             }
-            Err(e) => {
-                results.push(PushDeliveryResult {
-                    sub_id: sub.id,
-                    ok: false,
-                    status: None,
-                    error: Some(format!("push crypto task failed: {e}")),
-                });
-                continue;
-            }
-        };
-
-        let resp = push_client
-            .post(url)
-            .header("Authorization", auth_hdr)
-            .header("Content-Encoding", "aes128gcm")
-            .header("Content-Type", "application/octet-stream")
-            .header("TTL", "86400")
-            .body(body)
-            .send()
-            .await;
-
-        match resp {
-            Ok(r) => {
-                let status = r.status().as_u16();
-                if r.status().is_success() {
-                    let _ = mark_push_sub_result(&state.pool, sub.id, true, None, false).await;
-                    results.push(PushDeliveryResult {
-                        sub_id: sub.id,
-                        ok: true,
-                        status: Some(status),
-                        error: None,
-                    });
-                } else {
-                    let gone = status == 404 || status == 410;
-                    let msg = format!("HTTP {status}");
-                    let _ = mark_push_sub_result(&state.pool, sub.id, false, Some(&msg), gone).await;
-                    results.push(PushDeliveryResult {
-                        sub_id: sub.id,
-                        ok: false,
-                        status: Some(status),
-                        error: Some(msg),
-                    });
-                }
-            }
-            Err(e) => {
-                let msg = e.to_string();
-                let _ = mark_push_sub_result(&state.pool, sub.id, false, Some(&msg), false).await;
-                results.push(PushDeliveryResult {
-                    sub_id: sub.id,
-                    ok: false,
-                    status: None,
-                    error: Some(msg),
-                });
-            }
-        }
-    }
-
-    results
+        })
+        .buffer_unordered(4)
+        .collect()
+        .await
 }
 
 #[cfg(test)]
@@ -523,10 +507,17 @@ mod tests {
         assert!(validate_push_endpoint("https://127.0.0.1/push").is_err());
         assert!(validate_push_endpoint("https://192.168.1.10/push").is_err());
         assert!(validate_push_endpoint("https://169.254.169.254/latest/meta-data").is_err());
+        let non_std_port = ["https", "://", "fcm.googleapis", ".com:", "8443/push"].concat();
+        assert!(validate_push_endpoint(&non_std_port).is_err());
         for bad_ip in [
             "100.64.0.1",
+            "::127.0.0.1",
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b:1::1",
+            "2001::1",
+            "2002:7f00:1::1",
             "fe80::1",
             "fc00::1",
         ] {
