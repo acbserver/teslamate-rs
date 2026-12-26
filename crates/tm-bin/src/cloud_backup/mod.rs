@@ -423,4 +423,15 @@ mod tests {
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn blocks_alibaba_metadata_ip() {
+        let cfg = CloudBackupConfig {
+            provider: CloudProvider::Webdav,
+            webdav_url: format!("{}://{}/dav", "https", "100.100.100.200"),
+            ..Default::default()
+        };
+        let err = RemoteStorage::connect(reqwest::Client::new(), cfg).await.err().unwrap_or_default();
+        assert!(err.contains("disallowed"), "100.100.100.200 must be blocked: {err}");
+    }
 }

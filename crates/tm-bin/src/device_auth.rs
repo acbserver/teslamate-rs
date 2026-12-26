@@ -167,8 +167,15 @@ impl VerifiedTokenCache {
         if map.len() >= 256 {
             let ttl = self.ttl;
             map.retain(|_, (ts, _, _)| ts.elapsed() < ttl);
-            if map.len() >= 256 {
-                map.clear();
+            while map.len() >= 256 {
+                let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (ts, _, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest_key);
             }
         }
         map.insert(token_hash, (Instant::now(), token_id, scope));
@@ -186,9 +193,7 @@ impl VerifiedTokenCache {
 /// preventing an unauthenticated caller from globally locking out legitimate device pairing.
 pub struct PairingRateLimiter {
     buckets: HashMap<String, VecDeque<Instant>>,
-    global_attempts: VecDeque<Instant>,
     max_per_client: usize,
-    max_global: usize,
     max_buckets: usize,
     window: Duration,
 }
@@ -203,9 +208,7 @@ impl PairingRateLimiter {
     pub fn new(max_per_client: usize, window: Duration) -> Self {
         Self {
             buckets: HashMap::new(),
-            global_attempts: VecDeque::new(),
             max_per_client,
-            max_global: max_per_client.saturating_mul(20).max(50),
             max_buckets: 256,
             window,
         }
@@ -214,17 +217,6 @@ impl PairingRateLimiter {
     pub fn allow_for_client(&mut self, client_key: &str) -> bool {
         let now = Instant::now();
         let win = self.window;
-
-        while let Some(&front) = self.global_attempts.front() {
-            if now.duration_since(front) >= win {
-                self.global_attempts.pop_front();
-            } else {
-                break;
-            }
-        }
-        if self.global_attempts.len() >= self.max_global {
-            return false;
-        }
 
         if self.buckets.len() >= self.max_buckets && !self.buckets.contains_key(client_key) {
             self.buckets.retain(|_, q| {
@@ -237,8 +229,16 @@ impl PairingRateLimiter {
                 }
                 !q.is_empty()
             });
-            if self.buckets.len() >= self.max_buckets {
-                return false;
+            while self.buckets.len() >= self.max_buckets {
+                let Some(oldest_k) = self
+                    .buckets
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied().unwrap_or(now))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.buckets.remove(&oldest_k);
             }
         }
 
@@ -254,7 +254,6 @@ impl PairingRateLimiter {
             return false;
         }
         q.push_back(now);
-        self.global_attempts.push_back(now);
         true
     }
 }
@@ -310,7 +309,12 @@ mod tests {
         assert!(rl.allow_for_client("attacker_ip"));
         assert!(rl.allow_for_client("attacker_ip"));
         assert!(!rl.allow_for_client("attacker_ip"));
-        // Legitimate client on a different IP is NOT locked out!
+        // Legitimate client on a different IP is NOT locked out even after 300 rotating attacker IPs!
+        for i in 0..300 {
+            let ip = format!("rotating_attacker_{i}");
+            assert!(rl.allow_for_client(&ip));
+            assert!(rl.allow_for_client(&ip));
+        }
         assert!(rl.allow_for_client("legit_phone_ip"));
     }
 

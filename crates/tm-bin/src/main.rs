@@ -11,6 +11,7 @@ mod token_manager;
 mod weather;
 mod web;
 mod web_accounts;
+mod web_devices;
 mod web_exports;
 mod web_maintenance;
 mod web_middleware;
@@ -342,12 +343,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                             format!("{:04}-{:02}", now_local.year(), now_local.month() - 1)
                         };
                         if now_local.day() == 1 && last_monthly_pushed_ym.as_deref() != Some(target_ym.as_str()) {
-                            let (py, pm) = if now_local.month() == 1 {
-                                (now_local.year() - 1, 12)
-                            } else {
-                                (now_local.year(), now_local.month() - 1)
-                            };
-                            let prev_ym = format!("{py:04}-{pm:02}");
+                            let prev_ym = target_ym.clone();
                             let cars = tm_db::queries::list_cars_with_settings(&hk_state.pool)
                                 .await
                                 .unwrap_or_default();
@@ -669,13 +665,12 @@ async fn run_terrain_pass(
         let mut elevations = Vec::with_capacity(positions.len());
         let mut hit_unavailable = false;
         let mut hit_transient_err = false;
+        let mut hit_shutdown = false;
 
         for pos in &positions {
             if *shutdown_rx.borrow() {
-                return TerrainPassOutcome {
-                    updated_any,
-                    had_failure,
-                };
+                hit_shutdown = true;
+                break;
             }
             match srtm
                 .get_or_download_elevation(http, pos.latitude, pos.longitude)
@@ -695,7 +690,9 @@ async fn run_terrain_pass(
             }
         }
 
-        let status = if hit_transient_err {
+        let status = if hit_shutdown {
+            TerrainStatus::Incomplete
+        } else if hit_transient_err {
             TerrainStatus::Failed
         } else if !hit_unavailable && drive.end_date.is_some() {
             TerrainStatus::Complete

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
@@ -96,6 +96,8 @@ struct CachedTileFd {
     name: String,
     file: Arc<File>,
     file_len: u64,
+    #[cfg(unix)]
+    file_id: (u64, u64),
 }
 
 #[derive(Clone, Debug)]
@@ -167,31 +169,41 @@ impl SrtmReader {
             return None;
         }
         let tile_name = Self::tile_name(lat, lon);
+        let path = dir.join(&tile_name);
         let cached = {
             let guard = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.iter().find(|e| e.name == tile_name).cloned()
         };
+        #[cfg(unix)]
+        let cached = cached.filter(|hit| {
+            std::fs::metadata(&path)
+                .map(|m| (m.dev(), m.ino()) == hit.file_id && m.len() == hit.file_len)
+                .unwrap_or(false)
+        });
         let (file, file_len) = if let Some(hit) = cached {
             (hit.file, hit.file_len)
         } else {
-            let path = dir.join(&tile_name);
             let f = File::open(&path).ok()?;
-            let len = f.metadata().ok()?.len();
+            let meta = f.metadata().ok()?;
+            let len = meta.len();
             if len != SRTM3_BYTES && len != SRTM1_BYTES {
                 return None;
             }
+            #[cfg(unix)]
+            let file_id = (meta.dev(), meta.ino());
             let arc_f = Arc::new(f);
             let mut guard = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.iter().any(|e| e.name == tile_name) {
-                if guard.len() >= 2 {
-                    guard.remove(0);
-                }
-                guard.push(CachedTileFd {
-                    name: tile_name,
-                    file: Arc::clone(&arc_f),
-                    file_len: len,
-                });
+            guard.retain(|e| e.name != tile_name);
+            if guard.len() >= 2 {
+                guard.remove(0);
             }
+            guard.push(CachedTileFd {
+                name: tile_name,
+                file: Arc::clone(&arc_f),
+                file_len: len,
+                #[cfg(unix)]
+                file_id,
+            });
             (arc_f, len)
         };
         elevation_from_file_with_len(&file, file_len, lat, lon)
@@ -421,7 +433,6 @@ async fn stream_gunzip_to_file(
         }
         let mut capped = decoder.finish()?;
         capped.flush()?;
-        capped.inner.flush()?;
         capped.inner.get_ref().sync_all()?;
         let len = capped.inner.get_ref().metadata()?.len();
         if len == SRTM3_BYTES || len == SRTM1_BYTES {
@@ -735,5 +746,27 @@ mod tests {
 
         srv_500.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lookup_reopens_cached_fd_after_external_atomic_tile_replacement() {
+        let dir = std::env::temp_dir().join(format!("tm_srtm_ino_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tile_path = dir.join("N37W123.hgt");
+        let buf1: Vec<u8> = 120_i16.to_be_bytes().repeat(SRTM3_SAMPLES * SRTM3_SAMPLES);
+        std::fs::write(&tile_path, &buf1).unwrap();
+
+        let reader = SrtmReader::new(Some(dir.clone()));
+        assert_eq!(reader.lookup(37.5, -122.5), Some(120));
+
+        let tmp_path = dir.join("N37W123.hgt.new");
+        let buf2: Vec<u8> = 345_i16.to_be_bytes().repeat(SRTM3_SAMPLES * SRTM3_SAMPLES);
+        std::fs::write(&tmp_path, &buf2).unwrap();
+        std::fs::rename(&tmp_path, &tile_path).unwrap();
+
+        assert_eq!(reader.lookup(37.5, -122.5), Some(345));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

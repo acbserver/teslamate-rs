@@ -146,7 +146,7 @@ pub(crate) async fn incomplete_records(
     State(state): State<Arc<AppState>>,
     Query(q): Query<CarIdQuery>,
 ) -> ApiRes<serde_json::Value> {
-    let (drives, charges) = list_incomplete_records(&state.pool, q.car_id)
+    let (drives, charges) = list_incomplete_records(&state.analytics_pool, q.car_id)
         .await
         .map_err(db_err)?;
     Ok(Json(

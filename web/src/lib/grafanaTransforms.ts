@@ -408,10 +408,11 @@ export function applyGrafanaTransformations(
         const keyField = opt.byField || table.columns[0]?.name;
         const kIdx = keyField ? table.columns.findIndex((c) => c.name === keyField) : -1;
         if (kIdx >= 0) {
+          let nullSeq = 0;
           const byK = new Map<string, any[]>();
           for (const r of table.rows) {
             const rawK = r[kIdx];
-            const k = rawK == null ? 'null:' : `${typeof rawK}:${String(rawK)}`;
+            const k = rawK == null ? `\u0000null_${nullSeq++}` : `${typeof rawK}:${String(rawK)}`;
             let target = byK.get(k);
             if (!target) {
               target = [...r];

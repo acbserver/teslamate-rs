@@ -263,6 +263,7 @@ pub async fn update_account(
 
     if let Some(ref r) = row
         && r.is_primary
+        && (access.is_some() || refresh.is_some() || set_primary == Some(true))
     {
         sync_private_tokens_tx(&mut tx, r.access.as_deref(), r.refresh.as_deref()).await?;
     }
@@ -413,22 +414,15 @@ pub async fn set_car_account_override(
     car_id: i16,
     account_id: Option<i32>,
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("UPDATE private.tm_car_accounts SET manual_override = FALSE WHERE car_id = $1")
-        .bind(car_id)
-        .execute(&mut *tx)
-        .await?;
-    if let Some(aid) = account_id {
-        sqlx::query(
-            "UPDATE private.tm_car_accounts
-             SET manual_override = TRUE
-             WHERE car_id = $1 AND account_id = $2",
-        )
-        .bind(car_id)
-        .bind(aid)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
+    sqlx::query(
+        "UPDATE private.tm_car_accounts
+         SET manual_override = ($2::int4 IS NOT NULL AND account_id = $2)
+         WHERE car_id = $1
+           AND manual_override IS DISTINCT FROM ($2::int4 IS NOT NULL AND account_id = $2)",
+    )
+    .bind(car_id)
+    .bind(account_id)
+    .execute(pool)
+    .await?;
     Ok(())
 }

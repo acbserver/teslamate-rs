@@ -3,7 +3,7 @@ WITH drive_scope AS (
   FROM public.drives
   WHERE id = $1
 ),
-scoped_positions AS (
+scoped_positions AS MATERIALIZED (
   SELECT p.*
   FROM public.positions p
   CROSS JOIN drive_scope ds
@@ -11,6 +11,7 @@ scoped_positions AS (
     AND p.date >= ds.start_date - INTERVAL '1 day'
     AND (ds.end_date IS NULL OR p.date <= ds.end_date + INTERVAL '1 hour')
     AND p.drive_id = $1
+  ORDER BY p.date ASC, p.id ASC
 )
 SELECT
   d0.count,

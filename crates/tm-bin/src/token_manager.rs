@@ -281,6 +281,7 @@ impl AppState {
         };
 
         let mut is_legacy_account = false;
+        let mut verified_in_db = false;
         let mut pair = match cached {
             Some(c) => c,
             None => {
@@ -307,6 +308,7 @@ impl AppState {
                                 self.token_cache.write().await.remove(&account_id);
                                 return Err(ApiError::Unauthorized);
                             }
+                            verified_in_db = true;
                             match self.decrypt_account_row(&acc) {
                                 Some(p) => p,
                                 None => return Err(ApiError::Unauthorized),
@@ -347,7 +349,7 @@ impl AppState {
             .ok_or_else(|| ApiError::Vault("ENCRYPTION_KEY missing".to_owned()))?;
 
         // Resolve target table cleanly BEFORE rotating single-use refresh_token if we came from cache
-        if !is_legacy_account && account_id > 0 {
+        if !is_legacy_account && !verified_in_db && account_id > 0 {
             match get_account(&self.pool, account_id).await {
                 Ok(Some(acc)) => {
                     if !acc.enabled {

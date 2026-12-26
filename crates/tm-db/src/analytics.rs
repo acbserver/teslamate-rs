@@ -1260,35 +1260,44 @@ pub struct OverviewStats {
 }
 
 pub async fn get_overview_stats(pool: &PgPool, car_id: i16) -> Result<OverviewStats> {
-    let (total_drives, total_distance_km): (i64, f64) = sqlx::query_as(
-        "SELECT count(*), COALESCE(sum(distance), 0.0)::float8 FROM public.drives WHERE car_id = $1",
+    let (
+        total_drives,
+        total_distance_km,
+        total_charges,
+        total_energy_added_kwh,
+        total_charge_cost,
+        odometer_km,
+    ): (i64, f64, i64, f64, f64, Option<f64>) = sqlx::query_as(
+        "SELECT
+            drv.cnt,
+            drv.dist,
+            chg.cnt,
+            chg.added,
+            chg.cost,
+            (
+                SELECT p.odometer
+                FROM public.positions p
+                WHERE p.car_id = $1
+                  AND p.ideal_battery_range_km IS NOT NULL
+                  AND p.odometer IS NOT NULL
+                ORDER BY p.date DESC
+                LIMIT 1
+            ) AS odometer_km
+         FROM (
+            SELECT count(*) AS cnt, COALESCE(sum(distance), 0.0)::float8 AS dist
+            FROM public.drives
+            WHERE car_id = $1
+         ) drv,
+         (
+            SELECT count(*) AS cnt,
+                   COALESCE(sum(charge_energy_added)::float8, 0.0) AS added,
+                   COALESCE(sum(cost)::float8, 0.0) AS cost
+            FROM public.charging_processes
+            WHERE car_id = $1
+         ) chg",
     )
     .bind(car_id)
     .fetch_one(pool)
-    .await?;
-
-    let (total_charges, total_energy_added_kwh, total_charge_cost): (i64, f64, f64) = sqlx::query_as(
-        "SELECT count(*),
-                COALESCE(sum(charge_energy_added)::float8, 0.0),
-                COALESCE(sum(cost)::float8, 0.0)
-         FROM public.charging_processes
-         WHERE car_id = $1",
-    )
-    .bind(car_id)
-    .fetch_one(pool)
-    .await?;
-
-    let odo: Option<(Option<f64>,)> = sqlx::query_as(
-        "SELECT odometer
-         FROM public.positions
-         WHERE car_id = $1
-           AND ideal_battery_range_km IS NOT NULL
-           AND odometer IS NOT NULL
-         ORDER BY date DESC
-         LIMIT 1",
-    )
-    .bind(car_id)
-    .fetch_optional(pool)
     .await?;
 
     Ok(OverviewStats {
@@ -1297,7 +1306,7 @@ pub async fn get_overview_stats(pool: &PgPool, car_id: i16) -> Result<OverviewSt
         total_charges,
         total_energy_added_kwh,
         total_charge_cost,
-        odometer_km: odo.and_then(|(o,)| o),
+        odometer_km,
     })
 }
 
@@ -2820,22 +2829,16 @@ struct SpeedBandPosRow {
 }
 
 pub async fn get_drive_speed_bands(pool: &PgPool, drive_id: i32) -> Result<SpeedBandsReport> {
-    let eff_row: Option<(Option<f64>,)> = sqlx::query_as(
-        "SELECT c.efficiency
-         FROM public.drives d
-         JOIN public.cars c ON c.id = d.car_id
-         WHERE d.id = $1",
+    let meta: (Option<f64>, Option<PreferredRange>) = sqlx::query_as(
+        "SELECT
+            (SELECT c.efficiency FROM public.drives d JOIN public.cars c ON c.id = d.car_id WHERE d.id = $1),
+            (SELECT preferred_range FROM public.settings ORDER BY id ASC LIMIT 1)",
     )
     .bind(drive_id)
-    .fetch_optional(pool)
+    .fetch_one(pool)
     .await?;
-    let car_eff = eff_row.and_then(|(e,)| e).unwrap_or(0.15);
-
-    let pref: Option<(PreferredRange,)> =
-        sqlx::query_as("SELECT preferred_range FROM public.settings ORDER BY id ASC LIMIT 1")
-            .fetch_optional(pool)
-            .await?;
-    let preferred_range = pref.map(|(p,)| p).unwrap_or(PreferredRange::Ideal);
+    let car_eff = meta.0.unwrap_or(0.15);
+    let preferred_range = meta.1.unwrap_or(PreferredRange::Ideal);
 
     let rows: Vec<SpeedBandPosRow> = sqlx::query_as(
         "SELECT
@@ -2882,8 +2885,14 @@ pub async fn get_drive_speed_bands(pool: &PgPool, drive_id: i32) -> Result<Speed
             (Some(p_o), Some(c_o)) if c_o >= p_o => c_o - p_o,
             _ => (speed as f64) * (dt_sec / 3600.0),
         };
-        let e_kwh = if let Some(p_kw) = curr.power.or(prev.power) {
-            (p_kw as f64) * (dt_sec / 3600.0)
+        let avg_power_kw = match (prev.power, curr.power) {
+            (Some(p0), Some(p1)) => Some(0.5 * (p0 as f64 + p1 as f64)),
+            (None, Some(p1)) => Some(p1 as f64),
+            (Some(p0), None) => Some(p0 as f64),
+            (None, None) => None,
+        };
+        let e_kwh = if let Some(p_kw) = avg_power_kw {
+            p_kw * (dt_sec / 3600.0)
         } else {
             let (p_r, c_r) = match preferred_range {
                 PreferredRange::Ideal => (prev.ideal_battery_range_km, curr.ideal_battery_range_km),

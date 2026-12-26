@@ -436,3 +436,28 @@ test('isMobileWidth classifies mobile breakpoint accurately and rejects non-fini
   assert.equal(isMobileWidth(Number.NaN), false);
   assert.equal(isMobileWidth(Number.POSITIVE_INFINITY), false);
 });
+
+test('single-frame joinByField preserves distinct null-key rows while merging matching literal keys', () => {
+  const single: ColumnarDataFrame = {
+    ref_id: 'A',
+    columns: [
+      { name: 'k', kind: 'string' },
+      { name: 'a', kind: 'number' },
+      { name: 'b', kind: 'number' },
+    ],
+    cols: [
+      [null, null, 'null', 'null'],
+      [1, 2, 10, null],
+      [null, 20, null, 30],
+    ],
+    row_count: 4,
+    elapsed_ms: 1,
+  };
+  const { table } = applyGrafanaTransformations([single], [
+    { id: 'joinByField', options: { byField: 'k' } },
+  ]);
+  assert.equal(table.rows.length, 3);
+  assert.deepEqual(table.rows[0], [null, 1, null]);
+  assert.deepEqual(table.rows[1], [null, 2, 20]);
+  assert.deepEqual(table.rows[2], ['null', 10, 30]);
+});

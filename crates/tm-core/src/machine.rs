@@ -301,12 +301,6 @@ pub fn transition(
                     effects.push(Effect::BroadcastSummary);
                 }
                 VehiclePhase::Online => {
-                    if state
-                        .last_poll_ts_ms
-                        .is_some_and(|ts| frame.timestamp_ms < ts)
-                    {
-                        return (state, effects);
-                    }
                     let driving = frame
                         .shift_state
                         .as_deref()
@@ -333,12 +327,6 @@ pub fn transition(
                     }
                 }
                 VehiclePhase::Suspended => {
-                    if state
-                        .last_poll_ts_ms
-                        .is_some_and(|ts| frame.timestamp_ms < ts)
-                    {
-                        return (state, effects);
-                    }
                     let driving = frame
                         .shift_state
                         .as_deref()
@@ -902,10 +890,8 @@ fn handle_vehicle_data(
                 .newest_drive_pos_ts_ms
                 .is_some_and(|s_ts| ts_ms.is_some_and(|p_ts| p_ts < s_ts))
             {
-                // Ignore a REST poll whose timestamp strictly predates the newest stream moving frame.
-                effects.push(Effect::RecordPosition {
-                    drive_id: state.active_drive_id,
-                });
+                // Ignore a REST poll whose timestamp strictly predates the newest stream moving frame:
+                // never insert an out-of-order stale position into the active drive.
                 effects.push(Effect::BroadcastSummary);
                 effects.push(Effect::ScheduleFetch { after_ms: 2_000 });
             } else if data.drive.shift_state.is_none()

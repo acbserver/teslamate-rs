@@ -26,11 +26,9 @@ use tm_db::analytics::{
 };
 use tm_db::extensions::{
     FeaturePrefs, FeaturePrefsPatch, JourneyPatch, PlaceOverrideInput,
-    collapse_repark_drive_rows, create_device_token, create_journey, create_pairing_code,
-    delete_journey, delete_pairing_code, delete_place_override, delete_push_sub,
-    get_journey_route, get_year_review, list_device_tokens, list_journeys, list_pairing_codes,
-    list_push_subs, patch_feature_prefs, redeem_pairing_code, revoke_device_token,
-    suggest_journeys, update_journey, upsert_place_override, upsert_push_sub,
+    collapse_repark_drive_rows, create_journey, delete_journey, delete_place_override,
+    get_journey_route, get_year_review, list_journeys, patch_feature_prefs,
+    suggest_journeys, update_journey, upsert_place_override,
 };
 use tm_db::queries::{
     CarSettingsPatch, GeofenceInput, SettingsPatch, create_geofence,
@@ -175,6 +173,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 use crate::grafana_store::CacheDomain;
 use crate::web_accounts::*;
+use crate::web_devices::*;
 use crate::web_exports::*;
 use crate::web_maintenance::*;
 use crate::web_middleware::*;
@@ -353,9 +352,19 @@ async fn car_sleep(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i16>,
 ) -> ApiRes<serde_json::Value> {
-    if let Some(tx) = state.car_cmds.read().await.get(&id).cloned() {
-        let _ = tx.send(CarActorCmd::SuspendLogging).await;
-    }
+    let tx = state
+        .car_cmds
+        .read()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("car {id} not active")))?;
+    tx.send(CarActorCmd::SuspendLogging).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("car {id} actor unavailable"),
+        )
+    })?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -363,9 +372,19 @@ async fn car_resume(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i16>,
 ) -> ApiRes<serde_json::Value> {
-    if let Some(tx) = state.car_cmds.read().await.get(&id).cloned() {
-        let _ = tx.send(CarActorCmd::ResumeLogging).await;
-    }
+    let tx = state
+        .car_cmds
+        .read()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("car {id} not active")))?;
+    tx.send(CarActorCmd::ResumeLogging).await.map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("car {id} actor unavailable"),
+        )
+    })?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -1096,247 +1115,6 @@ async fn places_override_delete(
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
-#[derive(Deserialize)]
-struct WeatherQuery {
-    lat: f64,
-    lon: f64,
-    ts_ms: i64,
-}
-
-async fn weather_lookup(
-    State(state): State<Arc<AppState>>,
-    Query(q): Query<WeatherQuery>,
-) -> ApiRes<Option<tm_db::extensions::WeatherPoint>> {
-    let point = crate::weather::fetch_or_get_weather(&state, q.lat, q.lon, q.ts_ms).await;
-    Ok(Json(point))
-}
-
-async fn device_tokens_list(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
-    let tokens = list_device_tokens(&state.pool).await.map_err(db_err)?;
-    let pairing_codes = list_pairing_codes(&state.pool).await.map_err(db_err)?;
-    Ok(Json(serde_json::json!({
-        "tokens": tokens,
-        "pairing_codes": pairing_codes,
-    })))
-}
-
-#[derive(Deserialize)]
-struct CreateDeviceTokenBody {
-    label: String,
-    #[serde(default = "default_readonly_scope")]
-    scope: String,
-    expires_days: Option<i64>,
-}
-
-fn default_readonly_scope() -> String {
-    "readonly".to_owned()
-}
-
-async fn device_tokens_create(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<CreateDeviceTokenBody>,
-) -> ApiRes<serde_json::Value> {
-    if !state.feature_prefs.read().await.device_tokens_enabled {
-        return Err((StatusCode::FORBIDDEN, "Device tokens are disabled".to_owned()));
-    }
-    let (plain, prefix, hash) = crate::device_auth::generate_device_token();
-    let expires_at = body
-        .expires_days
-        .filter(|&d| d > 0 && d <= 3650)
-        .map(|d| Utc::now().naive_utc() + chrono::Duration::days(d));
-    let summary = create_device_token(&state.pool, &body.label, &body.scope, &prefix, &hash, expires_at)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(serde_json::json!({
-        "token": plain,
-        "meta": summary,
-    })))
-}
-
-async fn device_tokens_revoke(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<i32>,
-) -> ApiRes<serde_json::Value> {
-    let ok = revoke_device_token(&state.pool, id).await.map_err(db_err)?;
-    state.verified_tokens.clear();
-    state.bump_auth_revocation();
-    Ok(Json(serde_json::json!({ "ok": ok })))
-}
-
-#[derive(Deserialize)]
-struct CreatePairingCodeBody {
-    label: String,
-    #[serde(default = "default_readonly_scope")]
-    scope: String,
-    ttl_minutes: Option<i64>,
-}
-
-async fn pairing_codes_create(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<CreatePairingCodeBody>,
-) -> ApiRes<serde_json::Value> {
-    if !state.feature_prefs.read().await.device_tokens_enabled {
-        return Err((StatusCode::FORBIDDEN, "Device tokens are disabled".to_owned()));
-    }
-    let (code, hash) = crate::device_auth::generate_pairing_code();
-    let ttl = body.ttl_minutes.unwrap_or(15).clamp(1, 1440);
-    let expires_at = Utc::now().naive_utc() + chrono::Duration::minutes(ttl);
-    let meta = create_pairing_code(&state.pool, &body.label, &body.scope, &hash, expires_at)
-        .await
-        .map_err(db_err)?;
-    Ok(Json(serde_json::json!({
-        "code": code,
-        "meta": meta,
-    })))
-}
-
-async fn pairing_codes_delete(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<i32>,
-) -> ApiRes<serde_json::Value> {
-    let ok = delete_pairing_code(&state.pool, id).await.map_err(db_err)?;
-    Ok(Json(serde_json::json!({ "ok": ok })))
-}
-
-#[derive(Deserialize)]
-struct RedeemPairingBody {
-    code: String,
-}
-
-async fn pairing_redeem(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<RedeemPairingBody>,
-) -> ApiRes<serde_json::Value> {
-    if !state.feature_prefs.read().await.device_tokens_enabled {
-        return Err((StatusCode::FORBIDDEN, "Device pairing is disabled".to_owned()));
-    }
-    let client_key = if state.config.trust_proxy_headers {
-        // Prefer proxy-supplied single-IP headers; for X-Forwarded-For take the rightmost
-        // entry appended by the trusted reverse proxy (never the spoofable leftmost value).
-        headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                headers
-                    .get_all("x-forwarded-for")
-                    .iter()
-                    .next_back()
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.rsplit(',').next())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("direct")
-    } else {
-        // Without a trusted reverse proxy (and over Unix sockets), never key rate-limits
-        // on attacker-controlled headers like User-Agent or X-Forwarded-For.
-        "direct"
-    };
-    if !state.pair_limiter.lock().await.allow_for_client(client_key) {
-        return Err((StatusCode::TOO_MANY_REQUESTS, "Too many pairing attempts".to_owned()));
-    }
-    let norm = crate::device_auth::normalize_pairing_code(&body.code);
-    if norm.len() != 8 {
-        return Err((StatusCode::BAD_REQUEST, "Invalid pairing code format".to_owned()));
-    }
-    let chash = crate::device_auth::sha256_hex(norm.as_bytes());
-    let (plain, prefix, thash) = crate::device_auth::generate_device_token();
-    let Some(meta) = redeem_pairing_code(&state.pool, &chash, &prefix, &thash)
-        .await
-        .map_err(db_err)?
-    else {
-        return Err((StatusCode::UNAUTHORIZED, "Pairing code invalid or expired".to_owned()));
-    };
-    Ok(Json(serde_json::json!({
-        "token": plain,
-        "meta": meta,
-    })))
-}
-
-async fn push_config_get(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
-    let pub_key = crate::web_push::ensure_vapid_public_key(&state)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let subs = list_push_subs(&state.pool).await.map_err(db_err)?;
-    let safe_subs: Vec<serde_json::Value> = subs
-        .into_iter()
-        .map(|s| {
-            let host = url::Url::parse(&s.endpoint)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_else(|| "unknown".to_owned());
-            serde_json::json!({
-                "id": s.id,
-                "endpoint_host": host,
-                "label": s.label,
-                "car_id": s.car_id,
-                "enabled": s.enabled,
-                "created_at": s.created_at,
-                "last_sent_at": s.last_sent_at,
-                "last_error": s.last_error,
-            })
-        })
-        .collect();
-    Ok(Json(serde_json::json!({
-        "vapid_public_key": pub_key,
-        "subscriptions": safe_subs,
-    })))
-}
-
-#[derive(Deserialize)]
-struct PushSubscribeBody {
-    endpoint: String,
-    p256dh: String,
-    auth: String,
-    #[serde(default)]
-    label: String,
-    car_id: Option<i16>,
-}
-
-async fn push_subscribe(
-    State(state): State<Arc<AppState>>,
-    Json(body): Json<PushSubscribeBody>,
-) -> ApiRes<serde_json::Value> {
-    crate::web_push::validate_push_endpoint(&body.endpoint)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let row = upsert_push_sub(
-        &state.pool,
-        &body.endpoint,
-        &body.p256dh,
-        &body.auth,
-        &body.label,
-        body.car_id,
-    )
-    .await
-    .map_err(db_err)?;
-    Ok(Json(serde_json::json!({ "id": row.id, "ok": true })))
-}
-
-async fn push_sub_delete(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<i32>,
-) -> ApiRes<serde_json::Value> {
-    let ok = delete_push_sub(&state.pool, id).await.map_err(db_err)?;
-    Ok(Json(serde_json::json!({ "ok": ok })))
-}
-
-async fn push_send_test(State(state): State<Arc<AppState>>) -> ApiRes<serde_json::Value> {
-    let payload = crate::web_push::PushPayload {
-        title: "TeslaMate-RS".to_owned(),
-        body: "Test Web Push notification succeeded.".to_owned(),
-        url: "/#/".to_owned(),
-        tag: "test-push".to_owned(),
-    };
-    let results = crate::web_push::send_push_to_all(&state, None, &payload, true).await;
-    Ok(Json(serde_json::json!({ "results": results })))
-}
-
-
-
-
 async fn post_geofence(
     State(state): State<Arc<AppState>>,
     Json(input): Json<GeofenceInput>,
@@ -1646,6 +1424,14 @@ mod tests {
         let (ws_tx, _) = broadcast::channel::<Arc<str>>(8);
         let (shutdown_tx, _) = watch::channel(false);
         let (mqtt_units_tx, _) = watch::channel(("km".to_owned(), "C".to_owned(), "bar".to_owned()));
+        let (car1_tx, mut car1_rx) = tokio::sync::mpsc::channel(16);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                while car1_rx.recv().await.is_some() {}
+            });
+        }
+        let mut car_cmds_map = HashMap::new();
+        car_cmds_map.insert(1_i16, car1_tx);
 
         let analytics_pool = pool.clone();
         Arc::new(AppState {
@@ -1664,7 +1450,7 @@ mod tests {
             mqtt_tx: None,
             mqtt_units_tx,
             mqtt_status: Arc::new(tm_io::MqttStatus::disabled("localhost".to_owned(), 1883, false)),
-            car_cmds: Arc::new(RwLock::new(HashMap::new())),
+            car_cmds: Arc::new(RwLock::new(car_cmds_map)),
             account_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             token_cache: Arc::new(RwLock::new(HashMap::new())),
             failed_accounts: Arc::new(RwLock::new(HashSet::new())),
@@ -2340,6 +2126,74 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.oneshot(import_req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[tokio::test]
+    async fn car_actor_weather_and_token_scope_guards_reject_invalid_targets() {
+        let state = make_test_state(None, false);
+        state.feature_prefs.write().await.device_tokens_enabled = true;
+        // Register car 2 with an immediately dropped receiver -> 503 Service Unavailable
+        {
+            let (dead_tx, dead_rx) = tokio::sync::mpsc::channel(1);
+            drop(dead_rx);
+            state.car_cmds.write().await.insert(2_i16, dead_tx);
+        }
+        let app = build_router(state);
+
+        let missing_car = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/999/sleep")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(missing_car).await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        let dead_actor = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/2/resume")
+            .header("sec-fetch-site", "same-origin")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(dead_actor).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        for bad_weather in [
+            "/api/weather?lat=91.5&lon=118.0&ts_ms=1700000000000",
+            "/api/weather?lat=24.48&lon=-181.0&ts_ms=1700000000000",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(bad_weather)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        }
+
+        let bad_tok_scope = Request::builder()
+            .method(Method::POST)
+            .uri("/api/device-tokens")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"label":"tablet","scope":"admin"}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bad_tok_scope).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let bad_pair_scope = Request::builder()
+            .method(Method::POST)
+            .uri("/api/device-tokens/pairing-codes")
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"label":"phone","scope":"root"}"#))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(bad_pair_scope).await.unwrap().status(),
             StatusCode::BAD_REQUEST
         );
     }

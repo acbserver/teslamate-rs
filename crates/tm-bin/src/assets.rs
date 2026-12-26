@@ -70,20 +70,14 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
             .unwrap()
     } else {
         let data: &'static [u8] = asset.data;
-        let raw_res = if data.len() >= 16 * 1024 {
-            tokio::task::spawn_blocking(move || {
-                let mut raw = Vec::new();
-                let mut dec = brotli::Decompressor::new(data, 4096);
-                dec.read_to_end(&mut raw).map(|_| raw)
-            })
-            .await
-            .ok()
-            .and_then(Result::ok)
-        } else {
+        let raw_res = tokio::task::spawn_blocking(move || {
             let mut raw = Vec::new();
             let mut dec = brotli::Decompressor::new(data, 4096);
-            dec.read_to_end(&mut raw).ok().map(|_| raw)
-        };
+            dec.read_to_end(&mut raw).map(|_| raw)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
         let Some(raw) = raw_res else {
             return Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)

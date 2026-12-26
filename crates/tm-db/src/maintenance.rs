@@ -149,16 +149,18 @@ pub async fn get_database_health_excluding(
            AND c.relname = ANY($1)
          ORDER BY pg_total_relation_size(c.oid) DESC, c.relname ASC",
     )
-    .bind(vec![
-        "positions".to_owned(),
-        "drives".to_owned(),
-        "charging_processes".to_owned(),
-        "charges".to_owned(),
-        "states".to_owned(),
-        "updates".to_owned(),
-        "addresses".to_owned(),
-        "geofences".to_owned(),
-    ])
+    .bind(
+        &[
+            "positions",
+            "drives",
+            "charging_processes",
+            "charges",
+            "states",
+            "updates",
+            "addresses",
+            "geofences",
+        ][..],
+    )
     .fetch_all(pool)
     .await?;
 
@@ -785,7 +787,7 @@ pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeCha
     let sum_cost: Decimal = rows
         .iter()
         .filter_map(|r| r.2)
-        .fold(Decimal::ZERO, |acc, v| acc + v)
+        .fold(Decimal::ZERO, |acc, v| acc.saturating_add(v))
         .round_dp(2);
     if has_any_cost {
         sqlx::query("UPDATE public.charging_processes SET cost = $2 WHERE id = $1")
@@ -1212,10 +1214,13 @@ pub async fn merge_cars(
 
     // Migrate additive extension & multi-account tables referencing `public.cars(id)`
     // before deleting `source_car_id` (`tm_journeys` and `tm_car_accounts` have ON DELETE CASCADE).
-    let has_journeys: bool =
-        sqlx::query_scalar("SELECT to_regclass('public.tm_journeys') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
+    let (has_journeys, has_push_subs, has_car_accounts): (bool, bool, bool) = sqlx::query_as(
+        "SELECT to_regclass('public.tm_journeys') IS NOT NULL,
+                to_regclass('private.tm_web_push_subs') IS NOT NULL,
+                to_regclass('private.tm_car_accounts') IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     if has_journeys {
         sqlx::query("UPDATE public.tm_journeys SET car_id = $2 WHERE car_id = $1")
             .bind(source_car_id)
@@ -1223,11 +1228,6 @@ pub async fn merge_cars(
             .execute(&mut *tx)
             .await?;
     }
-
-    let has_push_subs: bool =
-        sqlx::query_scalar("SELECT to_regclass('private.tm_web_push_subs') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
     if has_push_subs {
         sqlx::query("UPDATE private.tm_web_push_subs SET car_id = $2 WHERE car_id = $1")
             .bind(source_car_id)
@@ -1235,11 +1235,6 @@ pub async fn merge_cars(
             .execute(&mut *tx)
             .await?;
     }
-
-    let has_car_accounts: bool =
-        sqlx::query_scalar("SELECT to_regclass('private.tm_car_accounts') IS NOT NULL")
-            .fetch_one(&mut *tx)
-            .await?;
     if has_car_accounts {
         sqlx::query(
             "INSERT INTO private.tm_car_accounts (car_id, account_id, remote_eid, manual_override, last_seen_at)

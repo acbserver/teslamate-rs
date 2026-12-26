@@ -185,12 +185,13 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           for (let r = 0; r < frameMatch.row_count; r++) {
             const xvRaw = frameMatch.cols[xi]?.[r];
             const yvRaw = frameMatch.cols[yi]?.[r];
-            if (xvRaw == null || yvRaw == null) continue;
+            if (xvRaw == null || xvRaw === '' || yvRaw == null || yvRaw === '') continue;
             const xv = Number(xvRaw);
             const yv = Number(yvRaw);
             if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
-            const cvRaw = ci >= 0 ? Number(frameMatch.cols[ci]?.[r]) : undefined;
-            const cv = cvRaw != null && Number.isFinite(cvRaw) ? cvRaw : undefined;
+            const rawC = ci >= 0 ? frameMatch.cols[ci]?.[r] : undefined;
+            const cvNum = rawC != null && rawC !== '' ? Number(rawC) : undefined;
+            const cv = cvNum != null && Number.isFinite(cvNum) ? cvNum : undefined;
             rawRows.push({ xv, yv, cv, metaRef: { desc: metaDesc, rowIdx: r } });
           }
         } else {
@@ -215,12 +216,13 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             configs: colConfigs,
           };
           for (const r of table.rows) {
-            if (r[xi] == null || r[yi] == null) continue;
+            if (r[xi] == null || r[xi] === '' || r[yi] == null || r[yi] === '') continue;
             const xv = Number(r[xi]);
             const yv = Number(r[yi]);
             if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
-            const cvRaw = ci >= 0 ? Number(r[ci]) : undefined;
-            const cv = cvRaw != null && Number.isFinite(cvRaw) ? cvRaw : undefined;
+            const rawC = ci >= 0 ? r[ci] : undefined;
+            const cvNum = rawC != null && rawC !== '' ? Number(rawC) : undefined;
+            const cv = cvNum != null && Number.isFinite(cvNum) ? cvNum : undefined;
             rawRows.push({ xv, yv, cv, metaRef: { desc: metaDesc, rowRef: r } });
           }
         }
@@ -332,8 +334,11 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           configs: frameConfigs,
         };
         for (let r = 0; r < f.row_count; r++) {
-          const xv = Number(f.cols[xCol.idx]?.[r]);
-          const yv = Number(f.cols[yc.idx]?.[r]);
+          const xvRaw = f.cols[xCol.idx]?.[r];
+          const yvRaw = f.cols[yc.idx]?.[r];
+          if (xvRaw == null || xvRaw === '' || yvRaw == null || yvRaw === '') continue;
+          const xv = Number(xvRaw);
+          const yv = Number(yvRaw);
           if (Number.isFinite(xv) && Number.isFinite(yv)) {
             pts.push(buildPointItem(xv, yv, { desc: metaDesc, rowIdx: r }));
           }

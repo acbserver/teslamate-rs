@@ -91,7 +91,10 @@ export default function OsmMapImpl({
   useEffect(() => {
     const el = hostRef.current;
     if (!el || mapRef.current) return;
-    const initCenter = center ? toMapCoord(center[0], center[1]) : ([31.23, 121.47] as [number, number]);
+    const initCenter =
+      center && Number.isFinite(center[0]) && Number.isFinite(center[1])
+        ? toMapCoord(center[0], center[1])
+        : ([31.23, 121.47] as [number, number]);
     const canvasRenderer = L.canvas({ padding: 0.5 });
     canvasRendererRef.current = canvasRenderer;
     const map = L.map(el, {
@@ -201,18 +204,24 @@ export default function OsmMapImpl({
     const boundsPts: [number, number][] = [];
 
     if (polyline && polyline.length > 0) {
-      const pts = polyline.map(([la, lo]) => toMapCoord(la, lo));
-      pts.forEach((p) => boundsPts.push(p));
-      const pl = L.polyline(pts, { color: curAccent, weight: 3.5, opacity: 0.9 }).addTo(lg);
-      tracked.push({ layer: pl });
-      L.circleMarker(pts[0], { radius: 5, color: '#059669', fillColor: '#10b981', fillOpacity: 1 }).addTo(lg);
-      L.circleMarker(pts[pts.length - 1], { radius: 5, color: '#dc2626', fillColor: '#ef4444', fillOpacity: 1 }).addTo(lg);
+      const pts = polyline
+        .filter(([la, lo]) => Number.isFinite(la) && Number.isFinite(lo))
+        .map(([la, lo]) => toMapCoord(la, lo));
+      if (pts.length > 0) {
+        pts.forEach((p) => boundsPts.push(p));
+        const pl = L.polyline(pts, { color: curAccent, weight: 3.5, opacity: 0.9 }).addTo(lg);
+        tracked.push({ layer: pl });
+        L.circleMarker(pts[0], { radius: 5, color: '#059669', fillColor: '#10b981', fillOpacity: 1 }).addTo(lg);
+        L.circleMarker(pts[pts.length - 1], { radius: 5, color: '#dc2626', fillColor: '#ef4444', fillOpacity: 1 }).addTo(lg);
+      }
     }
 
     if (polylines && polylines.length > 0) {
       for (const seg of polylines) {
-        if (seg.length < 2) continue;
-        const pts = seg.map(([la, lo]) => toMapCoord(la, lo));
+        const pts = seg
+          .filter(([la, lo]) => Number.isFinite(la) && Number.isFinite(lo))
+          .map(([la, lo]) => toMapCoord(la, lo));
+        if (pts.length < 2) continue;
         pts.forEach((p) => boundsPts.push(p));
         const pl = L.polyline(pts, { color: curAccent, weight: 2.5, opacity: 0.78 }).addTo(lg);
         tracked.push({ layer: pl });
@@ -221,6 +230,7 @@ export default function OsmMapImpl({
 
     if (pins && pins.length > 0) {
       for (const pin of pins) {
+        if (!Number.isFinite(pin.lat) || !Number.isFinite(pin.lon)) continue;
         const pt = toMapCoord(pin.lat, pin.lon);
         boundsPts.push(pt);
         const c = pin.color || curAccent;
@@ -252,7 +262,7 @@ export default function OsmMapImpl({
       userMovedRef.current = false;
       lastZoomPropRef.current = zoom;
     }
-  }, [polyline, polylines, pins, gcj02]);
+  }, [polyline, polylines, pins, gcj02, zoom]);
 
   useEffect(() => {
     for (const item of themedLayersRef.current) {
@@ -268,7 +278,7 @@ export default function OsmMapImpl({
     const map = mapRef.current;
     if (!map) return;
 
-    if (!center) {
+    if (!center || !Number.isFinite(center[0]) || !Number.isFinite(center[1])) {
       centerCircleRef.current?.remove();
       centerCircleRef.current = null;
       centerHeadingMarkerRef.current?.remove();
@@ -299,7 +309,7 @@ export default function OsmMapImpl({
       centerCircleRef.current = null;
     }
 
-    if (heading != null && !Number.isNaN(heading)) {
+    if (heading != null && Number.isFinite(heading)) {
       centerDotMarkerRef.current?.remove();
       centerDotMarkerRef.current = null;
       const icon = L.divIcon({
@@ -375,7 +385,7 @@ export default function OsmMapImpl({
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    if (!cursorCoord) {
+    if (!cursorCoord || !Number.isFinite(cursorCoord[0]) || !Number.isFinite(cursorCoord[1])) {
       if (cursorMarkerRef.current) {
         cursorMarkerRef.current.remove();
         cursorMarkerRef.current = null;

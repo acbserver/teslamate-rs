@@ -359,8 +359,14 @@ pub(crate) fn api_vehicle_to_snapshot(v: &ApiVehicle) -> VehicleDataSnapshot {
             timestamp_ms: ds.and_then(|d| d.timestamp),
             latitude: drive_lat,
             longitude: drive_lon,
-            speed_kmh: ds.and_then(|d| d.speed).map(|m| miles_to_km(m).round() as i16),
-            power_kw: ds.and_then(|d| d.power).map(|p| p.round() as i16),
+            speed_kmh: ds
+                .and_then(|d| d.speed)
+                .filter(|m| m.is_finite())
+                .map(|m| miles_to_km(m).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16),
+            power_kw: ds
+                .and_then(|d| d.power)
+                .filter(|p| p.is_finite())
+                .map(|p| p.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16),
             heading: ds.and_then(|d| d.heading),
             shift_state: ds.and_then(|d| d.shift_state.clone()),
             active_route_destination: ds.and_then(|d| d.active_route_destination.clone()),
@@ -380,7 +386,10 @@ pub(crate) fn api_vehicle_to_snapshot(v: &ApiVehicle) -> VehicleDataSnapshot {
             est_battery_range_km: cs.and_then(|c| c.est_battery_range).map(miles_to_km),
             rated_battery_range_km: cs.and_then(|c| c.battery_range).map(miles_to_km),
             charge_energy_added: cs.and_then(|c| c.charge_energy_added),
-            charger_power: cs.and_then(|c| c.charger_power).map(|p| p.round() as i16),
+            charger_power: cs
+                .and_then(|c| c.charger_power)
+                .filter(|p| p.is_finite())
+                .map(|p| p.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16),
             charger_actual_current: cs.and_then(|c| c.charger_actual_current),
             charger_phases: cs.and_then(|c| c.charger_phases),
             charger_pilot_current: cs.and_then(|c| c.charger_pilot_current),
@@ -472,5 +481,17 @@ mod tests {
         assert!(pos.ideal_battery_range_km.is_none());
         assert_eq!(pos.drive_id, Some(10));
         assert_eq!(pos.elevation, Some(42));
+    }
+
+    #[test]
+    fn api_vehicle_to_snapshot_rejects_non_finite_speed_and_power() {
+        let mut v: ApiVehicle = serde_json::from_str(r#"{"id":1,"vehicle_id":2,"vin":"5YJ3"}"#).unwrap();
+        let mut ds: ApiDriveState = serde_json::from_str("{}").unwrap();
+        ds.speed = Some(f64::NAN);
+        ds.power = Some(f64::INFINITY);
+        v.drive_state = Some(ds);
+        let snap = api_vehicle_to_snapshot(&v);
+        assert_eq!(snap.drive.speed_kmh, None);
+        assert_eq!(snap.drive.power_kw, None);
     }
 }

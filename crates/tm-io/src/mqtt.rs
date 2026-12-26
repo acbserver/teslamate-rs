@@ -188,9 +188,8 @@ impl DirtyTracker {
                 {
                     return None;
                 }
-                let owned = topic_ref.to_owned();
-                self.last_hashes.insert(owned.clone(), digest);
-                return Some(owned);
+                self.last_hashes.insert(topic_ref.to_owned(), digest);
+                return Some(topic_ref.to_owned());
             }
         }
         let topic = build_topic(namespace, car_id, key);
@@ -249,6 +248,7 @@ fn write_plain_float(out: &mut String, val: f64) {
     if !val.is_finite() {
         return;
     }
+    let val = if val == 0.0 { 0.0 } else { val };
     if val.fract() == 0.0 {
         let _ = write!(out, "{val:.1}");
     } else {
@@ -1135,5 +1135,11 @@ mod tests {
         assert_eq!(discovery_fingerprint(&s), fp0);
         s.version = Some("2026.26.2".to_owned());
         assert_ne!(discovery_fingerprint(&s), fp0);
+    }
+
+    #[test]
+    fn plain_float_normalizes_negative_zero() {
+        assert_eq!(plain_float(-0.0), "0.0");
+        assert_eq!(plain_float(0.0), "0.0");
     }
 }

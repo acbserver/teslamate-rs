@@ -246,13 +246,22 @@ pub(crate) async fn optional_basic_auth(
         let hash = crate::device_auth::sha256_hex(bearer.as_bytes());
         let verified = if let Some((tid, scope)) = state.verified_tokens.get(&hash) {
             Some((tid, scope))
-        } else if let Ok(Some((tid, _, scope))) =
-            tm_db::extensions::verify_device_token_hash(&state.pool, &hash).await
-        {
-            state.verified_tokens.insert(hash, tid, scope.clone());
-            Some((tid, scope))
         } else {
-            None
+            match tm_db::extensions::verify_device_token_hash(&state.pool, &hash).await {
+                Ok(Some((tid, _, scope))) => {
+                    state.verified_tokens.insert(hash, tid, scope.clone());
+                    Some((tid, scope))
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(error = %e, "device token verification DB query failed");
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Database temporarily unavailable",
+                    )
+                        .into_response();
+                }
+            }
         };
         match verified {
             Some((token_id, scope)) => {

@@ -249,14 +249,16 @@ function parseHashRoute(): {
   if (path === 'dashboards') return { section: 'dashboards', dashUid: 'kOuP_Fggz' };
   if (path.startsWith('geo-fences')) {
     const mEdit = /^geo-fences\/(\d+)\/edit$/.exec(path);
-    const lat = params.get('lat') ? Number(params.get('lat')) : undefined;
-    const lng = params.get('lng') || params.get('lon');
-    const lon = lng ? Number(lng) : undefined;
+    const rawLat = params.get('lat')?.trim();
+    const rawLng = (params.get('lng') ?? params.get('lon'))?.trim();
+    const lat = rawLat ? Number(rawLat) : undefined;
+    const lon = rawLng ? Number(rawLng) : undefined;
+    const validCoords = Number.isFinite(lat) && Number.isFinite(lon);
     return {
       section: 'geofences',
       geoEditId: mEdit ? Number(mEdit[1]) : undefined,
-      geoLat: Number.isFinite(lat) ? lat : undefined,
-      geoLon: Number.isFinite(lon) ? lon : undefined,
+      geoLat: validCoords ? lat : undefined,
+      geoLon: validCoords ? lon : undefined,
     };
   }
   if (path === 'settings') return { section: 'settings' };
@@ -621,18 +623,20 @@ export function App() {
     const [path, qs] = cleaned.split('?');
     const params = new URLSearchParams(qs || '');
     const mEdit = /geo-fences\/(\d+)\/edit/.exec(path);
-    const lat = params.get('lat') ? Number(params.get('lat')) : undefined;
-    const lng = params.get('lng') || params.get('lon');
-    const lon = lng ? Number(lng) : undefined;
+    const rawLat = params.get('lat')?.trim();
+    const rawLng = (params.get('lng') ?? params.get('lon'))?.trim();
+    const lat = rawLat ? Number(rawLat) : undefined;
+    const lon = rawLng ? Number(rawLng) : undefined;
+    const validCoords = Number.isFinite(lat) && Number.isFinite(lon);
     setGeoInit({
       editId: mEdit ? Number(mEdit[1]) : undefined,
-      lat: Number.isFinite(lat) ? lat : undefined,
-      lon: Number.isFinite(lon) ? lon : undefined,
+      lat: validCoords ? lat : undefined,
+      lon: validCoords ? lon : undefined,
       nonce: Date.now(),
     });
     const hash = mEdit
       ? `#/geo-fences/${mEdit[1]}/edit`
-      : lat != null && lon != null
+      : validCoords
       ? `#/geo-fences/new?lat=${lat}&lng=${lon}`
       : '#/geo-fences';
     navigateSection('geofences', hash);

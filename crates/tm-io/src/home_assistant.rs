@@ -96,15 +96,21 @@ fn sanitize_id_segment(raw: &str) -> String {
         .to_owned()
 }
 
+fn sanitized_namespace(cfg: &MqttConfig) -> Option<String> {
+    clean_namespace(cfg)
+        .map(sanitize_id_segment)
+        .filter(|s| !s.is_empty())
+}
+
 fn node_id(cfg: &MqttConfig, car_id: i16) -> String {
-    match clean_namespace(cfg).map(sanitize_id_segment).filter(|s| !s.is_empty()) {
+    match sanitized_namespace(cfg) {
         Some(ns) => format!("teslamate_{ns}_{car_id}"),
         None => format!("teslamate_{car_id}"),
     }
 }
 
 fn device_identifier(cfg: &MqttConfig, car_id: i16) -> String {
-    match clean_namespace(cfg).map(sanitize_id_segment).filter(|s| !s.is_empty()) {
+    match sanitized_namespace(cfg) {
         Some(ns) => format!("teslamate_{ns}_car_{car_id}"),
         None => format!("teslamate_car_{car_id}"),
     }

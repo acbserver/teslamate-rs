@@ -1597,53 +1597,33 @@ async fn run_vehicle_actor(
                         let use_srtm = should_use_srtm(settings.use_streaming_api, &machine_state);
                         if let Some(pos) =
                             build_position(car.id, None, last_data.as_ref(), &app.srtm, use_srtm)
-                            && let Ok(pos_id) = batcher.insert_immediate(pos.clone()).await
                         {
-                            let lat_f = pos.latitude.to_f64().unwrap_or(0.0);
-                            let lon_f = pos.longitude.to_f64().unwrap_or(0.0);
-                            let gf_id = {
-                                let gfs = app.geofences.read().await;
-                                match_geofence(&gfs, lat_f, lon_f).map(|g| g.id)
-                            };
-                            let addr_id = app
-                                .geocoder
-                                .find_cached_address(&app.pool, pos.latitude, pos.longitude)
-                                .await;
-                            let dt = ts_ms_to_naive(ts_ms);
-                            if let Ok(cp) = start_charging_process(&app.pool, car.id, pos_id, dt, addr_id, gf_id).await {
-                                machine_state.active_charging_id = Some(cp.id);
-                                if addr_id.is_none() {
-                                    let app_bg = Arc::clone(&app);
-                                    let cp_id = cp.id;
-                                    let lat_d = pos.latitude;
-                                    let lon_d = pos.longitude;
-                                    tokio::spawn(async move {
-                                        if let Some(resolved_id) = app_bg
-                                            .geocoder
-                                            .find_or_lookup_address(&app_bg.pool, lat_d, lon_d, "en")
-                                            .await
-                                        {
-                                            let _ = sqlx::query(
-                                                "UPDATE public.charging_processes SET address_id = $1 WHERE id = $2 AND address_id IS NULL",
-                                            )
-                                            .bind(resolved_id)
-                                            .bind(cp_id)
-                                            .execute(&app_bg.pool)
-                                            .await;
-                                            app_bg
-                                                .grafana
-                                                .cache
-                                                .invalidate_domain(crate::grafana_store::CacheDomain::Charges)
-                                                .await;
+                            let pos_lat = pos.latitude;
+                            let pos_lon = pos.longitude;
+                            if let Ok(pos_id) = batcher.insert_immediate(pos).await {
+                                let lat_f = pos_lat.to_f64().unwrap_or(0.0);
+                                let lon_f = pos_lon.to_f64().unwrap_or(0.0);
+                                let gf_id = {
+                                    let gfs = app.geofences.read().await;
+                                    match_geofence(&gfs, lat_f, lon_f).map(|g| g.id)
+                                };
+                                let addr_id = app
+                                    .geocoder
+                                    .find_cached_address(&app.pool, pos_lat, pos_lon)
+                                    .await;
+                                let dt = ts_ms_to_naive(ts_ms);
+                                if let Ok(cp) = start_charging_process(&app.pool, car.id, pos_id, dt, addr_id, gf_id).await {
+                                    machine_state.active_charging_id = Some(cp.id);
+                                    if addr_id.is_none() {
+                                        spawn_charge_address_backfill(&app, cp.id, pos_lat, pos_lon);
+                                    }
+                                    if let Some(ref d) = last_data
+                                        && let Some(nc) = build_charge(d)
+                                    {
+                                        let sample_ts = d.charge.timestamp_ms.or(d.timestamp_ms);
+                                        if insert_charge(&app.pool, cp.id, &nc).await.is_ok() {
+                                            last_charge_ts_ms = sample_ts;
                                         }
-                                    });
-                                }
-                                if let Some(ref d) = last_data
-                                    && let Some(nc) = build_charge(d)
-                                {
-                                    let sample_ts = d.charge.timestamp_ms.or(d.timestamp_ms);
-                                    if insert_charge(&app.pool, cp.id, &nc).await.is_ok() {
-                                        last_charge_ts_ms = sample_ts;
                                     }
                                 }
                             }
@@ -1783,28 +1763,7 @@ async fn run_vehicle_actor(
                                 if addr_id.is_none()
                                     && let Some((lat_d, lon_d)) = coords_dec
                                 {
-                                    let app_bg = Arc::clone(&app);
-                                    let cp_id = cp.id;
-                                    tokio::spawn(async move {
-                                        if let Some(resolved_id) = app_bg
-                                            .geocoder
-                                            .find_or_lookup_address(&app_bg.pool, lat_d, lon_d, "en")
-                                            .await
-                                        {
-                                            let _ = sqlx::query(
-                                                "UPDATE public.charging_processes SET address_id = $1 WHERE id = $2 AND address_id IS NULL",
-                                            )
-                                            .bind(resolved_id)
-                                            .bind(cp_id)
-                                            .execute(&app_bg.pool)
-                                            .await;
-                                            app_bg
-                                                .grafana
-                                                .cache
-                                                .invalidate_domain(crate::grafana_store::CacheDomain::Charges)
-                                                .await;
-                                        }
-                                    });
+                                    spawn_charge_address_backfill(&app, cp.id, lat_d, lon_d);
                                 }
                                 let mut min_charge_dt = pos_dt;
                                 if let Some(mut first_nc) = build_charge(&start_snapshot) {
@@ -1970,13 +1929,50 @@ async fn run_vehicle_actor(
     }
 }
 
+fn spawn_charge_address_backfill(
+    app: &Arc<AppState>,
+    cp_id: i32,
+    lat_d: rust_decimal::Decimal,
+    lon_d: rust_decimal::Decimal,
+) {
+    let app_bg = Arc::clone(app);
+    tokio::spawn(async move {
+        if let Some(resolved_id) = app_bg
+            .geocoder
+            .find_or_lookup_address(&app_bg.pool, lat_d, lon_d, "en")
+            .await
+        {
+            let _ = sqlx::query(
+                "UPDATE public.charging_processes SET address_id = $1 WHERE id = $2 AND address_id IS NULL",
+            )
+            .bind(resolved_id)
+            .bind(cp_id)
+            .execute(&app_bg.pool)
+            .await;
+            app_bg
+                .grafana
+                .cache
+                .invalidate_domain(crate::grafana_store::CacheDomain::Charges)
+                .await;
+        }
+    });
+}
+
 async fn sleep_or_stop(stop_rx: &mut watch::Receiver<bool>, secs: u64) -> bool {
     if *stop_rx.borrow() {
         return true;
     }
-    tokio::select! {
-        res = stop_rx.changed() => res.is_err() || *stop_rx.borrow(),
-        _ = tokio::time::sleep(Duration::from_secs(secs)) => false,
+    let sleep = tokio::time::sleep(Duration::from_secs(secs));
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    return true;
+                }
+            }
+            () = &mut sleep => return false,
+        }
     }
 }
 
@@ -2032,6 +2028,7 @@ async fn run_stream_supervisor(
                         "401 Unauthorized (streaming, 5 consecutive failures)",
                     )
                     .await;
+                    let _ = app.recompute_car_bindings().await;
                     break;
                 }
                 let backoff = (5u64 << consecutive_stream_401s.min(4)).min(60);

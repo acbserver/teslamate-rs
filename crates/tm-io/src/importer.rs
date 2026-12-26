@@ -4,9 +4,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Duration, NaiveDateTime};
 use serde::{Deserialize, Serialize};
+use tm_core::units::KM_PER_MILE;
 use tm_core::{ChargeSnapshot, DriveSnapshot, VehicleDataSnapshot};
-
-const KM_FACTOR: f64 = 0.62137119223733;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportCsvFile {
@@ -121,14 +120,9 @@ where
     FRej: FnMut(RejectedImportRow) -> Result<(), E>,
     E: From<std::io::Error>,
 {
-    let Some(mut headers) = read_csv_record(&mut reader)? else {
+    let Some(headers) = read_csv_record(&mut reader)? else {
         return Ok(());
     };
-    if let Some(first) = headers.first_mut()
-        && let Some(stripped) = first.strip_prefix('\u{feff}')
-    {
-        *first = stripped.to_owned();
-    }
     if headers.len() == 1 {
         if !headers[0].trim().is_empty() {
             on_reject(RejectedImportRow {
@@ -141,6 +135,7 @@ where
     }
 
     let col_count = headers.len();
+    let date_col_idx = headers.iter().position(|h| h == "Date");
     let mut row_number = 1usize;
 
     while let Some(fields) = read_csv_record(&mut reader)? {
@@ -157,7 +152,7 @@ where
             continue;
         }
 
-        match parse_row(row_number, &headers, &fields, tz_offset_secs) {
+        match parse_row(row_number, date_col_idx, &headers, &fields, tz_offset_secs) {
             Ok(row) => on_row(row)?,
             Err(rej) => on_reject(rej)?,
         }
@@ -374,11 +369,11 @@ fn round_to(val: f64, decimals: u32) -> f64 {
 }
 
 fn miles_to_km(miles: f64, decimals: u32) -> f64 {
-    round_to(miles / KM_FACTOR, decimals)
+    round_to(miles * KM_PER_MILE, decimals)
 }
 
 fn mph_to_kmh(mph: f64) -> Option<i16> {
-    let kmh = (mph / KM_FACTOR).round();
+    let kmh = (mph * KM_PER_MILE).round();
     if kmh >= i16::MIN as f64 && kmh <= i16::MAX as f64 {
         Some(kmh as i16)
     } else {
@@ -404,17 +399,14 @@ fn within_numeric(val: f64, precision: u32, scale: u32) -> bool {
 
 fn parse_row(
     row_number: usize,
+    date_col_idx: Option<usize>,
     headers: &[String],
     fields: &[String],
     tz_offset_secs: i32,
 ) -> Result<ImportedRow, RejectedImportRow> {
-    let mut date_str: Option<&str> = None;
-    for (h, val) in headers.iter().zip(fields.iter()) {
-        if h == "Date" {
-            date_str = normalize_raw(val);
-            break;
-        }
-    }
+    let date_str = date_col_idx
+        .and_then(|idx| fields.get(idx))
+        .and_then(|val| normalize_raw(val));
 
     let Some(local_dt) = date_str.and_then(parse_teslafi_datetime) else {
         return Err(RejectedImportRow {
@@ -584,7 +576,7 @@ fn parse_row(
                 None => invalid_fields.push("charge_state.est_battery_range".to_owned()),
             },
             "odometer" => match parse_f64_strict(val) {
-                Some(mi) if (0.0..6_200_000.0).contains(&mi) => {
+                Some(mi) if mi > 0.0 && mi < 6_200_000.0 => {
                     snapshot.odometer_km = Some(miles_to_km(mi, 6));
                 }
                 _ => invalid_fields.push("vehicle_state.odometer".to_owned()),

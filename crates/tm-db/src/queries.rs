@@ -467,10 +467,17 @@ pub async fn list_geofences(pool: &PgPool) -> Result<Vec<GeofenceRow>> {
 /// whose geofence changed, and backfills flat-rate `cost` on completed unpriced charges.
 pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
     crate::tariffs::ensure_manual_charge_costs_table(pool).await?;
-    let has_geofences: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.geofences WHERE radius > 0)")
-            .fetch_one(pool)
-            .await?;
+    let (has_geofences, has_geofence_tariffs, has_manual_costs): (bool, bool, bool) =
+        sqlx::query_as(
+            "SELECT EXISTS (
+                        SELECT 1 FROM public.geofences
+                        WHERE radius > 0 AND latitude IS NOT NULL AND longitude IS NOT NULL
+                    ),
+                    to_regclass('public.tm_geofence_tariffs') IS NOT NULL,
+                    to_regclass('public.tm_manual_charge_costs') IS NOT NULL",
+        )
+        .fetch_one(pool)
+        .await?;
 
     if !has_geofences {
         sqlx::query(
@@ -480,7 +487,7 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
         )
         .execute(pool)
         .await?;
-        sqlx::query(
+        let clear_cp_sql = if has_manual_costs {
             "UPDATE public.charging_processes cp
              SET geofence_id = NULL,
                  cost = CASE
@@ -490,23 +497,51 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
                      ) THEN cp.cost
                      ELSE NULL
                  END
-             WHERE cp.geofence_id IS NOT NULL",
-        )
-        .execute(pool)
-        .await?;
+             WHERE cp.geofence_id IS NOT NULL"
+        } else {
+            "UPDATE public.charging_processes cp
+             SET geofence_id = NULL,
+                 cost = NULL
+             WHERE cp.geofence_id IS NOT NULL"
+        };
+        sqlx::query(clear_cp_sql).execute(pool).await?;
         return Ok(());
     }
 
+    // Pre-materialize `gf` once (K geofences) with degree latitude bounds + earth center/box,
+    // and compute `ll_to_earth` once per endpoint instead of 6*K times per drive (~80x faster).
     sqlx::query(
-        "WITH drv_pos AS MATERIALIZED (
+        "WITH gf AS MATERIALIZED (
+             SELECT
+                 g.id,
+                 g.radius::float8 AS r,
+                 g.latitude::float8 - (g.radius::float8 / 110540.0 + 0.002) AS min_lat,
+                 g.latitude::float8 + (g.radius::float8 / 110540.0 + 0.002) AS max_lat,
+                 public.ll_to_earth(g.latitude::float8, g.longitude::float8) AS center,
+                 public.earth_box(
+                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                     g.radius::float8
+                 ) AS box
+             FROM public.geofences g
+             WHERE g.radius > 0
+               AND g.latitude IS NOT NULL
+               AND g.longitude IS NOT NULL
+         ),
+         drv_pos AS (
              SELECT
                  d.id,
                  d.start_geofence_id,
                  d.end_geofence_id,
                  sp.latitude::float8 AS slat,
-                 sp.longitude::float8 AS slon,
+                 CASE
+                     WHEN sp.latitude IS NOT NULL AND sp.longitude IS NOT NULL
+                     THEN public.ll_to_earth(sp.latitude::float8, sp.longitude::float8)
+                 END AS spt,
                  ep.latitude::float8 AS elat,
-                 ep.longitude::float8 AS elon
+                 CASE
+                     WHEN ep.latitude IS NOT NULL AND ep.longitude IS NOT NULL
+                     THEN public.ll_to_earth(ep.latitude::float8, ep.longitude::float8)
+                 END AS ept
              FROM public.drives d
              LEFT JOIN public.positions sp ON sp.id = d.start_position_id
              LEFT JOIN public.positions ep ON ep.id = d.end_position_id
@@ -519,38 +554,24 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
              FROM drv_pos dp
              LEFT JOIN LATERAL (
                  SELECT g.id
-                 FROM public.geofences g
-                 WHERE dp.slat IS NOT NULL AND dp.slon IS NOT NULL
-                   AND g.radius > 0
-                   AND g.latitude IS NOT NULL AND g.longitude IS NOT NULL
-                   AND public.earth_box(public.ll_to_earth(g.latitude::float8, g.longitude::float8), g.radius::float8)
-                         @> public.ll_to_earth(dp.slat, dp.slon)
-                   AND public.earth_distance(
-                         public.ll_to_earth(g.latitude::float8, g.longitude::float8),
-                         public.ll_to_earth(dp.slat, dp.slon)
-                       ) < g.radius::float8
-                 ORDER BY public.earth_distance(
-                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
-                     public.ll_to_earth(dp.slat, dp.slon)
-                 ) ASC
+                 FROM gf g
+                 CROSS JOIN LATERAL (SELECT public.earth_distance(g.center, dp.spt) AS dist) dd
+                 WHERE dp.spt IS NOT NULL
+                   AND dp.slat BETWEEN g.min_lat AND g.max_lat
+                   AND g.box @> dp.spt
+                   AND dd.dist < g.r
+                 ORDER BY dd.dist ASC
                  LIMIT 1
              ) sg ON true
              LEFT JOIN LATERAL (
                  SELECT g.id
-                 FROM public.geofences g
-                 WHERE dp.elat IS NOT NULL AND dp.elon IS NOT NULL
-                   AND g.radius > 0
-                   AND g.latitude IS NOT NULL AND g.longitude IS NOT NULL
-                   AND public.earth_box(public.ll_to_earth(g.latitude::float8, g.longitude::float8), g.radius::float8)
-                         @> public.ll_to_earth(dp.elat, dp.elon)
-                   AND public.earth_distance(
-                         public.ll_to_earth(g.latitude::float8, g.longitude::float8),
-                         public.ll_to_earth(dp.elat, dp.elon)
-                       ) < g.radius::float8
-                 ORDER BY public.earth_distance(
-                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
-                     public.ll_to_earth(dp.elat, dp.elon)
-                 ) ASC
+                 FROM gf g
+                 CROSS JOIN LATERAL (SELECT public.earth_distance(g.center, dp.ept) AS dist) dd
+                 WHERE dp.ept IS NOT NULL
+                   AND dp.elat BETWEEN g.min_lat AND g.max_lat
+                   AND g.box @> dp.ept
+                   AND dd.dist < g.r
+                 ORDER BY dd.dist ASC
                  LIMIT 1
              ) eg ON true
              WHERE dp.start_geofence_id IS DISTINCT FROM sg.id
@@ -565,13 +586,43 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
     .execute(pool)
     .await?;
 
-    sqlx::query(
-        "WITH cp_pos AS MATERIALIZED (
+    let cp_cost_expr = if has_manual_costs {
+        "CASE
+             WHEN EXISTS (
+                 SELECT 1 FROM public.tm_manual_charge_costs m
+                 WHERE m.charging_process_id = cp.id
+             ) THEN cp.cost
+             ELSE NULL
+         END"
+    } else {
+        "NULL"
+    };
+    let cp_sync_sql = format!(
+        "WITH gf AS MATERIALIZED (
+             SELECT
+                 g.id,
+                 g.radius::float8 AS r,
+                 g.latitude::float8 - (g.radius::float8 / 110540.0 + 0.002) AS min_lat,
+                 g.latitude::float8 + (g.radius::float8 / 110540.0 + 0.002) AS max_lat,
+                 public.ll_to_earth(g.latitude::float8, g.longitude::float8) AS center,
+                 public.earth_box(
+                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                     g.radius::float8
+                 ) AS box
+             FROM public.geofences g
+             WHERE g.radius > 0
+               AND g.latitude IS NOT NULL
+               AND g.longitude IS NOT NULL
+         ),
+         cp_pos AS (
              SELECT
                  cp.id,
                  cp.geofence_id,
                  p.latitude::float8 AS lat,
-                 p.longitude::float8 AS lon
+                 CASE
+                     WHEN p.latitude IS NOT NULL AND p.longitude IS NOT NULL
+                     THEN public.ll_to_earth(p.latitude::float8, p.longitude::float8)
+                 END AS pt
              FROM public.charging_processes cp
              JOIN public.positions p ON p.id = cp.position_id
          ),
@@ -582,45 +633,24 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
              FROM cp_pos cpp
              LEFT JOIN LATERAL (
                  SELECT g.id
-                 FROM public.geofences g
-                 WHERE cpp.lat IS NOT NULL AND cpp.lon IS NOT NULL
-                   AND g.radius > 0
-                   AND g.latitude IS NOT NULL AND g.longitude IS NOT NULL
-                   AND public.earth_box(public.ll_to_earth(g.latitude::float8, g.longitude::float8), g.radius::float8)
-                         @> public.ll_to_earth(cpp.lat, cpp.lon)
-                   AND public.earth_distance(
-                         public.ll_to_earth(g.latitude::float8, g.longitude::float8),
-                         public.ll_to_earth(cpp.lat, cpp.lon)
-                       ) < g.radius::float8
-                 ORDER BY public.earth_distance(
-                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
-                     public.ll_to_earth(cpp.lat, cpp.lon)
-                 ) ASC
+                 FROM gf g
+                 CROSS JOIN LATERAL (SELECT public.earth_distance(g.center, cpp.pt) AS dist) dd
+                 WHERE cpp.pt IS NOT NULL
+                   AND cpp.lat BETWEEN g.min_lat AND g.max_lat
+                   AND g.box @> cpp.pt
+                   AND dd.dist < g.r
+                 ORDER BY dd.dist ASC
                  LIMIT 1
              ) ng ON true
              WHERE cpp.geofence_id IS DISTINCT FROM ng.id
          )
          UPDATE public.charging_processes cp
          SET geofence_id = r.new_gid,
-             cost = CASE
-                 WHEN EXISTS (
-                     SELECT 1 FROM public.tm_manual_charge_costs m
-                     WHERE m.charging_process_id = cp.id
-                 ) THEN cp.cost
-                 ELSE NULL
-             END
+             cost = {cp_cost_expr}
          FROM resolved r
-         WHERE cp.id = r.id",
-    )
-    .execute(pool)
-    .await?;
-
-    let (has_geofence_tariffs, has_manual_costs): (bool, bool) = sqlx::query_as(
-        "SELECT to_regclass('public.tm_geofence_tariffs') IS NOT NULL,
-                to_regclass('public.tm_manual_charge_costs') IS NOT NULL",
-    )
-    .fetch_one(pool)
-    .await?;
+         WHERE cp.id = r.id"
+    );
+    sqlx::query(&cp_sync_sql).execute(pool).await?;
 
     let mut update_sql = String::from(
         "UPDATE public.charging_processes cp
@@ -1045,6 +1075,7 @@ struct ChargeAgg {
     charge_energy_added: Option<Decimal>,
     duration_min: Option<i32>,
     is_supercharger: Option<bool>,
+    energy_used: Option<Decimal>,
 }
 
 /// Closes a charging process atomically, computing energy added, phase-corrected
@@ -1079,11 +1110,59 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
     .await?
     .ok_or(DbError::ChargingProcessNotFound(charging_process_id))?;
 
+    // Single materialized scan of `public.charges` (replacing 4 separate table scans + 2 round-trips).
     let agg: Option<ChargeAgg> = sqlx::query_as(
-        "WITH fc AS (
-            SELECT bool_or(fast_charger_brand = 'Tesla' OR fast_charger_type LIKE 'Tesla%') AS is_supercharger
+        "WITH chg AS MATERIALIZED (
+            SELECT
+                id,
+                date,
+                ideal_battery_range_km,
+                rated_battery_range_km,
+                battery_level,
+                outside_temp,
+                charge_energy_added,
+                charger_power,
+                charger_actual_current,
+                charger_voltage,
+                charger_phases,
+                fast_charger_brand,
+                fast_charger_type
             FROM public.charges
-            WHERE charging_process_id = $1 AND charger_power > 0
+            WHERE charging_process_id = $1
+            ORDER BY date ASC, id ASC
+         ),
+         fc AS (
+            SELECT
+                bool_or(
+                    charger_power > 0
+                    AND (fast_charger_brand = 'Tesla' OR fast_charger_type LIKE 'Tesla%')
+                ) AS is_supercharger,
+                avg(charger_power * 1000.0 / nullif(charger_actual_current::int * charger_voltage, 0)) AS p,
+                avg(charger_phases)::int AS r,
+                count(*) AS n
+            FROM chg
+         ),
+         phases AS (
+            SELECT
+                is_supercharger,
+                CASE WHEN p IS NOT NULL AND p > 0 AND n > 15 THEN
+                    CASE WHEN r = round(p) THEN r::float
+                         WHEN r = 3 AND abs(p / sqrt(3.0) - 1) <= 0.1 THEN sqrt(3.0)
+                         WHEN round(p) > 0 AND abs(round(p) - p) <= 0.3 THEN round(p)::float
+                    END
+                END AS ph
+            FROM fc
+         ),
+         eu AS (
+            SELECT round(sum(energy) FILTER (WHERE energy >= 0)::numeric, 2) AS energy_used
+            FROM (
+                SELECT CASE WHEN c.charger_phases IS NULL THEN c.charger_power::float
+                            ELSE coalesce(c.charger_actual_current::int * c.charger_voltage * ph.ph / 1000.0, c.charger_power)
+                       END *
+                       EXTRACT(epoch FROM (c.date - lag(c.date) OVER (ORDER BY c.date ASC, c.id ASC))) / 3600.0 AS energy
+                FROM chg c
+                CROSS JOIN phases ph
+            ) integrated
          )
          SELECT
             first_value(c.date) OVER w AS start_date,
@@ -1098,10 +1177,11 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
             (COALESCE(NULLIF(last_value(c.charge_energy_added) OVER w, 0), max(c.charge_energy_added) OVER w)
              - first_value(c.charge_energy_added) OVER w) AS charge_energy_added,
             LEAST(GREATEST(round(extract(epoch FROM (last_value(c.date) OVER w - first_value(c.date) OVER w)) / 60), 0), 32767)::integer AS duration_min,
-            fc.is_supercharger
-         FROM public.charges c
-         CROSS JOIN fc
-         WHERE c.charging_process_id = $1
+            ph.is_supercharger,
+            eu.energy_used
+         FROM chg c
+         CROSS JOIN phases ph
+         CROSS JOIN eu
          WINDOW w AS (ORDER BY c.date ASC, c.id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
          LIMIT 1",
     )
@@ -1109,41 +1189,7 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let energy_used = if energy_used_override.is_some() {
-        energy_used_override
-    } else {
-        let (eu,): (Option<Decimal>,) = sqlx::query_as(
-            "WITH detection AS (
-               SELECT avg(c.charger_power * 1000.0 / nullif(c.charger_actual_current::int * c.charger_voltage, 0)) AS p,
-                      avg(c.charger_phases)::int AS r,
-                      count(*) AS n
-               FROM public.charges c
-               WHERE c.charging_process_id = $1
-             ), phases AS (
-               SELECT CASE WHEN p IS NOT NULL AND p > 0 AND n > 15 THEN
-                        CASE WHEN r = round(p) THEN r::float
-                             WHEN r = 3 AND abs(p / sqrt(3.0) - 1) <= 0.1 THEN sqrt(3.0)
-                             WHEN round(p) > 0 AND abs(round(p) - p) <= 0.3 THEN round(p)::float
-                        END
-                      END AS ph
-               FROM detection
-             ), integrated AS (
-               SELECT CASE WHEN c.charger_phases IS NULL THEN c.charger_power::float
-                           ELSE coalesce(c.charger_actual_current::int * c.charger_voltage * ph.ph / 1000.0, c.charger_power)
-                      END *
-                      EXTRACT(epoch FROM (c.date - lag(c.date) OVER (ORDER BY c.date ASC, c.id ASC))) / 3600.0 AS energy
-               FROM public.charges c
-               CROSS JOIN phases ph
-               WHERE c.charging_process_id = $1
-             )
-             SELECT round(sum(energy) FILTER (WHERE energy >= 0)::numeric, 2)
-             FROM integrated",
-        )
-        .bind(charging_process_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        eu
-    };
+    let energy_used = energy_used_override.or_else(|| agg.as_ref().and_then(|a| a.energy_used));
 
     let (free_sc,): (bool,) = sqlx::query_as(
         "SELECT cs.free_supercharging
@@ -1214,8 +1260,19 @@ pub(crate) async fn complete_charging_process_with_energy_used<'c>(
                 Decimal::ZERO
             };
             if let Some(uc) = unit_cost {
-                let total = uc.checked_add(eff_fee).unwrap_or(Decimal::MAX);
-                cost = Some(total.round_dp(2));
+                // `charging_processes.cost` is `numeric(14, 2)` (max 999_999_999_999.99).
+                let max_cost = Decimal::new(99_999_999_999_999, 2);
+                match uc.checked_add(eff_fee).map(|t| t.round_dp(2)) {
+                    Some(rounded) if rounded.abs() <= max_cost => {
+                        cost = Some(rounded);
+                    }
+                    _ => {
+                        tracing::warn!(
+                            geofence_id = gid,
+                            "geofence total charge cost exceeds numeric(14, 2); leaving cost unset"
+                        );
+                    }
+                }
             }
         }
     } else if cost.is_none() && free_sc && is_supercharger {

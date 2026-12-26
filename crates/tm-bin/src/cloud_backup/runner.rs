@@ -81,6 +81,9 @@ pub(super) async fn upload_snapshot_from_rx(
     }
 
     let tot = chunk_hashes.len();
+    if tot == 0 || total_raw_bytes == 0 {
+        return Err("pg_dump produced 0 bytes; refusing to upload empty cloud snapshot".to_owned());
+    }
     let dedup_pct = if tot > 0 {
         ((reused_chunks as f64 / tot as f64) * 1000.0).round() / 10.0
     } else {
@@ -163,7 +166,9 @@ pub async fn run_incremental_cloud_backup(
     };
 
     let existing = storage.list_existing_chunks().await?;
-    let pg_dump = resolve_pg_dump_bin(pg_dump_override.as_deref())
+    let pg_dump = tokio::task::spawn_blocking(move || resolve_pg_dump_bin(pg_dump_override.as_deref()))
+        .await
+        .map_err(|e| format!("pg_dump resolver join failed: {e}"))?
         .ok_or_else(|| "pg_dump executable not found".to_owned())?;
 
     {
@@ -188,10 +193,12 @@ pub async fn run_incremental_cloud_backup(
         let _ = child.wait();
         return Err("failed to capture pg_dump stdout".to_owned());
     };
-    let stderr_thread = child.stderr.take().map(|se| {
+    let stderr_thread = child.stderr.take().map(|mut se| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = se.take(64 * 1024).read_to_end(&mut buf);
+            let _ = (&mut se).take(64 * 1024).read_to_end(&mut buf);
+            // Drain remaining stderr to EOF so verbose pg_dump notices never trigger SIGPIPE.
+            let _ = std::io::copy(&mut se, &mut std::io::sink());
             String::from_utf8_lossy(&buf).into_owned()
         })
     });

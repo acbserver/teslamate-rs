@@ -90,14 +90,18 @@ pub struct VehicleSummary {
 
 impl VehicleSummary {
     pub fn apply_state(&mut self, st: &VehicleState, now_unix_ms: i64) {
-        self.state = st.phase.as_summary_str().to_owned();
+        let next = st.phase.as_summary_str();
+        if self.state != next || self.since_unix_ms <= 0 {
+            self.state = next.to_owned();
+            self.since_unix_ms = now_unix_ms;
+        }
         self.healthy = st.healthy;
-        self.since_unix_ms = now_unix_ms;
     }
 
     pub fn apply_vehicle_data(&mut self, d: &VehicleDataSnapshot) {
         if let Some(ref name) = d.display_name
             && !name.is_empty()
+            && self.display_name.as_deref() != Some(name.as_str())
         {
             self.display_name = Some(name.clone());
         }
@@ -121,12 +125,17 @@ impl VehicleSummary {
         self.charger_actual_current = d.charge.charger_actual_current;
         self.charger_voltage = d.charge.charger_voltage;
         self.charge_port_door_open = d.charge.charge_port_door_open;
+        let explicit_disconnected = d.charge.charging_state.as_deref() == Some("Disconnected");
         self.plugged_in = d
             .charge
             .conn_charge_cable
             .as_deref()
             .map(|c| c != "<invalid>" && !c.is_empty())
-            .or(d.charge.charge_port_door_open);
+            .or(if explicit_disconnected {
+                Some(false)
+            } else {
+                d.charge.charge_port_door_open
+            });
         self.scheduled_charging_start_time = d.charge.scheduled_charging_start_time;
         self.charge_limit_soc = d.charge.charge_limit_soc;
         self.time_to_full_charge = d.charge.time_to_full_charge;
@@ -158,7 +167,10 @@ impl VehicleSummary {
         self.center_display_state = d.center_display_state;
 
         if let Some(ref v) = d.car_version {
-            self.version = v.split(' ').next().map(ToOwned::to_owned);
+            let next_ver = v.split(' ').next().filter(|s| !s.is_empty());
+            if self.version.as_deref() != next_ver {
+                self.version = next_ver.map(ToOwned::to_owned);
+            }
         }
         self.update_available = d
             .update_status
@@ -184,5 +196,40 @@ impl VehicleSummary {
         self.active_route_miles_to_arrival = d.drive.active_route_miles_to_arrival;
         self.active_route_minutes_to_arrival = d.drive.active_route_minutes_to_arrival;
         self.active_route_traffic_minutes_delay = d.drive.active_route_traffic_minutes_delay;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::VehiclePhase;
+
+    #[test]
+    fn apply_state_preserves_since_timestamp_when_phase_is_unchanged() {
+        let mut s = VehicleSummary::default();
+        let mut st = VehicleState::new(0);
+        st.phase = VehiclePhase::Online;
+        s.apply_state(&st, 1_000);
+        assert_eq!(s.state, "online");
+        assert_eq!(s.since_unix_ms, 1_000);
+
+        s.apply_state(&st, 5_000);
+        assert_eq!(s.since_unix_ms, 1_000);
+
+        st.phase = VehiclePhase::Asleep;
+        s.apply_state(&st, 9_000);
+        assert_eq!(s.state, "asleep");
+        assert_eq!(s.since_unix_ms, 9_000);
+    }
+
+    #[test]
+    fn apply_vehicle_data_does_not_report_plugged_in_when_open_door_is_explicitly_disconnected() {
+        let mut s = VehicleSummary::default();
+        let mut snap = VehicleDataSnapshot::default();
+        snap.charge.conn_charge_cable = None;
+        snap.charge.charge_port_door_open = Some(true);
+        snap.charge.charging_state = Some("Disconnected".to_owned());
+        s.apply_vehicle_data(&snap);
+        assert_eq!(s.plugged_in, Some(false));
     }
 }

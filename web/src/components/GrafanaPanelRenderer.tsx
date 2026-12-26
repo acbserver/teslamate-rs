@@ -347,18 +347,22 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
     const stIdx = table.columns.findIndex((_, i) => i !== timeIdx);
     const stFc = stIdx >= 0 ? colConfigs[stIdx] : undefined;
     const mappings = stFc?.mappings?.length ? stFc.mappings : defaults.mappings;
+    const tCol = timeIdx >= 0 ? timeIdx : 0;
+    const sCol = stIdx >= 0 ? stIdx : 1;
     const spans = [];
     for (let i = 0; i < table.rows.length; i++) {
-      const t0 = Number(table.rows[i][timeIdx >= 0 ? timeIdx : 0]);
-      const t1 =
-        i + 1 < table.rows.length
-          ? Number(table.rows[i + 1][timeIdx >= 0 ? timeIdx : 0])
-          : t0 + 60_000;
-      const rawSt = table.rows[i][stIdx >= 0 ? stIdx : 1];
+      const rawT0 = table.rows[i][tCol];
+      if (rawT0 == null || rawT0 === '') continue;
+      const t0 = Number(rawT0);
+      if (!Number.isFinite(t0)) continue;
+      const rawT1 = i + 1 < table.rows.length ? table.rows[i + 1][tCol] : undefined;
+      const nextT = rawT1 != null && rawT1 !== '' ? Number(rawT1) : NaN;
+      const t1 = Number.isFinite(nextT) ? nextT : t0 + 60_000;
+      const rawSt = table.rows[i][sCol];
       const mapped = applyValueMappings(rawSt, mappings);
       const rawKey = rawSt == null ? 'online' : String(rawSt).trim().toLowerCase();
       const st = (mapped?.text || NUMERIC_STATE_FALLBACK[rawKey] || rawKey || 'online').toLowerCase();
-      if (Number.isFinite(t0) && t1 >= t0) {
+      if (t1 >= t0) {
         spans.push({
           state: st,
           start_ms: t0,
@@ -496,8 +500,11 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
       yLabels = [...xLabels];
       const heat = new Map<string, number>();
       for (const r of table.rows) {
-        const s = Number(r[startIdx]);
-        const e = Number(r[endIdx]);
+        const rawS = r[startIdx];
+        const rawE = r[endIdx];
+        if (rawS == null || rawS === '' || rawE == null || rawE === '') continue;
+        const s = Number(rawS);
+        const e = Number(rawE);
         if (!Number.isFinite(s) || !Number.isFinite(e)) continue;
         const bx = Math.min(9, Math.max(0, Math.floor(s / 10)));
         const by = Math.min(9, Math.max(0, Math.floor(e / 10)));
@@ -518,11 +525,19 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
       const timeIdx = table.columns.findIndex((c) => c.kind === 'time');
       const valIdx = table.columns.findIndex((c) => c.kind === 'number');
       for (const r of table.rows) {
-        const ts = Number(r[timeIdx >= 0 ? timeIdx : 0]);
+        const rawTs = r[timeIdx >= 0 ? timeIdx : 0];
+        if (rawTs == null || rawTs === '') continue;
+        const ts = Number(rawTs);
         if (!Number.isFinite(ts)) continue;
         const d = new Date(ts);
         const key = `${d.getHours()}:${d.getDay()}`;
-        heat.set(key, (heat.get(key) || 0) + (valIdx >= 0 ? Math.abs(Number(r[valIdx] || 1)) : 1));
+        let weight = 1;
+        if (valIdx >= 0) {
+          const rawV = r[valIdx];
+          const numV = rawV != null && rawV !== '' ? Number(rawV) : NaN;
+          weight = Number.isFinite(numV) ? Math.abs(numV) : 0;
+        }
+        heat.set(key, (heat.get(key) || 0) + weight);
       }
       pts = Array.from(heat.entries()).map(([k, v]) => {
         const [h, wd] = k.split(':').map(Number);
@@ -652,14 +667,14 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
               formatter: (params: any) => {
                 const p = Array.isArray(params) ? params[0] : params;
                 const d = p?.data || [];
-                const openV = Number(d[1]);
-                const closeV = Number(d[2]);
-                const lowV = Number(d[3]);
-                const highV = Number(d[4]);
+                const openV = toOptNum(d[1]);
+                const closeV = toOptNum(d[2]);
+                const lowV = toOptNum(d[3]);
+                const highV = toOptNum(d[4]);
                 const p85V = Number.isFinite(openV) && Number.isFinite(closeV) ? Math.max(openV, closeV) : closeV;
                 const p15V = Number.isFinite(openV) && Number.isFinite(closeV) ? Math.min(openV, closeV) : openV;
                 const uStr = escHtml(`°${settings.unit_of_temperature}`);
-                const fmt = (v: any) => (Number.isFinite(Number(v)) ? `${Number(v).toFixed(1)} ${uStr}` : '—');
+                const fmt = (v: number) => (Number.isFinite(v) ? `${v.toFixed(1)} ${uStr}` : '—');
                 return [
                   `<div style="font-weight:600;margin-bottom:4px">${escHtml(p?.axisValue ?? '')}</div>`,
                   lang === 'zh'

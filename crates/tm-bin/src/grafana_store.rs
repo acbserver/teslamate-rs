@@ -518,12 +518,13 @@ impl GrafanaStore {
         .map_err(|e| format!("dashboard decode task failed: {e}"))??;
 
         {
+            let fresh_now = Instant::now();
             let mut ncache = self.norm_cache.write().await;
-            ncache.retain(|_, v| v.idle_duration(now) < NORM_TTL);
+            ncache.retain(|_, v| v.idle_duration(fresh_now) < NORM_TTL);
             while ncache.len() >= MAX_NORM_ENTRIES {
                 if let Some(oldest_k) = ncache
                     .iter()
-                    .max_by_key(|(_, v)| v.idle_duration(now))
+                    .max_by_key(|(_, v)| v.idle_duration(fresh_now))
                     .map(|(k, _)| k.clone())
                 {
                     ncache.remove(&oldest_k);
@@ -531,7 +532,7 @@ impl GrafanaStore {
                     break;
                 }
             }
-            ncache.insert(uid.to_owned(), CachedNorm::new(now, Arc::clone(&norm)));
+            ncache.insert(uid.to_owned(), CachedNorm::new(fresh_now, Arc::clone(&norm)));
         }
 
         Ok(norm)

@@ -35,9 +35,8 @@ fn rpc_err_val(id: Value, code: i64, message: &str) -> Value {
 }
 
 pub fn clamp_limit(raw: Option<u64>, default_val: usize) -> usize {
-    raw.map(|v| v as usize)
-        .unwrap_or(default_val)
-        .clamp(1, MAX_LIST_LIMIT)
+    raw.map(|v| v.clamp(1, MAX_LIST_LIMIT as u64) as usize)
+        .unwrap_or_else(|| default_val.clamp(1, MAX_LIST_LIMIT))
 }
 
 /// Recursively strips sensitive location and vehicle identifier keys before
@@ -208,9 +207,8 @@ fn check_basic_auth(header_val: &str, expected_user: &str, expected_pass: &str) 
     let Some(colon) = decoded.iter().position(|&b| b == b':') else {
         return false;
     };
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"teslamate-rs-basic-auth");
-    let u_ok = ring::hmac::verify(&key, &decoded[..colon], ring::hmac::sign(&key, expected_user.as_bytes()).as_ref()).is_ok();
-    let p_ok = ring::hmac::verify(&key, &decoded[colon + 1..], ring::hmac::sign(&key, expected_pass.as_bytes()).as_ref()).is_ok();
+    let u_ok = crate::web_middleware::ct_eq(&decoded[..colon], expected_user.as_bytes());
+    let p_ok = crate::web_middleware::ct_eq(&decoded[colon + 1..], expected_pass.as_bytes());
     u_ok & p_ok
 }
 
@@ -697,5 +695,12 @@ mod tests {
         assert_eq!(clean["name"], "大白");
         assert_eq!(clean["start_address"], "Siming District");
         assert_eq!(clean["location"], "家");
+    }
+
+    #[test]
+    fn clamp_limit_clamps_before_usize_cast() {
+        assert_eq!(clamp_limit(Some(u64::MAX), 20), 50);
+        assert_eq!(clamp_limit(Some(0), 20), 1);
+        assert_eq!(clamp_limit(None, 20), 20);
     }
 }

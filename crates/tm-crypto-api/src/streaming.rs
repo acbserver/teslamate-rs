@@ -183,6 +183,14 @@ pub enum StreamSessionEnd {
     Closed,
 }
 
+async fn wait_for_stop(stop_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    while !*stop_rx.borrow() {
+        if stop_rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
 pub async fn run_stream_session(
     ws_url: &str,
     access_token: String,
@@ -207,10 +215,7 @@ pub async fn run_stream_session(
                 .map_err(|e| ApiError::Streaming(e.to_string()))?;
             ws
         }
-        res = stop_rx.changed() => {
-            if res.is_err() || *stop_rx.borrow() {
-                return Ok(StreamSessionEnd::Closed);
-            }
+        () = wait_for_stop(&mut stop_rx) => {
             return Ok(StreamSessionEnd::Closed);
         }
     };
@@ -235,7 +240,7 @@ pub async fn run_stream_session(
     let mut sent_connected = false;
     let mut disconnects: u32 = 0;
     let mut garbled: u32 = 0;
-    let mut last_shift: Option<String> = None;
+    let mut last_shift_known = false;
     let mut last_active_motion = false;
     let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -250,11 +255,8 @@ pub async fn run_stream_session(
         }
         let recv_timeout = Duration::from_secs(if had_data { 30 } else { initial_timeout_secs.max(5) });
         let next_msg = tokio::select! {
-            res = stop_rx.changed() => {
-                if res.is_err() || *stop_rx.borrow() {
-                    break StreamSessionEnd::Closed;
-                }
-                continue;
+            () = wait_for_stop(&mut stop_rx) => {
+                break StreamSessionEnd::Closed;
             }
             _ = ping_interval.tick() => {
                 if !matches!(
@@ -353,7 +355,7 @@ pub async fn run_stream_session(
                         garbled = 0;
                         last_active_motion = matches!(frame.shift_state.as_deref(), Some("D" | "R" | "N"))
                             || frame.speed_mph.is_some_and(|s| s > 0.5);
-                        last_shift = frame.shift_state.clone();
+                        last_shift_known = matches!(frame.shift_state.as_deref(), Some("P" | "D" | "N" | "R"));
                         if tx.send(StreamEvent::Frame(frame)).await.is_err() {
                             break StreamSessionEnd::Closed;
                         }
@@ -367,15 +369,13 @@ pub async fn run_stream_session(
                         let val_str = val_cow.as_deref().unwrap_or_default();
                         match err_type {
                             "vehicle_disconnected" => {
+                                garbled = 0;
                                 disconnects += 1;
                                 if disconnects >= 10 {
                                     warn!("too many vehicle_disconnected events from streaming API");
                                     break StreamSessionEnd::TooManyDisconnects;
                                 }
-                                let base_secs = if matches!(
-                                    last_shift.as_deref(),
-                                    Some("P" | "D" | "N" | "R")
-                                ) {
+                                let base_secs = if last_shift_known {
                                     (1.3_f64.powi(disconnects as i32)).clamp(1.0, 8.0)
                                 } else {
                                     (2.0_f64.powi(disconnects as i32)).clamp(15.0, 30.0)
@@ -386,11 +386,9 @@ pub async fn run_stream_session(
                                 let mut backoff_end = None;
                                 loop {
                                     tokio::select! {
-                                        res = stop_rx.changed() => {
-                                            if res.is_err() || *stop_rx.borrow() {
-                                                backoff_end = Some(StreamSessionEnd::Closed);
-                                                break;
-                                            }
+                                        () = wait_for_stop(&mut stop_rx) => {
+                                            backoff_end = Some(StreamSessionEnd::Closed);
+                                            break;
                                         }
                                         _ = tokio::time::sleep_until(backoff_deadline) => break,
                                         item = read.next() => {
@@ -613,5 +611,17 @@ mod tests {
         assert!((3.2..=4.8).contains(&a), "a={a}");
         assert!((3.2..=4.8).contains(&b), "b={b}");
         assert!((a - b).abs() > 0.01, "expected distinct jitter across vehicle tags");
+    }
+
+    #[tokio::test]
+    async fn wait_for_stop_ignores_spurious_false_updates() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        tx.send(false).unwrap();
+        let premature = tokio::time::timeout(Duration::from_millis(25), wait_for_stop(&mut rx)).await;
+        assert!(premature.is_err(), "spurious false update must not trigger stop");
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_millis(50), wait_for_stop(&mut rx))
+            .await
+            .expect("true update must resolve wait_for_stop immediately");
     }
 }

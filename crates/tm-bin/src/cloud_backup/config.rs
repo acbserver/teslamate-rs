@@ -296,25 +296,32 @@ pub fn save_config(dir: &Path, vault: Option<&Vault>, cfg: &CloudBackupConfig) -
     let bytes = v
         .encrypt(&json)
         .map_err(|e| format!("failed to encrypt cloud config: {e}"))?;
-    let tmp = dir.join(format!("{CONFIG_FILENAME}.tmp"));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!("{CONFIG_FILENAME}.{}.{seq}.tmp", std::process::id()));
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| format!("failed to open cloud config temp file: {e}"))?;
-        f.write_all(&bytes)
-            .and_then(|()| f.sync_all())
-            .map_err(|e| format!("failed to write cloud config: {e}"))?;
+        if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to write cloud config: {e}"));
+        }
     }
     #[cfg(not(unix))]
-    fs::write(&tmp, &bytes).map_err(|e| format!("failed to write cloud config: {e}"))?;
-    fs::rename(&tmp, dir.join(CONFIG_FILENAME))
-        .map_err(|e| format!("failed to persist cloud config: {e}"))?;
+    if let Err(e) = fs::write(&tmp, &bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write cloud config: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, dir.join(CONFIG_FILENAME)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to persist cloud config: {e}"));
+    }
     Ok(())
 }
 

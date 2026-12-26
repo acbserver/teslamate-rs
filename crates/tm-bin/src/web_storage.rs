@@ -207,11 +207,13 @@ pub(crate) async fn execute_csv_import(
     let run = create_or_resume_import_run(&state.pool, &source_key, &tz_label, car_id)
         .await
         .map_err(|e| e.to_string())?;
-    let completed: HashSet<(String, String)> = list_completed_import_files(&state.pool, run.id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let completed: HashSet<(String, String)> = match list_completed_import_files(&state.pool, run.id).await {
+        Ok(rows) => rows.into_iter().collect(),
+        Err(e) => {
+            let _ = finish_import_run(&state.pool, run.id, "failed").await;
+            return Err(format!("failed to read import checkpoints: {e}"));
+        }
+    };
 
     let mut total_rows = 0usize;
     let mut total_rejected = 0usize;
@@ -235,7 +237,7 @@ pub(crate) async fn execute_csv_import(
         let mut existing_dates: HashSet<chrono::NaiveDateTime> = if let Some(ms) = month_start {
             let win_from = ms - chrono::Duration::days(2);
             let win_to = ms + chrono::Duration::days(34);
-            sqlx::query_scalar::<_, chrono::NaiveDateTime>(
+            match sqlx::query_scalar::<_, chrono::NaiveDateTime>(
                 "SELECT date FROM public.positions WHERE car_id = $1 AND date >= $2 AND date < $3",
             )
             .bind(target_car_id)
@@ -243,9 +245,13 @@ pub(crate) async fn execute_csv_import(
             .bind(win_to)
             .fetch_all(&state.pool)
             .await
-            .unwrap_or_default()
-            .into_iter()
-            .collect()
+            {
+                Ok(rows) => rows.into_iter().collect(),
+                Err(e) => {
+                    let _ = finish_import_run(&state.pool, run.id, "failed").await;
+                    return Err(format!("failed to query existing timestamps for {}: {e}", file_info.filename));
+                }
+            }
         } else {
             HashSet::new()
         };
@@ -548,6 +554,8 @@ pub(crate) async fn backups_download(
     });
     let ct = if filename.ends_with(".gz") {
         "application/gzip"
+    } else if filename.ends_with(".dump") {
+        "application/octet-stream"
     } else {
         "application/sql; charset=utf-8"
     };

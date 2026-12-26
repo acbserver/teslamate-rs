@@ -180,9 +180,59 @@ export function StateTimelinePanel({
   const [hoverInfo, setHoverInfo] = useState<string | null>(null);
   const { accent } = useThemeColors();
 
+  const { orderedSpans, minMs, maxMs, legendKeys, stateColors, startLabel, endLabel } = useMemo(() => {
+    if (!spans.length) {
+      return {
+        orderedSpans: [] as OverviewStateSpan[],
+        minMs: 0,
+        maxMs: 1,
+        legendKeys: Object.keys(STATE_COLORS),
+        stateColors: new Map<string, string>(),
+        startLabel: '',
+        endLabel: '',
+      };
+    }
+    let monotonic = true;
+    for (let i = 1; i < spans.length; i++) {
+      if (spans[i].start_ms < spans[i - 1].start_ms) {
+        monotonic = false;
+        break;
+      }
+    }
+    const ordered = monotonic ? spans : [...spans].sort((a, b) => a.start_ms - b.start_ms);
+    const min = ordered[0].start_ms;
+    let max = min + 1;
+    const seenStates: string[] = [];
+    const colorMap = new Map<string, string>();
+    for (let i = 0; i < ordered.length; i++) {
+      const sp = ordered[i];
+      if (sp.end_ms > max) max = sp.end_ms;
+      if (!colorMap.has(sp.state)) {
+        const customCol = (sp as any).color;
+        if (customCol) colorMap.set(sp.state, customCol);
+      }
+      if (!seenStates.includes(sp.state)) {
+        seenStates.push(sp.state);
+      }
+    }
+    const fmtBound = (ms: number) => {
+      const d = new Date(ms);
+      return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+    };
+    return {
+      orderedSpans: ordered,
+      minMs: min,
+      maxMs: max,
+      legendKeys: seenStates.length ? seenStates : Object.keys(STATE_COLORS),
+      stateColors: colorMap,
+      startLabel: fmtBound(min),
+      endLabel: fmtBound(max),
+    };
+  }, [spans]);
+
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !spans.length) return;
+    if (!canvas || !orderedSpans.length) return;
 
     const draw = () => {
       const parent = canvas.parentElement;
@@ -198,14 +248,9 @@ export function StateTimelinePanel({
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, cssW, cssH);
 
-      const minMs = spans[0].start_ms;
-      let maxMs = minMs + 1;
-      for (let i = 0; i < spans.length; i++) {
-        if (spans[i].end_ms > maxMs) maxMs = spans[i].end_ms;
-      }
       const total = Math.max(1, maxMs - minMs);
 
-      for (const s of spans) {
+      for (const s of orderedSpans) {
         const x0 = ((s.start_ms - minMs) / total) * cssW;
         const x1 = ((s.end_ms - minMs) / total) * cssW;
         const w = Math.max(1.2, x1 - x0);
@@ -218,49 +263,9 @@ export function StateTimelinePanel({
     const ro = new ResizeObserver(draw);
     if (canvas.parentElement) ro.observe(canvas.parentElement);
     return () => ro.disconnect();
-  }, [spans, accent]);
+  }, [orderedSpans, minMs, maxMs, accent]);
 
-  const { minMs, maxMs, legendKeys, stateColors, startLabel, endLabel } = useMemo(() => {
-    if (!spans.length) {
-      return {
-        minMs: 0,
-        maxMs: 1,
-        legendKeys: Object.keys(STATE_COLORS),
-        stateColors: new Map<string, string>(),
-        startLabel: '',
-        endLabel: '',
-      };
-    }
-    const min = spans[0].start_ms;
-    let max = min + 1;
-    const seenStates: string[] = [];
-    const colorMap = new Map<string, string>();
-    for (let i = 0; i < spans.length; i++) {
-      const sp = spans[i];
-      if (sp.end_ms > max) max = sp.end_ms;
-      if (!colorMap.has(sp.state)) {
-        const customCol = (sp as any).color;
-        if (customCol) colorMap.set(sp.state, customCol);
-      }
-      if (!seenStates.includes(sp.state)) {
-        seenStates.push(sp.state);
-      }
-    }
-    const fmtBound = (ms: number) => {
-      const d = new Date(ms);
-      return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
-    };
-    return {
-      minMs: min,
-      maxMs: max,
-      legendKeys: seenStates.length ? seenStates : Object.keys(STATE_COLORS),
-      stateColors: colorMap,
-      startLabel: fmtBound(min),
-      endLabel: fmtBound(max),
-    };
-  }, [spans]);
-
-  if (!spans.length) {
+  if (!orderedSpans.length) {
     return (
       <div class="gf-panel" style={{ height: '100%' }}>
         {title && <div class="gf-panel-head"><div class="gf-panel-title">{title}</div></div>}
@@ -271,19 +276,19 @@ export function StateTimelinePanel({
 
   function onMouseMove(e: MouseEvent) {
     const canvas = canvasRef.current;
-    if (!canvas || !spans.length) return;
+    if (!canvas || !orderedSpans.length) return;
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0) return;
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const ts = minMs + ratio * (maxMs - minMs);
     // Binary search last span starting <= ts
     let lo = 0;
-    let hi = spans.length - 1;
-    let hit = spans[0];
+    let hi = orderedSpans.length - 1;
+    let hit = orderedSpans[0];
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      if (spans[mid].start_ms <= ts) {
-        hit = spans[mid];
+      if (orderedSpans[mid].start_ms <= ts) {
+        hit = orderedSpans[mid];
         lo = mid + 1;
       } else {
         hi = mid - 1;

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD as B64_URL};
 use chrono::Utc;
-use futures_util::stream::{StreamExt, TryStreamExt};
+use futures_util::stream::StreamExt;
 use hmac::{Hmac, Mac};
 use reqwest::Client;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
@@ -282,11 +282,15 @@ fn validate_cloud_token(val: &str, label: &str, allow_empty: bool) -> Result<(),
 }
 
 fn is_forbidden_metadata_ip(ip: std::net::IpAddr) -> bool {
+    let is_meta_v4 = |v4: std::net::Ipv4Addr| {
+        (v4.octets()[0] == 169 && v4.octets()[1] == 254)
+            || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+    };
     match ip {
-        std::net::IpAddr::V4(v4) => v4.octets()[0] == 169 && v4.octets()[1] == 254,
+        std::net::IpAddr::V4(v4) => is_meta_v4(v4),
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.octets()[0] == 169 && v4.octets()[1] == 254;
+                return is_meta_v4(v4);
             }
             let segs = v6.segments();
             (segs[0] & 0xffc0) == 0xfe80
@@ -529,7 +533,7 @@ impl RemoteStorage {
         let tok = self.gdrive_token.as_deref().ok_or("no gdrive token")?;
         let q = format!(
             "'{parent_id}' in parents and name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
-            name.replace('\'', "\\'")
+            name.replace('\\', "\\\\").replace('\'', "\\'")
         );
         let url = format!(
             "{}://www.googleapis.com/drive/v3/files?q={}&fields=files(id,name)&pageSize=1",
@@ -825,21 +829,20 @@ impl RemoteStorage {
                     format!("{}/{}/chunks", self.cfg.webdav_url, self.cfg.prefix)
                 };
                 let _ = self.webdav_mkcol(&base_chunks).await;
-                let resp = self
-                    .http
-                    .request(
-                        reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
-                        format!("{base_chunks}/"),
-                    )
-                    .basic_auth(&self.cfg.webdav_username, Some(&self.cfg.webdav_password))
-                    .header("Depth", "infinity")
-                    .send()
+                let propfind = |url: String, depth: &'static str| {
+                    self.http
+                        .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), url)
+                        .basic_auth(&self.cfg.webdav_username, Some(&self.cfg.webdav_password))
+                        .header("Depth", depth)
+                        .send()
+                };
+                let resp = propfind(format!("{base_chunks}/"), "infinity")
                     .await
                     .map_err(|e| format!("WebDAV PROPFIND failed: {e}"))?;
                 let st = resp.status();
-                let raw = read_response_bytes_capped(resp, MAX_CLOUD_LIST_BYTES, "WebDAV PROPFIND").await?;
-                let body = String::from_utf8_lossy(&raw);
                 if st.is_success() || st.as_u16() == 207 {
+                    let raw = read_response_bytes_capped(resp, MAX_CLOUD_LIST_BYTES, "WebDAV PROPFIND").await?;
+                    let body = String::from_utf8_lossy(&raw);
                     for href in extract_xml_tags(&body, "href") {
                         if let Some(stem) = href.rsplit('/').next().and_then(|f| f.strip_suffix(".bin"))
                             && is_valid_chunk_ref(stem)
@@ -847,7 +850,74 @@ impl RemoteStorage {
                             out.insert(stem.to_owned());
                         }
                     }
+                } else if matches!(st.as_u16(), 400 | 403 | 501) {
+                    // Nextcloud / nginx / Apache often disable `Depth: infinity`; fall back to
+                    // `Depth: 1` on `chunks/` plus discovered 2-char hex fan-out subdirectories.
+                    let _ = read_response_bytes_capped(resp, 64 * 1024, "WebDAV PROPFIND fallback").await;
+                    let r1 = propfind(format!("{base_chunks}/"), "1")
+                        .await
+                        .map_err(|e| format!("WebDAV PROPFIND Depth:1 failed: {e}"))?;
+                    let st1 = r1.status();
+                    let raw1 = read_response_bytes_capped(r1, MAX_CLOUD_LIST_BYTES, "WebDAV PROPFIND Depth:1").await?;
+                    let body1 = String::from_utf8_lossy(&raw1);
+                    if !st1.is_success() && st1.as_u16() != 207 {
+                        return Err(format!("WebDAV PROPFIND error {st1}: {}", trunc_err_body(&body1)));
+                    }
+                    let mut subdirs = Vec::new();
+                    let mut seen_sub = HashSet::new();
+                    for href in extract_xml_tags(&body1, "href") {
+                        let clean = href.trim_end_matches('/');
+                        if let Some(seg) = clean.rsplit('/').next() {
+                            if let Some(stem) = seg.strip_suffix(".bin") {
+                                if is_valid_chunk_ref(stem) {
+                                    out.insert(stem.to_owned());
+                                }
+                            } else if seg.len() == 2
+                                && seg.bytes().all(|b| b.is_ascii_hexdigit())
+                                && seen_sub.insert(seg.to_ascii_lowercase())
+                            {
+                                subdirs.push(seg.to_owned());
+                            }
+                        }
+                    }
+                    let sub_lists: Vec<Result<Vec<String>, String>> =
+                        futures_util::stream::iter(subdirs)
+                            .map(|sub| {
+                                let url = format!("{base_chunks}/{sub}/");
+                                async move {
+                                    let rs = propfind(url, "1")
+                                        .await
+                                        .map_err(|e| format!("WebDAV subdir PROPFIND failed: {e}"))?;
+                                    let sts = rs.status();
+                                    let raws = read_response_bytes_capped(rs, MAX_CLOUD_LIST_BYTES, "WebDAV subdir PROPFIND").await?;
+                                    let bodys = String::from_utf8_lossy(&raws);
+                                    if !sts.is_success() && sts.as_u16() != 207 {
+                                        return Err(format!("WebDAV subdir PROPFIND error {sts}: {}", trunc_err_body(&bodys)));
+                                    }
+                                    let mut found = Vec::new();
+                                    for href in extract_xml_tags(&bodys, "href") {
+                                        if let Some(stem) = href.rsplit('/').next().and_then(|f| f.strip_suffix(".bin"))
+                                            && is_valid_chunk_ref(stem)
+                                        {
+                                            found.push(stem.to_owned());
+                                        }
+                                    }
+                                    Ok(found)
+                                }
+                            })
+                            .buffer_unordered(8)
+                            .collect()
+                            .await;
+                    for res in sub_lists {
+                        for stem in res? {
+                            out.insert(stem);
+                        }
+                    }
                 } else {
+                    let raw = read_response_bytes_capped(resp, 64 * 1024, "WebDAV PROPFIND error")
+                        .await
+                        .unwrap_or_default();
+                    let body = String::from_utf8_lossy(&raw);
                     return Err(format!("WebDAV PROPFIND error {st}: {}", trunc_err_body(&body)));
                 }
             }
@@ -993,7 +1063,10 @@ impl RemoteStorage {
             CloudProvider::Gdrive => {
                 let tok = self.gdrive_token.as_deref().ok_or("no gdrive token")?;
                 let fid = gdrive_file_id.ok_or("missing gdrive file id")?;
-                let url = format!("https://www.googleapis.com/drive/v3/files/{fid}?alt=media");
+                let url = format!(
+                    "https://www.googleapis.com/drive/v3/files/{}?alt=media",
+                    percent_encode_component(fid)
+                );
                 let resp = self
                     .http
                     .get(&url)
@@ -1071,7 +1144,10 @@ impl RemoteStorage {
                     let tok = self.gdrive_token.as_deref().ok_or("no gdrive token")?;
                     let resp = self
                         .http
-                        .delete(format!("https://www.googleapis.com/drive/v3/files/{fid}"))
+                        .delete(format!(
+                            "https://www.googleapis.com/drive/v3/files/{}",
+                            percent_encode_component(fid)
+                        ))
                         .bearer_auth(tok)
                         .send()
                         .await
@@ -1282,15 +1358,27 @@ impl RemoteStorage {
             }
         }
 
-        let mut snaps: Vec<CloudSnapshotManifest> = futures_util::stream::iter(keys_and_ids)
-            .map(|(rel, gid)| async move {
-                let raw = self.get_object(&rel, gid.as_deref()).await?;
-                serde_json::from_slice::<CloudSnapshotManifest>(&raw)
-                    .map_err(|e| format!("invalid snapshot manifest '{rel}': {e}"))
-            })
-            .buffer_unordered(4)
-            .try_collect()
-            .await?;
+        let results: Vec<Result<Option<CloudSnapshotManifest>, String>> =
+            futures_util::stream::iter(keys_and_ids)
+                .map(|(rel, gid)| async move {
+                    let raw = self.get_object(&rel, gid.as_deref()).await?;
+                    match serde_json::from_slice::<CloudSnapshotManifest>(&raw) {
+                        Ok(m) => Ok(Some(m)),
+                        Err(e) => {
+                            tracing::warn!(manifest = %rel, error = %e, "skipping corrupt cloud snapshot manifest");
+                            Ok(None)
+                        }
+                    }
+                })
+                .buffer_unordered(4)
+                .collect()
+                .await;
+        let mut snaps = Vec::with_capacity(results.len());
+        for res in results {
+            if let Some(m) = res? {
+                snaps.push(m);
+            }
+        }
         snaps.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
         Ok(snaps)
     }

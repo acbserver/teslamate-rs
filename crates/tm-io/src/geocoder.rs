@@ -127,24 +127,36 @@ impl OsmGeocoder {
         if raw_val.get("error").is_some() {
             return None;
         }
-        let parsed: NominatimResponse = serde_json::from_value(raw_val.clone()).ok()?;
-        let addr = parsed.address.as_ref();
+        let parsed = NominatimResponse::deserialize(&raw_val).ok()?;
         let display_name = non_empty(parsed.display_name);
         let name = non_empty(parsed.name);
-        let house_number = addr.and_then(|a| non_empty(a.house_number.clone()));
-        let road = addr.and_then(|a| non_empty(a.road.clone()));
-        let neighbourhood = addr.and_then(|a| non_empty(a.neighbourhood.clone()));
-        let city = addr.and_then(|a| {
-            non_empty(a.city.clone())
-                .or_else(|| non_empty(a.town.clone()))
-                .or_else(|| non_empty(a.municipality.clone()))
-                .or_else(|| non_empty(a.village.clone()))
-        });
-        let county = addr.and_then(|a| non_empty(a.county.clone()));
-        let postcode = addr.and_then(|a| non_empty(a.postcode.clone()));
-        let state = addr.and_then(|a| non_empty(a.state.clone()));
-        let state_district = addr.and_then(|a| non_empty(a.state_district.clone()));
-        let country = addr.and_then(|a| non_empty(a.country.clone()));
+        let (
+            house_number,
+            road,
+            neighbourhood,
+            city,
+            county,
+            postcode,
+            state,
+            state_district,
+            country,
+        ) = match parsed.address {
+            Some(a) => (
+                non_empty(a.house_number),
+                non_empty(a.road),
+                non_empty(a.neighbourhood),
+                non_empty(a.city)
+                    .or_else(|| non_empty(a.town))
+                    .or_else(|| non_empty(a.municipality))
+                    .or_else(|| non_empty(a.village)),
+                non_empty(a.county),
+                non_empty(a.postcode),
+                non_empty(a.state),
+                non_empty(a.state_district),
+                non_empty(a.country),
+            ),
+            None => (None, None, None, None, None, None, None, None, None),
+        };
 
         if [
             &display_name,

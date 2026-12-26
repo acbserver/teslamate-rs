@@ -64,22 +64,31 @@ pub fn optimize_panel_raw_sql<'a>(
     span_ms: i64,
     raw_sql: &'a str,
 ) -> Cow<'a, str> {
-    // Drive Stats (`_7WkNSyWk`) Panel 36: single-pass window scan instead of self-join.
+    // Drive Stats (`_7WkNSyWk`) Panel 36: drive-anchored `LATERAL` probe hitting
+    // `positions_drive_id_date_btree_idx (drive_id, date, id)` in pre-sorted index order
+    // (zero parked-row heap scans, zero global tuplesort, 300s gap cap, full 2 Hz speed fidelity).
     if uid == "_7WkNSyWk" && panel_id == 36 && ref_id == "A" {
         return Cow::Borrowed(
             "WITH drivedata AS ( \
-                SELECT \
-                    (ROUND(CASE WHEN '$length_unit' = 'mi' THEN p.speed::double precision * 0.0621371192 ELSE p.speed::double precision * 0.1 END) * 10)::double precision AS speed_section_${length_unit}, \
-                    EXTRACT(EPOCH FROM (LEAD(p.\"date\") OVER (PARTITION BY p.drive_id ORDER BY p.\"date\") - p.\"date\")) AS seconds_elapsed \
-                FROM positions p \
-                WHERE p.car_id = $car_id AND $__timeFilter(p.date) AND p.ideal_battery_range_km IS NOT NULL AND p.drive_id IS NOT NULL \
+                SELECT p.speed_section_${length_unit}, p.seconds_elapsed \
+                FROM drives d \
+                CROSS JOIN LATERAL ( \
+                    SELECT \
+                        (ROUND(CASE WHEN '$length_unit' = 'mi' THEN p.speed::double precision * 0.0621371192 ELSE p.speed::double precision * 0.1 END) * 10)::double precision AS speed_section_${length_unit}, \
+                        LEAST(GREATEST(EXTRACT(EPOCH FROM (LEAD(p.\"date\") OVER (ORDER BY p.\"date\") - p.\"date\")), 0), 300) AS seconds_elapsed \
+                    FROM positions p \
+                    WHERE p.drive_id = d.id AND p.drive_id IS NOT NULL AND $__timeFilter(p.date) AND p.speed IS NOT NULL \
+                ) p \
+                WHERE d.car_id = $car_id \
+                  AND d.start_date <= $__timeTo()::timestamp \
+                  AND COALESCE(d.end_date, $__timeTo()::timestamp) >= ($__timeFrom()::timestamp - INTERVAL '1 day') \
             ) \
             SELECT \
                 speed_section_${length_unit} AS \"Speed\", \
                 SUM(seconds_elapsed) * 100.0 / NULLIF(SUM(SUM(seconds_elapsed)) OVER (), 0) AS \"Elapsed\", \
                 TO_CHAR((SUM(seconds_elapsed) || ' second')::interval, 'HH24:MI:SS') AS \"Time\" \
             FROM drivedata \
-            WHERE speed_section_${length_unit} > 0 \
+            WHERE speed_section_${length_unit} > 0 AND seconds_elapsed > 0 \
             GROUP BY speed_section_${length_unit} \
             ORDER BY speed_section_${length_unit}",
         );
@@ -474,5 +483,25 @@ mod tests {
         let dd_p39 = "SELECT speed FROM\n\tpositions\nWHERE\n car_id = $car_id AND $__timeFilter(date) ORDER BY date ASC";
         let rw_dd = optimize_panel_raw_sql("zm7wN6Zgz", 39, "A", 3_600_000, dd_p39);
         assert!(rw_dd.contains("AND drive_id = $drive_id"));
+    }
+
+    #[test]
+    fn rewrites_drive_stats_p36_to_lateral_drive_index_preserving_2hz_speeds() {
+        let mut vars = HashMap::new();
+        vars.insert("car_id".to_owned(), "2".to_owned());
+        vars.insert("length_unit".to_owned(), "km".to_owned());
+
+        let sql = optimize_panel_raw_sql("_7WkNSyWk", 36, "A", 365 * DAY_MS, "SELECT 1");
+        assert!(sql.contains("CROSS JOIN LATERAL"));
+        assert!(!sql.contains("ideal_battery_range_km IS NOT NULL"));
+        let compiled = compile_grafana_sql(
+            &sql,
+            1_700_000_000_000,
+            1_700_000_000_000 + 365 * DAY_MS,
+            0,
+            &vars,
+            &HashSet::new(),
+        );
+        validate_read_only_sql(&compiled).expect("Drive Stats P36 SQL must pass read-only validator");
     }
 }

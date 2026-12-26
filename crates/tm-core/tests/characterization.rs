@@ -1289,3 +1289,36 @@ fn delayed_stream_frame_older_than_poll_does_not_clear_stream_blind() {
     assert_eq!(s1.phase, VehiclePhase::Online);
     assert!(eff.is_empty());
 }
+
+
+#[test]
+fn stale_rest_poll_predating_stream_frame_does_not_record_position() {
+    let settings = CarSettings::default();
+    let mut state = VehicleState::new(0);
+    state.phase = VehiclePhase::Driving;
+    state.active_drive_id = Some(42);
+    state.newest_drive_pos_ts_ms = Some(200_000);
+
+    let stale_rest = VehicleDataSnapshot {
+        timestamp_ms: Some(195_000),
+        drive: DriveSnapshot {
+            timestamp_ms: Some(195_000),
+            shift_state: Some("P".to_owned()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (next, effects) = transition(
+        state,
+        InputEvent::VehicleData(Box::new(stale_rest)),
+        200_500,
+        &settings,
+    );
+    assert_eq!(next.phase, VehiclePhase::Driving);
+    assert_eq!(next.active_drive_id, Some(42));
+    assert!(
+        !effects.iter().any(|e| matches!(e, Effect::RecordPosition { .. } | Effect::CloseDrive { .. })),
+        "stale REST poll predating stream frame must not record out-of-order position or close drive: {effects:?}"
+    );
+}

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -464,7 +464,7 @@ impl PositionBatcher {
         .await?;
 
         let mut inserted_ids = Vec::with_capacity(rows.len());
-        let mut drive_bounds: HashMap<i32, (i32, i32)> = HashMap::new();
+        let mut drive_bounds: FxHashMap<i32, (i32, i32)> = FxHashMap::default();
 
         for row in rows {
             let id: i32 = row.try_get(0)?;
