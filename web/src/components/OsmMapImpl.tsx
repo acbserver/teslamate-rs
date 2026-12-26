@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { safeGetItem } from '../lib/storage';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
@@ -62,9 +63,7 @@ export default function OsmMapImpl({
   const userMovedRef = useRef(false);
   const prevCenterRef = useRef<[number, number] | null>(null);
   const [gcj02, setGcj02] = useState(
-    () =>
-      initialGcj02 ||
-      (typeof localStorage !== 'undefined' && localStorage.getItem('tm-map-gcj') === '1')
+    () => initialGcj02 || safeGetItem('tm-map-gcj') === '1'
   );
   const [expanded, setExpanded] = useState(false);
   const { accent } = useThemeColors();
@@ -73,9 +72,7 @@ export default function OsmMapImpl({
 
   useEffect(() => {
     const syncPref = () => {
-      if (typeof localStorage !== 'undefined') {
-        setGcj02(localStorage.getItem('tm-map-gcj') === '1');
-      }
+      setGcj02(safeGetItem('tm-map-gcj') === '1');
     };
     window.addEventListener('tm-map-gcj-change', syncPref);
     return () => window.removeEventListener('tm-map-gcj-change', syncPref);

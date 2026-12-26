@@ -188,20 +188,36 @@ export function joinFramesByField(frames: ColumnarDataFrame[], byField?: string)
   return { columns: cols, rows: Array.from(byKey.values()) };
 }
 
+const REGEX_CACHE_MAX = 128;
+const REGEX_PATTERN_MAX_LEN = 256;
+const compiledPatternCache = new Map<string, RegExp | null>();
+
 function compileGrafanaPattern(pat?: string): RegExp | null {
   if (!pat) return null;
   const trimmed = pat.trim();
+  if (!trimmed || trimmed.length > REGEX_PATTERN_MAX_LEN) return null;
+  if (compiledPatternCache.has(trimmed)) {
+    return compiledPatternCache.get(trimmed) ?? null;
+  }
   const slashMatch = /^\/(.*)\/([a-z]*)$/i.exec(trimmed);
+  let compiled: RegExp | null = null;
   try {
     if (slashMatch) {
       // Strip stateful 'g' / 'y' flags so repeated `.test()` calls never alternate on `lastIndex`.
       const safeFlags = slashMatch[2].replace(/[gy]/gi, '');
-      return new RegExp(slashMatch[1], safeFlags);
+      compiled = new RegExp(slashMatch[1], safeFlags);
+    } else {
+      compiled = new RegExp(trimmed);
     }
-    return new RegExp(trimmed);
   } catch {
-    return null;
+    compiled = null;
   }
+  if (compiledPatternCache.size >= REGEX_CACHE_MAX) {
+    const oldest = compiledPatternCache.keys().next().value;
+    if (oldest !== undefined) compiledPatternCache.delete(oldest);
+  }
+  compiledPatternCache.set(trimmed, compiled);
+  return compiled;
 }
 
 export function reduceValuesList(vals: any[], calc: string): any {
@@ -372,6 +388,7 @@ export function applyGrafanaTransformations(
 ): { table: TableRowFrame; dynamicConfig: DynamicPanelConfig; dataFrames: ColumnarDataFrame[] } {
   const { dataFrames, dynamicConfig } = extractDynamicConfig(frames, transformations);
   let table = mergeRowTables(dataFrames);
+  let tableDirty = false;
 
   for (const tr of transformations || []) {
     const id = tr?.id;
@@ -379,28 +396,35 @@ export function applyGrafanaTransformations(
     if (id === 'configFromData') {
       continue;
     } else if (id === 'merge') {
-      table = mergeRowTables(dataFrames);
+      if (!tableDirty) {
+        table = mergeRowTables(dataFrames);
+      }
     } else if (id === 'joinByField' || id === 'seriesToColumns') {
       const hasMultiFrames = dataFrames.length > 1;
-      if (hasMultiFrames) {
+      if (hasMultiFrames && !tableDirty) {
         table = joinFramesByField(dataFrames, opt.byField);
-      } else if (opt.byField && table.columns.some((c) => c.name === opt.byField)) {
-        // Already merged table with repeated timestamps? Group & coalesce rows by opt.byField
-        const kIdx = table.columns.findIndex((c) => c.name === opt.byField);
-        const byK = new Map<string, any[]>();
-        for (const r of table.rows) {
-          const k = String(r[kIdx]);
-          let target = byK.get(k);
-          if (!target) {
-            target = [...r];
-            byK.set(k, target);
-          } else {
-            for (let i = 0; i < r.length; i++) {
-              if (target[i] == null || target[i] === '') target[i] = r[i];
+        tableDirty = true;
+      } else {
+        const keyField = opt.byField || table.columns[0]?.name;
+        const kIdx = keyField ? table.columns.findIndex((c) => c.name === keyField) : -1;
+        if (kIdx >= 0) {
+          const byK = new Map<string, any[]>();
+          for (const r of table.rows) {
+            const rawK = r[kIdx];
+            const k = rawK == null ? 'null:' : `${typeof rawK}:${String(rawK)}`;
+            let target = byK.get(k);
+            if (!target) {
+              target = [...r];
+              byK.set(k, target);
+            } else {
+              for (let i = 0; i < r.length; i++) {
+                if (target[i] == null || target[i] === '') target[i] = r[i];
+              }
             }
           }
+          table = { columns: table.columns, rows: Array.from(byK.values()) };
+          tableDirty = true;
         }
-        table = { columns: table.columns, rows: Array.from(byK.values()) };
       }
     } else if (id === 'filterFieldsByName') {
       const includeNames: string[] | undefined = opt.include?.names;
@@ -419,6 +443,7 @@ export function applyGrafanaTransformations(
         columns: keepIdx.map((i) => table.columns[i]),
         rows: keepIdx.length > 0 ? table.rows.map((r) => keepIdx.map((i) => r[i])) : [],
       };
+      tableDirty = true;
     } else if (id === 'organize') {
       const excludeByName: Record<string, boolean> = opt.excludeByName || {};
       const indexByName: Record<string, number> = opt.indexByName || {};
@@ -430,10 +455,11 @@ export function applyGrafanaTransformations(
       table = {
         columns: indices.map((x) => ({
           ...table.columns[x.idx],
-          name: renameByName[x.name] || table.columns[x.idx].name,
+          name: renameByName[x.name] ?? table.columns[x.idx].name,
         })),
         rows: table.rows.map((r) => indices.map((x) => r[x.idx])),
       };
+      tableDirty = true;
     } else if (id === 'renameByRegex' && opt.regex) {
       const re = compileGrafanaPattern(opt.regex);
       if (re) {
@@ -442,6 +468,7 @@ export function applyGrafanaTransformations(
           ...table,
           columns: table.columns.map((c) => ({ ...c, name: c.name.replace(re, rep) })),
         };
+        tableDirty = true;
       }
     } else if (id === 'calculateField') {
       if (opt.mode === 'binary') {
@@ -459,13 +486,13 @@ export function applyGrafanaTransformations(
             const a = rawA == null || rawA === '' ? NaN : Number(rawA);
             const b = rawB == null || rawB === '' ? NaN : Number(rawB);
             let res: number | null = null;
-            if (!Number.isNaN(a) && !Number.isNaN(b)) {
+            if (Number.isFinite(a) && Number.isFinite(b)) {
               if (op === '+') res = a + b;
               else if (op === '-') res = a - b;
               else if (op === '*') res = a * b;
               else if (op === '/') res = b !== 0 ? a / b : null;
             }
-            return res;
+            return res != null && Number.isFinite(res) ? res : null;
           });
           if (opt.replaceFields) {
             table = {
@@ -478,6 +505,7 @@ export function applyGrafanaTransformations(
               rows: table.rows.map((r, i) => [...r, computedCol[i]]),
             };
           }
+          tableDirty = true;
         }
       } else if (opt.mode === 'reduceRow') {
         const reducer = opt.reduce?.reducer || 'sum';
@@ -501,6 +529,7 @@ export function applyGrafanaTransformations(
             rows: table.rows.map((r, i) => [...r, vals[i]]),
           };
         }
+        tableDirty = true;
       }
     } else if (id === 'groupBy' && opt.fields) {
       const fieldsCfg: Record<string, { operation?: string; aggregations?: string[] }> = opt.fields;
@@ -534,7 +563,9 @@ export function applyGrafanaTransformations(
         for (const r of table.rows) {
           const keyVals = groupEntries.map((g) => r[g.colIdx]);
           if (groupEntries.length > 0 && keyVals.every((v) => v == null || v === '')) continue;
-          const k = keyVals.map((v) => String(v ?? '')).join('\u0000');
+          const k = keyVals
+            .map((v) => (v == null ? 'null:' : `${typeof v}:${String(v)}`))
+            .join('\u0000');
           let g = groups.get(k);
           if (!g) {
             g = { keyVals, rows: [] };
@@ -556,6 +587,7 @@ export function applyGrafanaTransformations(
           outRows.push(row);
         }
         table = { columns: outCols, rows: outRows };
+        tableDirty = true;
       }
     } else if (id === 'reduce') {
       const reducers: string[] = opt.reducers || ['lastNotNull'];
@@ -570,6 +602,7 @@ export function applyGrafanaTransformations(
           columns: keptCols.map(({ c }) => c),
           rows: [singleRow],
         };
+        tableDirty = true;
       } else {
         const outCols: TableColumn[] = [
           { name: 'Field', kind: 'string' },
@@ -581,6 +614,7 @@ export function applyGrafanaTransformations(
           outRows.push([c.name, ...reducers.map((r) => reduceColumnValues(table.rows, idx, r))]);
         });
         table = { columns: outCols, rows: outRows };
+        tableDirty = true;
       }
     } else if (id === 'sortBy' && Array.isArray(opt.sort) && opt.sort.length > 0) {
       const specs = opt.sort
@@ -605,6 +639,7 @@ export function applyGrafanaTransformations(
             return 0;
           }),
         };
+        tableDirty = true;
       }
     }
   }

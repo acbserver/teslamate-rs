@@ -2232,30 +2232,73 @@ pub async fn get_footprint(
                AND p.date <= d.end_date + INTERVAL '1 hour'
              ORDER BY d.start_date ASC, d.id ASC, p.date ASC, p.id ASC"
         } else {
-            "WITH numbered AS (
-                SELECT
-                    p.drive_id,
-                    d.start_date,
-                    p.date,
-                    p.id,
-                    p.latitude::float8 AS lat,
-                    p.longitude::float8 AS lon,
-                    row_number() OVER (PARTITION BY p.drive_id ORDER BY p.date ASC, p.id ASC) AS rn,
-                    count(*) OVER (PARTITION BY p.drive_id) AS cnt
-                FROM public.positions p
-                JOIN public.drives d ON d.id = p.drive_id
+            "WITH cand_drives AS (
+                SELECT d.id, d.car_id, d.start_date, d.end_date, d.start_position_id, d.end_position_id
+                FROM public.drives d
                 WHERE d.car_id = $1
                   AND d.start_date >= $2
                   AND d.start_date < $3
                   AND d.end_date IS NOT NULL
-                  AND p.car_id = $1
-                  AND p.date >= $2 - INTERVAL '1 day'
-                  AND p.date <= $3 + INTERVAL '1 day'
-                  AND p.date <= d.end_date + INTERVAL '1 hour'
+            ),
+            fast_probes AS (
+                SELECT DISTINCT ON (d.id, p.id)
+                    d.id AS drive_id,
+                    d.start_date,
+                    p.date,
+                    p.id,
+                    p.latitude::float8 AS lat,
+                    p.longitude::float8 AS lon
+                FROM cand_drives d
+                CROSS JOIN LATERAL (
+                    SELECT gs AS tid
+                    FROM generate_series(
+                        d.start_position_id::bigint,
+                        d.end_position_id::bigint,
+                        GREATEST($4::bigint, 1)
+                    ) gs
+                    UNION
+                    SELECT d.end_position_id::bigint AS tid
+                ) targets
+                CROSS JOIN LATERAL (
+                    SELECT p.id, p.date, p.latitude, p.longitude
+                    FROM public.positions p
+                    WHERE p.id >= targets.tid
+                      AND p.id <= d.end_position_id
+                      AND p.drive_id = d.id
+                      AND p.latitude IS NOT NULL
+                      AND p.longitude IS NOT NULL
+                    ORDER BY p.id ASC
+                    LIMIT 1
+                ) p
+                WHERE d.start_position_id IS NOT NULL
+                  AND d.end_position_id IS NOT NULL
+                  AND d.end_position_id >= d.start_position_id
+                ORDER BY d.id, p.id
+            ),
+            legacy_fallback AS (
+                SELECT
+                    d.id AS drive_id,
+                    d.start_date,
+                    p.date,
+                    p.id,
+                    p.latitude::float8 AS lat,
+                    p.longitude::float8 AS lon
+                FROM cand_drives d
+                JOIN public.positions p
+                  ON p.drive_id = d.id
+                 AND p.car_id = d.car_id
+                 AND p.date >= d.start_date - INTERVAL '1 day'
+                 AND p.date <= d.end_date + INTERVAL '1 hour'
+                WHERE (d.start_position_id IS NULL OR d.end_position_id IS NULL OR d.end_position_id < d.start_position_id)
+                  AND p.latitude IS NOT NULL
+                  AND p.longitude IS NOT NULL
             )
             SELECT drive_id, lat, lon
-            FROM numbered
-            WHERE rn = 1 OR rn = cnt OR (rn % $4) = 0
+            FROM (
+                SELECT drive_id, start_date, date, id, lat, lon FROM fast_probes
+                UNION ALL
+                SELECT drive_id, start_date, date, id, lat, lon FROM legacy_fallback
+            ) u
             ORDER BY start_date ASC, drive_id ASC, date ASC, id ASC"
         };
 

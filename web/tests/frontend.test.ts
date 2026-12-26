@@ -21,6 +21,12 @@ import {
   resolveInitialTimeRange,
   type StorageLike,
 } from '../src/lib/timeRangePrefs';
+import {
+  computeChartTopologySig,
+  safeGetItem,
+  safeRemoveItem,
+  safeSetItem,
+} from '../src/lib/storage';
 import type { ColumnarDataFrame } from '../src/lib/api';
 
 function makeMemoryStorage(): StorageLike {
@@ -300,4 +306,123 @@ test('simplifyTrackPolyline handles 20k collinear points in O(N log K) without q
   const outLoop = simplifyTrackPolyline(loopPts, 3);
   assert.equal(outLoop.length, 3);
   assert.deepEqual(outLoop[1], turnaround);
+});
+
+test('safe storage helpers survive SecurityError / QuotaExceededError and computeChartTopologySig detects topology changes', () => {
+  const brokenStore = {
+    getItem() {
+      throw new Error('SecurityError: storage disabled');
+    },
+    setItem() {
+      throw new Error('QuotaExceededError');
+    },
+    removeItem() {
+      throw new Error('SecurityError');
+    },
+  };
+  assert.equal(safeGetItem('tm-lang', brokenStore), null);
+  assert.equal(safeSetItem('tm-lang', 'zh', brokenStore), false);
+  assert.equal(safeRemoveItem('tm-lang', brokenStore), false);
+
+  const opt1 = {
+    xAxis: { type: 'time' },
+    yAxis: [{ type: 'value' }],
+    series: [{ type: 'line', name: 'SOC', data: [[1, 80], [2, 79]] }],
+  };
+  const opt2 = {
+    xAxis: { type: 'time' },
+    yAxis: [{ type: 'value' }],
+    series: [{ type: 'line', name: 'SOC', data: [[1, 80], [2, 78], [3, 77]] }],
+  };
+  const opt3 = {
+    xAxis: { type: 'time' },
+    yAxis: [{ type: 'value' }],
+    series: [
+      { type: 'line', name: 'SOC', data: [[1, 80]] },
+      { type: 'bar', name: 'Power', data: [[1, 15]] },
+    ],
+  };
+  assert.equal(computeChartTopologySig(opt1), computeChartTopologySig(opt2));
+  assert.notEqual(computeChartTopologySig(opt1), computeChartTopologySig(opt3));
+});
+
+test('applyGrafanaTransformations preserves upstream mutations across chained merge/joinByField, clamps Infinity, and isolates typed groupBy keys', () => {
+  const frameA: ColumnarDataFrame = {
+    ref_id: 'A',
+    columns: [
+      { name: 'time', kind: 'time' },
+      { name: 'raw_soc', kind: 'number' },
+      { name: 'drop_me', kind: 'number' },
+    ],
+    cols: [
+      [1000, 1000],
+      [80, null],
+      [999, 999],
+    ],
+    row_count: 2,
+    elapsed_ms: 1,
+  };
+  const frameB: ColumnarDataFrame = {
+    ref_id: 'B',
+    columns: [
+      { name: 'time', kind: 'time' },
+      { name: 'raw_power', kind: 'number' },
+    ],
+    cols: [
+      [1000],
+      [42],
+    ],
+    row_count: 1,
+    elapsed_ms: 1,
+  };
+
+  const chained = applyGrafanaTransformations([frameA, frameB], [
+    { id: 'filterFieldsByName', options: { exclude: { names: ['drop_me'] } } },
+    { id: 'renameByRegex', options: { regex: '^raw_(.*)$', renamePattern: '$1' } },
+    { id: 'joinByField', options: { byField: 'time' } },
+    {
+      id: 'calculateField',
+      options: {
+        mode: 'binary',
+        alias: 'safe_prod',
+        binary: { left: 'soc', operator: '*', right: { fixed: Infinity } },
+      },
+    },
+    {
+      id: 'organize',
+      options: { renameByName: { safe_prod: '' } },
+    },
+  ]);
+  assert.deepEqual(
+    chained.table.columns.map((c) => c.name),
+    ['time', 'soc', 'power', '']
+  );
+  assert.equal(chained.table.rows.length, 1);
+  assert.deepEqual(chained.table.rows[0], [1000, 80, 42, null]);
+
+  const grpFrame: ColumnarDataFrame = {
+    ref_id: 'G',
+    columns: [
+      { name: 'tag', kind: 'string' },
+      { name: 'v', kind: 'number' },
+    ],
+    cols: [
+      [0, '0'],
+      [10, 20],
+    ],
+    row_count: 2,
+    elapsed_ms: 1,
+  };
+  const grouped = applyGrafanaTransformations([grpFrame], [
+    {
+      id: 'groupBy',
+      options: {
+        fields: {
+          tag: { operation: 'groupby' },
+          v: { operation: 'aggregate', aggregations: ['sum'] },
+        },
+      },
+    },
+  ]);
+  assert.equal(grouped.table.rows.length, 2);
 });

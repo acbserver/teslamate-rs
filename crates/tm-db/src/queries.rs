@@ -1919,8 +1919,8 @@ pub async fn add_terrain_elevation(
                  descent = e.elevation_losses
              FROM (
                 SELECT
-                    COALESCE(NULLIF(LEAST(SUM(CASE WHEN c.elevation_diff > 0 THEN c.elevation_diff ELSE 0 END), 32768), 32768), 0)::smallint AS elevation_gains,
-                    COALESCE(NULLIF(LEAST(SUM(CASE WHEN c.elevation_diff < 0 THEN ABS(c.elevation_diff) ELSE 0 END), 32768), 32768), 0)::smallint AS elevation_losses
+                    LEAST(COALESCE(SUM(CASE WHEN c.elevation_diff > 0 THEN c.elevation_diff ELSE 0 END), 0), 32767)::smallint AS elevation_gains,
+                    LEAST(COALESCE(SUM(CASE WHEN c.elevation_diff < 0 THEN ABS(c.elevation_diff) ELSE 0 END), 0), 32767)::smallint AS elevation_losses
                 FROM (
                     SELECT p.elevation::integer - lag(p.elevation::integer) OVER (ORDER BY p.date ASC, p.id ASC) AS elevation_diff
                     FROM public.positions p

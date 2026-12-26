@@ -4,7 +4,6 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tm_db::analytics::{
     DrivesFilter, get_battery_health_v2, get_frequent_places_ext, get_monthly_report_ext,
@@ -19,38 +18,20 @@ use crate::device_auth::{extract_bearer_token, sha256_hex};
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_LIST_LIMIT: usize = 50;
 
-#[derive(Deserialize)]
-pub struct JsonRpcReq {
-    #[allow(dead_code)]
-    pub jsonrpc: Option<String>,
-    pub id: Option<Value>,
-    pub method: String,
-    #[serde(default)]
-    pub params: Value,
+fn rpc_ok_val(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    })
 }
 
-fn rpc_ok(id: Value, result: Value) -> Response {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result
-        })),
-    )
-        .into_response()
-}
-
-fn rpc_err(id: Value, code: i64, message: &str) -> Response {
-    (
-        StatusCode::OK,
-        Json(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": code, "message": message }
-        })),
-    )
-        .into_response()
+fn rpc_err_val(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
 }
 
 pub fn clamp_limit(raw: Option<u64>, default_val: usize) -> usize {
@@ -80,6 +61,21 @@ pub fn sanitize_mcp_value(val: Value) -> Value {
         "token",
         "access",
         "refresh",
+        "active_route",
+        "active_route_latitude",
+        "active_route_longitude",
+        "active_route_destination",
+        "house_number",
+        "postcode",
+        "osm_id",
+        "raw",
+        "loc_key",
+        "source_keys",
+        "points",
+        "coords",
+        "waypoints",
+        "segments",
+        "polyline",
     ];
     match val {
         Value::Object(map) => {
@@ -323,24 +319,80 @@ pub async fn mcp_handler(
             .into_response();
     }
 
-    let req: JsonRpcReq = match serde_json::from_slice(&body) {
-        Ok(r) => r,
+    let parsed: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
         Err(e) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
-                })),
+                Json(rpc_err_val(Value::Null, -32700, &format!("Parse error: {e}"))),
             )
                 .into_response();
         }
     };
 
-    let id = req.id.clone().unwrap_or(Value::Null);
-    match req.method.as_str() {
-        "initialize" => rpc_ok(
+    match parsed {
+        Value::Array(items) => {
+            if items.is_empty() || items.len() > 16 {
+                return (
+                    StatusCode::OK,
+                    Json(rpc_err_val(
+                        Value::Null,
+                        -32600,
+                        "Invalid Request: batch size must be between 1 and 16",
+                    )),
+                )
+                    .into_response();
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(resp_val) = dispatch_single_rpc(&state, &prefs, item).await {
+                    out.push(resp_val);
+                }
+            }
+            if out.is_empty() {
+                StatusCode::ACCEPTED.into_response()
+            } else {
+                (StatusCode::OK, Json(Value::Array(out))).into_response()
+            }
+        }
+        single => match dispatch_single_rpc(&state, &prefs, single).await {
+            Some(resp_val) => (StatusCode::OK, Json(resp_val)).into_response(),
+            None => StatusCode::ACCEPTED.into_response(),
+        },
+    }
+}
+
+async fn dispatch_single_rpc(
+    state: &Arc<AppState>,
+    prefs: &tm_db::extensions::FeaturePrefs,
+    item: Value,
+) -> Option<Value> {
+    let Value::Object(mut obj) = item else {
+        return Some(rpc_err_val(Value::Null, -32600, "Invalid Request"));
+    };
+    let has_id = obj.contains_key("id");
+    let id = obj.remove("id").unwrap_or(Value::Null);
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_err_val(
+            id,
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+        ));
+    }
+    let Some(method) = obj.remove("method").and_then(|v| match v {
+        Value::String(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }) else {
+        return Some(rpc_err_val(id, -32600, "Invalid Request: missing method"));
+    };
+    // JSON-RPC 2.0 notifications omit `id` and MUST NOT produce a JSON-RPC response object.
+    if !has_id || method.starts_with("notifications/") {
+        return None;
+    }
+    let params = obj.remove("params").unwrap_or(Value::Null);
+
+    let resp = match method.as_str() {
+        "initialize" => rpc_ok_val(
             id,
             json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -351,21 +403,24 @@ pub async fn mcp_handler(
                 }
             }),
         ),
-        "notifications/initialized" => StatusCode::ACCEPTED.into_response(),
-        "ping" => rpc_ok(id, json!({})),
-        "tools/list" => rpc_ok(id, tool_definitions()),
+        "ping" => rpc_ok_val(id, json!({})),
+        "tools/list" => rpc_ok_val(id, tool_definitions()),
         "tools/call" => {
-            let name = req.params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = req
-                .params
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match call_tool(&state, &prefs, name, &args).await {
-                Ok(data) => {
+            let timed = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                call_tool(state, prefs, name, &args),
+            )
+            .await;
+            match timed {
+                Ok(Ok(data)) => {
                     let safe = sanitize_mcp_value(data);
                     let text = serde_json::to_string_pretty(&safe).unwrap_or_else(|_| "{}".into());
-                    rpc_ok(
+                    rpc_ok_val(
                         id,
                         json!({
                             "content": [{ "type": "text", "text": text }],
@@ -373,17 +428,25 @@ pub async fn mcp_handler(
                         }),
                     )
                 }
-                Err(msg) => rpc_ok(
+                Ok(Err(msg)) => rpc_ok_val(
                     id,
                     json!({
                         "content": [{ "type": "text", "text": msg }],
                         "isError": true
                     }),
                 ),
+                Err(_) => rpc_ok_val(
+                    id,
+                    json!({
+                        "content": [{ "type": "text", "text": "tool execution timed out after 15s" }],
+                        "isError": true
+                    }),
+                ),
             }
         }
-        _ => rpc_err(id, -32601, "Method not found"),
-    }
+        _ => rpc_err_val(id, -32601, "Method not found"),
+    };
+    Some(resp)
 }
 
 async fn call_tool(
@@ -593,5 +656,46 @@ mod tests {
             assert!(t["name"].is_string());
             assert!(t["inputSchema"].is_object());
         }
+    }
+
+    #[test]
+    fn sanitize_mcp_value_strips_pinpoint_pii_while_preserving_place_names() {
+        let raw = json!({
+            "car_id": 1,
+            "name": "大白",
+            "vin": "5YJ3E1EA1PF000000",
+            "latitude": 24.4798,
+            "longitude": 118.0894,
+            "active_route_destination": "Private Villa",
+            "active_route_latitude": 24.49,
+            "active_route_longitude": 118.10,
+            "house_number": "88",
+            "postcode": "361000",
+            "loc_key": "24.4798,118.0894",
+            "source_keys": ["24.4798,118.0894"],
+            "segments": [[24.48, 118.08]],
+            "start_address": "Siming District",
+            "location": "家"
+        });
+        let clean = sanitize_mcp_value(raw);
+        let obj = clean.as_object().unwrap();
+        for forbidden in [
+            "vin",
+            "latitude",
+            "longitude",
+            "active_route_destination",
+            "active_route_latitude",
+            "active_route_longitude",
+            "house_number",
+            "postcode",
+            "loc_key",
+            "source_keys",
+            "segments",
+        ] {
+            assert!(!obj.contains_key(forbidden), "{forbidden} must be stripped");
+        }
+        assert_eq!(clean["name"], "大白");
+        assert_eq!(clean["start_address"], "Siming District");
+        assert_eq!(clean["location"], "家");
     }
 }

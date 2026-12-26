@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { safeGetItem, safeSetItem } from '../lib/storage';
 import {
   accountsApi,
   api,
@@ -58,23 +59,15 @@ function CollapsibleBox({
 }) {
   const key = `tm-settings-fold:${id}`;
   const [open, setOpen] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(key);
-      if (saved === '0') return false;
-      if (saved === '1') return true;
-    } catch {
-      // ignore storage errors
-    }
+    const saved = safeGetItem(key);
+    if (saved === '0') return false;
+    if (saved === '1') return true;
     return defaultOpen;
   });
   function toggle() {
     const next = !open;
     setOpen(next);
-    try {
-      localStorage.setItem(key, next ? '1' : '0');
-    } catch {
-      // ignore storage errors
-    }
+    safeSetItem(key, next ? '1' : '0');
   }
   return (
     <div class="box mb-3">

@@ -3,8 +3,9 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, info, warn};
 
 use crate::error::{ApiError, Result};
@@ -193,8 +194,14 @@ pub async fn run_stream_session(
     if *stop_rx.borrow() {
         return Ok(StreamSessionEnd::Closed);
     }
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(64 * 1024))
+        .max_frame_size(Some(16 * 1024));
     let ws = tokio::select! {
-        res = tokio::time::timeout(Duration::from_secs(15), connect_async(ws_url)) => {
+        res = tokio::time::timeout(
+            Duration::from_secs(15),
+            connect_async_with_config(ws_url, Some(ws_cfg), false),
+        ) => {
             let (ws, _) = res
                 .map_err(|_| ApiError::Streaming("websocket connect timeout".to_owned()))?
                 .map_err(|e| ApiError::Streaming(e.to_string()))?;
@@ -365,7 +372,7 @@ pub async fn run_stream_session(
                                     warn!("too many vehicle_disconnected events from streaming API");
                                     break StreamSessionEnd::TooManyDisconnects;
                                 }
-                                let secs = if matches!(
+                                let base_secs = if matches!(
                                     last_shift.as_deref(),
                                     Some("P" | "D" | "N" | "R")
                                 ) {
@@ -373,6 +380,7 @@ pub async fn run_stream_session(
                                 } else {
                                     (2.0_f64.powi(disconnects as i32)).clamp(15.0, 30.0)
                                 };
+                                let secs = jittered_disconnect_backoff_secs(base_secs, &vehicle_tag, disconnects);
                                 debug!(disconnects, backoff_sec = secs, "tesla stream vehicle_disconnected, resubscribing");
                                 let backoff_deadline = tokio::time::Instant::now() + Duration::from_secs_f64(secs);
                                 let mut backoff_end = None;
@@ -520,6 +528,22 @@ pub async fn run_stream_session(
     Ok(end)
 }
 
+fn jittered_disconnect_backoff_secs(base_secs: f64, vehicle_tag: &str, disconnects: u32) -> f64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in vehicle_tag.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for b in disconnects.to_le_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    // Map hash into [-0.20, +0.20] (±20% deterministic jitter)
+    let unit = ((hash >> 11) as f64) / ((1u64 << 53) as f64);
+    let factor = 0.80 + 0.40 * unit;
+    base_secs * factor
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,5 +603,15 @@ mod tests {
 
         assert!(decode_ws_envelope(&Message::Ping(Vec::new().into())).is_none());
         assert!(decode_ws_envelope(&Message::Binary(b"not json".to_vec().into())).is_none());
+    }
+
+    #[test]
+    fn jittered_backoff_stays_bounded_and_desynchronizes_vehicles() {
+        let base = 4.0;
+        let a = jittered_disconnect_backoff_secs(base, "10001", 2);
+        let b = jittered_disconnect_backoff_secs(base, "10002", 2);
+        assert!((3.2..=4.8).contains(&a), "a={a}");
+        assert!((3.2..=4.8).contains(&b), "b={b}");
+        assert!((a - b).abs() > 0.01, "expected distinct jitter across vehicle tags");
     }
 }

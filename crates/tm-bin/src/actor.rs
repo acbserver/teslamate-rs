@@ -86,8 +86,8 @@ pub struct AppState {
     pub failed_accounts: Arc<RwLock<HashSet<i32>>>,
     pub car_bindings: Arc<RwLock<HashMap<i16, CarBinding>>>,
     pub actor_handles: Arc<tokio::sync::Mutex<HashMap<i16, JoinHandle<()>>>>,
-    pub active_drives: Arc<RwLock<HashMap<i16, i32>>>,
-    pub active_charges: Arc<RwLock<HashMap<i16, i32>>>,
+    pub active_drives: Arc<RwLock<HashMap<i16, Vec<i32>>>>,
+    pub active_charges: Arc<RwLock<HashMap<i16, Vec<i32>>>>,
     pub shutdown_tx: watch::Sender<bool>,
     pub import_running: Arc<AtomicBool>,
     pub import_message: Arc<RwLock<Option<String>>>,
@@ -98,40 +98,54 @@ pub struct AppState {
     pub feature_prefs: Arc<RwLock<tm_db::extensions::FeaturePrefs>>,
     pub pair_limiter: Arc<tokio::sync::Mutex<crate::device_auth::PairingRateLimiter>>,
     pub verified_tokens: crate::device_auth::VerifiedTokenCache,
-    pub weather_inflight:
-        std::sync::Mutex<HashMap<(i32, i32, NaiveDateTime), Arc<tokio::sync::Notify>>>,
+    pub weather_inflight: crate::weather::WeatherInflightMap,
     pub reconcile_lock: Arc<tokio::sync::Mutex<()>>,
+    pub ws_semaphore: Arc<tokio::sync::Semaphore>,
+    pub auth_revocation_tx: watch::Sender<u64>,
 }
 
 impl AppState {
     pub async fn active_record_ids(&self) -> (Vec<i32>, Vec<i32>) {
-        let drives: Vec<i32> = self.active_drives.read().await.values().copied().collect();
-        let charges: Vec<i32> = self.active_charges.read().await.values().copied().collect();
+        let drives: Vec<i32> = self
+            .active_drives
+            .read()
+            .await
+            .values()
+            .flatten()
+            .copied()
+            .collect();
+        let charges: Vec<i32> = self
+            .active_charges
+            .read()
+            .await
+            .values()
+            .flatten()
+            .copied()
+            .collect();
         (drives, charges)
     }
 
-    async fn set_active_drive(&self, car_id: i16, drive_id: Option<i32>) {
+    async fn set_active_drives(&self, car_id: i16, ids: Vec<i32>) {
         let mut guard = self.active_drives.write().await;
-        match drive_id {
-            Some(id) => {
-                guard.insert(car_id, id);
-            }
-            None => {
-                guard.remove(&car_id);
-            }
+        if ids.is_empty() {
+            guard.remove(&car_id);
+        } else {
+            guard.insert(car_id, ids);
         }
     }
 
-    async fn set_active_charge(&self, car_id: i16, charging_id: Option<i32>) {
+    async fn set_active_charges(&self, car_id: i16, ids: Vec<i32>) {
         let mut guard = self.active_charges.write().await;
-        match charging_id {
-            Some(id) => {
-                guard.insert(car_id, id);
-            }
-            None => {
-                guard.remove(&car_id);
-            }
+        if ids.is_empty() {
+            guard.remove(&car_id);
+        } else {
+            guard.insert(car_id, ids);
         }
+    }
+
+    pub fn bump_auth_revocation(&self) {
+        let next = (*self.auth_revocation_tx.borrow()).wrapping_add(1);
+        let _ = self.auth_revocation_tx.send(next);
     }
 
     pub async fn reload_geofences(&self) {
@@ -566,17 +580,21 @@ pub async fn start_vehicle_supervisor(
     supervisor_handles
 }
 
-fn stop_stream_handle(handle: Option<(watch::Sender<bool>, JoinHandle<()>)>) {
+async fn stop_stream_handle_wait(handle: Option<(watch::Sender<bool>, JoinHandle<()>)>) {
     if let Some((stop_tx, mut jh)) = handle {
         let _ = stop_tx.send(true);
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = &mut jh => {}
-                _ = tokio::time::sleep(Duration::from_millis(1500)) => {
-                    jh.abort();
-                }
+        tokio::select! {
+            _ = &mut jh => {}
+            _ = tokio::time::sleep(Duration::from_millis(1500)) => {
+                jh.abort();
             }
-        });
+        }
+    }
+}
+
+fn stop_stream_handle(handle: Option<(watch::Sender<bool>, JoinHandle<()>)>) {
+    if handle.is_some() {
+        tokio::spawn(stop_stream_handle_wait(handle));
     }
 }
 
@@ -715,13 +733,13 @@ async fn run_vehicle_actor(
         }
     }
 
-    let mut synced_drive_id: Option<i32> = machine_state.active_drive_id;
-    let mut synced_charge_id: Option<i32> = machine_state.active_charging_id;
-    if synced_drive_id.is_some() {
-        app.set_active_drive(car.id, synced_drive_id).await;
+    let mut synced_drive_ids: Vec<i32> = machine_state.active_drive_id.into_iter().collect();
+    let mut synced_charge_ids: Vec<i32> = machine_state.active_charging_id.into_iter().collect();
+    if !synced_drive_ids.is_empty() {
+        app.set_active_drives(car.id, synced_drive_ids.clone()).await;
     }
-    if synced_charge_id.is_some() {
-        app.set_active_charge(car.id, synced_charge_id).await;
+    if !synced_charge_ids.is_empty() {
+        app.set_active_charges(car.id, synced_charge_ids.clone()).await;
     }
 
     let mut next_fetch_at = if app.config.disable_tesla_api {
@@ -840,9 +858,9 @@ async fn run_vehicle_actor(
                 if *shutdown_rx.borrow() {
                     info!(car_id = car.id, pending = batcher.pending_len(), "flushing buffered positions before shutdown");
                     flush_batcher_with_retry(&mut batcher, car.id, "shutdown").await;
-                    app.set_active_drive(car.id, None).await;
-                    app.set_active_charge(car.id, None).await;
-                    stop_stream_handle(stream_task.take());
+                    app.set_active_drives(car.id, Vec::new()).await;
+                    app.set_active_charges(car.id, Vec::new()).await;
+                    stop_stream_handle_wait(stream_task.take()).await;
                     break;
                 }
             }
@@ -886,6 +904,7 @@ async fn run_vehicle_actor(
                     && let Some(&did) = pending_close_drives.front()
                 {
                     if let Err(e) = batcher.flush().await {
+                        flush_failed_this_tick = true;
                         batch_flush_failures = batch_flush_failures.saturating_add(1);
                         let backoff_secs = (2u64 << batch_flush_failures.saturating_sub(1).min(4)).min(30);
                         batch_flush_backoff_until =
@@ -1096,9 +1115,9 @@ async fn run_vehicle_actor(
                     }
                     CarActorCmd::Stop => {
                         flush_batcher_with_retry(&mut batcher, car.id, "actor_stop").await;
-                        app.set_active_drive(car.id, None).await;
-                        app.set_active_charge(car.id, None).await;
-                        stop_stream_handle(stream_task.take());
+                        app.set_active_drives(car.id, Vec::new()).await;
+                        app.set_active_charges(car.id, Vec::new()).await;
+                        stop_stream_handle_wait(stream_task.take()).await;
                         break;
                     }
                 }
@@ -1488,8 +1507,20 @@ async fn run_vehicle_actor(
                         }
                     }
                     Effect::FlushPositions => {
-                        if let Err(e) = batcher.flush().await {
-                            warn!(car_id = car.id, error = %e, "position batch flush failed");
+                        match batcher.flush().await {
+                            Ok(_) => {
+                                batch_flush_failures = 0;
+                                batch_flush_backoff_until = None;
+                            }
+                            Err(e) => {
+                                batch_flush_failures = batch_flush_failures.saturating_add(1);
+                                let backoff_secs =
+                                    (2u64 << batch_flush_failures.saturating_sub(1).min(4)).min(30);
+                                batch_flush_backoff_until = Some(
+                                    tokio::time::Instant::now() + Duration::from_secs(backoff_secs),
+                                );
+                                warn!(car_id = car.id, error = %e, backoff_secs, "position batch flush failed; backing off");
+                            }
                         }
                     }
                     Effect::CloseDrive { drive_id } => {
@@ -1598,7 +1629,11 @@ async fn run_vehicle_actor(
                                             .bind(cp_id)
                                             .execute(&app_bg.pool)
                                             .await;
-                                            app_bg.grafana.cache.clear().await;
+                                            app_bg
+                                                .grafana
+                                                .cache
+                                                .invalidate_domain(crate::grafana_store::CacheDomain::Charges)
+                                                .await;
                                         }
                                     });
                                 }
@@ -1751,7 +1786,11 @@ async fn run_vehicle_actor(
                                             .bind(cp_id)
                                             .execute(&app_bg.pool)
                                             .await;
-                                            app_bg.grafana.cache.clear().await;
+                                            app_bg
+                                                .grafana
+                                                .cache
+                                                .invalidate_domain(crate::grafana_store::CacheDomain::Charges)
+                                                .await;
                                         }
                                     });
                                 }
@@ -1879,20 +1918,32 @@ async fn run_vehicle_actor(
             }
         }
 
-        // Sync active in-memory drive/charge IDs so maintenance excludes live sessions
-        let next_active_drive = machine_state
-            .active_drive_id
-            .or_else(|| pending_close_drives.front().copied());
-        if next_active_drive != synced_drive_id {
-            app.set_active_drive(car.id, next_active_drive).await;
-            synced_drive_id = next_active_drive;
+        // Sync all active + pending-close drive/charge IDs so maintenance never touches them
+        let mut next_drive_ids = Vec::with_capacity(1 + pending_close_drives.len());
+        if let Some(did) = machine_state.active_drive_id {
+            next_drive_ids.push(did);
         }
-        let next_active_charge = machine_state
-            .active_charging_id
-            .or_else(|| pending_complete_charges.front().copied());
-        if next_active_charge != synced_charge_id {
-            app.set_active_charge(car.id, next_active_charge).await;
-            synced_charge_id = next_active_charge;
+        for &did in &pending_close_drives {
+            if !next_drive_ids.contains(&did) {
+                next_drive_ids.push(did);
+            }
+        }
+        if next_drive_ids != synced_drive_ids {
+            app.set_active_drives(car.id, next_drive_ids.clone()).await;
+            synced_drive_ids = next_drive_ids;
+        }
+        let mut next_charge_ids = Vec::with_capacity(1 + pending_complete_charges.len());
+        if let Some(cid) = machine_state.active_charging_id {
+            next_charge_ids.push(cid);
+        }
+        for &cid in &pending_complete_charges {
+            if !next_charge_ids.contains(&cid) {
+                next_charge_ids.push(cid);
+            }
+        }
+        if next_charge_ids != synced_charge_ids {
+            app.set_active_charges(car.id, next_charge_ids.clone()).await;
+            synced_charge_ids = next_charge_ids;
         }
 
         // Stop polling immediately if unauthorized fused `healthy = false`
@@ -2642,6 +2693,8 @@ mod tests {
             verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
             weather_inflight: std::sync::Mutex::new(HashMap::new()),
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            ws_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            auth_revocation_tx: watch::channel(0u64).0,
         });
 
         let (tx, mut rx) = mpsc::channel(4);

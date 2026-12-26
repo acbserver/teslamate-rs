@@ -117,11 +117,16 @@ pub async fn refresh_access_token_with_region(
         .await?;
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let raw = crate::read_response_bytes_capped(resp, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&raw);
         return Err(classify_refresh_error(status.as_u16(), &text));
     }
 
-    let parsed: OAuthRefreshResponse = resp.json().await?;
+    let raw = crate::read_response_bytes_capped(resp, 64 * 1024).await?;
+    let parsed: OAuthRefreshResponse = serde_json::from_slice(&raw)
+        .map_err(|e| ApiError::OAuth(format!("invalid oauth json: {e}")))?;
     Ok(TokenPair {
         access_token: parsed.access_token,
         refresh_token: parsed

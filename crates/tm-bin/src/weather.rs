@@ -10,7 +10,7 @@ use tm_db::extensions::{
 use crate::actor::AppState;
 
 pub type WeatherInflightMap = std::sync::Mutex<
-    std::collections::HashMap<(i32, i32, NaiveDateTime), std::sync::Arc<tokio::sync::Notify>>,
+    std::collections::HashMap<(i32, i32, NaiveDateTime), tokio::sync::watch::Receiver<bool>>,
 >;
 
 #[derive(Deserialize)]
@@ -70,39 +70,49 @@ pub async fn fetch_or_get_weather(
     let date_utc = hour_utc.date();
     let day_anchor = date_utc.and_hms_opt(0, 0, 0)?;
     let flight_key = (glat, glon, day_anchor);
-    let waiter_notify = {
+    let mut leader_tx = None;
+    let waiter_rx = {
         let mut inflight = state
             .weather_inflight
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = inflight.get(&flight_key) {
-            Some(std::sync::Arc::clone(existing))
+            Some(existing.clone())
         } else {
-            inflight.insert(flight_key, std::sync::Arc::new(tokio::sync::Notify::new()));
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            inflight.insert(flight_key, rx);
+            leader_tx = Some(tx);
             None
         }
     };
-    if let Some(notify) = waiter_notify {
-        let _ = tokio::time::timeout(Duration::from_secs(6), notify.notified()).await;
+    if let Some(mut rx) = waiter_rx {
+        let _ = tokio::time::timeout(Duration::from_secs(6), rx.wait_for(|done| *done)).await;
         return get_cached_weather(&state.pool, glat, glon, hour_utc)
             .await
             .ok()
             .flatten();
     }
-    struct InflightGuard<'a>(&'a WeatherInflightMap, (i32, i32, NaiveDateTime));
+    struct InflightGuard<'a> {
+        map: &'a WeatherInflightMap,
+        key: (i32, i32, NaiveDateTime),
+        tx: Option<tokio::sync::watch::Sender<bool>>,
+    }
     impl Drop for InflightGuard<'_> {
         fn drop(&mut self) {
-            if let Some(notify) = self
-                .0
+            self.map
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.1)
-            {
-                notify.notify_waiters();
+                .remove(&self.key);
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(true);
             }
         }
     }
-    let _guard = InflightGuard(&state.weather_inflight, flight_key);
+    let _guard = InflightGuard {
+        map: &state.weather_inflight,
+        key: flight_key,
+        tx: leader_tx,
+    };
     let age_days = (Utc::now().naive_utc().date() - date_utc).num_days();
     if age_days < -1 {
         return None;
@@ -121,7 +131,10 @@ pub async fn fetch_or_get_weather(
     if !resp.status().is_success() {
         return None;
     }
-    let body: OpenMeteoResponse = resp.json().await.ok()?;
+    let raw_bytes = tm_crypto_api::read_response_bytes_capped(resp, 256 * 1024)
+        .await
+        .ok()?;
+    let body: OpenMeteoResponse = serde_json::from_slice(&raw_bytes).ok()?;
     let hourly = body.hourly?;
 
     let mut rows = Vec::with_capacity(hourly.time.len());

@@ -73,7 +73,21 @@ pub fn trim_allocator_memory() {
 }
 
 async fn trim_allocator_memory_async() {
-    let _ = tokio::task::spawn_blocking(trim_allocator_memory).await;
+    static LAST_TRIM_UNIX_SECS: AtomicU64 = AtomicU64::new(0);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = LAST_TRIM_UNIX_SECS.load(Ordering::Relaxed);
+    if now_secs.saturating_sub(prev) < 30 {
+        return;
+    }
+    if LAST_TRIM_UNIX_SECS
+        .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        let _ = tokio::task::spawn_blocking(trim_allocator_memory).await;
+    }
 }
 
 pub fn gzip_bytes_fast(raw: &[u8]) -> std::io::Result<Bytes> {
@@ -124,6 +138,50 @@ struct CachedEntry {
     gzip_bytes: Bytes,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheDomain {
+    Drives,
+    Charges,
+}
+
+impl CacheDomain {
+    pub fn matches_uid(self, uid: &str) -> bool {
+        match self {
+            // Preserve pure charge-only / home dashboards when only drive records change
+            Self::Drives => !matches!(
+                uid,
+                "WopVO_mgz"
+                    | "TSmNYvRRk"
+                    | "BHhxFeZRz"
+                    | "be2m9kga7b8qoc"
+                    | "riqUfXgRz"
+                    | "teslamate-temperatures"
+            ),
+            // Preserve pure drive-only / home dashboards when only charge records change
+            Self::Charges => !matches!(
+                uid,
+                "_7WkNSyWk"
+                    | "Y8upc6ZRk"
+                    | "zm7wN6Zgz"
+                    | "be2m9kga7b8qoc"
+                    | "NjtMTFggz"
+                    | "lBIoQIggk"
+                    | "teslamate-tire-pressure"
+            ),
+        }
+    }
+}
+
+fn extract_uid_from_cache_key(key: &str) -> Option<&str> {
+    let (len_str, rest) = key.split_once(':')?;
+    let uid_len = len_str.parse::<usize>().ok()?;
+    if rest.len() > uid_len && rest.as_bytes().get(uid_len) == Some(&b'|') {
+        rest.get(..uid_len)
+    } else {
+        None
+    }
+}
+
 pub struct DashCache {
     entries: RwLock<HashMap<String, CachedEntry>>,
     access_clock: AtomicU64,
@@ -140,6 +198,21 @@ impl DashCache {
     pub async fn clear(&self) {
         self.entries.write().await.clear();
         trim_allocator_memory_async().await;
+    }
+
+    pub async fn invalidate_domain(&self, domain: CacheDomain) -> usize {
+        let removed = {
+            let mut map = self.entries.write().await;
+            let before = map.len();
+            map.retain(|k, _| {
+                extract_uid_from_cache_key(k).is_some_and(|uid| !domain.matches_uid(uid))
+            });
+            before.saturating_sub(map.len())
+        };
+        if removed > 0 {
+            trim_allocator_memory_async().await;
+        }
+        removed
     }
 
     pub async fn evict_expired(&self) -> usize {
@@ -281,30 +354,32 @@ fn register_builtin_catalog(map: &mut HashMap<String, CatalogEntry>) {
     }
 }
 
+type InflightWatchMap = std::sync::Mutex<HashMap<String, tokio::sync::watch::Receiver<bool>>>;
+
 pub struct GrafanaStore {
     override_dir: Option<PathBuf>,
     catalog: RwLock<HashMap<String, CatalogEntry>>,
     norm_cache: RwLock<HashMap<String, CachedNorm>>,
-    inflight_norms: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
-    inflight_queries: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    inflight_norms: InflightWatchMap,
+    inflight_queries: InflightWatchMap,
     version: AtomicU64,
     pub cache: DashCache,
 }
 
 struct SingleflightGuard<'a> {
-    map: &'a std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    map: &'a InflightWatchMap,
     key: String,
+    tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Drop for SingleflightGuard<'_> {
     fn drop(&mut self) {
-        if let Some(notify) = self
-            .map
+        self.map
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key)
-        {
-            notify.notify_waiters();
+            .remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(true);
         }
     }
 }
@@ -385,20 +460,23 @@ impl GrafanaStore {
             }
         }
 
+        let mut leader_tx = None;
         let waiter = {
             let mut inflight = self
                 .inflight_norms
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = inflight.get(uid) {
-                Some(Arc::clone(n))
+            if let Some(rx) = inflight.get(uid) {
+                Some(rx.clone())
             } else {
-                inflight.insert(uid.to_owned(), Arc::new(tokio::sync::Notify::new()));
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                inflight.insert(uid.to_owned(), rx);
+                leader_tx = Some(tx);
                 None
             }
         };
-        if let Some(notify) = waiter {
-            let _ = tokio::time::timeout(Duration::from_secs(10), notify.notified()).await;
+        if let Some(mut rx) = waiter {
+            let _ = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|done| *done)).await;
             let now2 = Instant::now();
             if let Some(hit) = self.norm_cache.read().await.get(uid) {
                 hit.touch(now2);
@@ -408,6 +486,7 @@ impl GrafanaStore {
         let _sf_guard = SingleflightGuard {
             map: &self.inflight_norms,
             key: uid.to_owned(),
+            tx: leader_tx,
         };
 
         let entry = {
@@ -493,20 +572,23 @@ impl GrafanaStore {
             return Self::decode_cached_hit(gz_bytes, accept_gzip).await;
         }
 
+        let mut leader_tx = None;
         let waiter = {
             let mut inflight = self
                 .inflight_queries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(n) = inflight.get(&cache_key) {
-                Some(Arc::clone(n))
+            if let Some(rx) = inflight.get(&cache_key) {
+                Some(rx.clone())
             } else {
-                inflight.insert(cache_key.clone(), Arc::new(tokio::sync::Notify::new()));
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                inflight.insert(cache_key.clone(), rx);
+                leader_tx = Some(tx);
                 None
             }
         };
-        if let Some(notify) = waiter {
-            let _ = tokio::time::timeout(Duration::from_secs(30), notify.notified()).await;
+        if let Some(mut rx) = waiter {
+            let _ = tokio::time::timeout(Duration::from_secs(30), rx.wait_for(|done| *done)).await;
             if let Some(gz_bytes) = self.cache.get(&cache_key).await {
                 return Self::decode_cached_hit(gz_bytes, accept_gzip).await;
             }
@@ -514,6 +596,7 @@ impl GrafanaStore {
         let _sf_guard = SingleflightGuard {
             map: &self.inflight_queries,
             key: cache_key.clone(),
+            tx: leader_tx,
         };
 
         let resp = query_grafana_dashboard(pool, &norm, uid, req)
@@ -688,7 +771,11 @@ impl GrafanaStore {
             .override_dir
             .as_ref()
             .ok_or_else(|| "GRAFANA_DASHBOARDS_DIR or BACKUP_DIR must be set for upstream sync".to_owned())?;
-        fs::create_dir_all(dir).map_err(|e| format!("failed to create {dir:?}: {e}"))?;
+        let dir_create = dir.clone();
+        tokio::task::spawn_blocking(move || fs::create_dir_all(&dir_create))
+            .await
+            .map_err(|e| format!("create_dir_all join error: {e}"))?
+            .map_err(|e| format!("failed to create {dir:?}: {e}"))?;
 
         let count = sync_github_tree(
             http,
@@ -744,7 +831,10 @@ fn sync_github_tree<'a>(
         if !resp.status().is_success() {
             return Err(format!("GitHub API error {}", resp.status()));
         }
-        let items: Vec<Value> = resp.json().await.map_err(|e| e.to_string())?;
+        let raw_list = tm_crypto_api::read_response_bytes_capped(resp, 4 * 1024 * 1024)
+            .await
+            .map_err(|e| e.to_string())?;
+        let items: Vec<Value> = serde_json::from_slice(&raw_list).map_err(|e| e.to_string())?;
         let mut count = 0usize;
         for item in items {
             let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -754,7 +844,11 @@ fn sync_github_tree<'a>(
             }
             if kind == "dir" {
                 let sub_dir = dest_dir.join(name);
-                fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
+                let sub_dir_create = sub_dir.clone();
+                tokio::task::spawn_blocking(move || fs::create_dir_all(&sub_dir_create))
+                    .await
+                    .map_err(|e| format!("create_dir_all join error: {e}"))?
+                    .map_err(|e| e.to_string())?;
                 if let Some(sub_url) = item.get("url").and_then(|v| v.as_str()) {
                     count += sync_github_tree(http, sub_url, &sub_dir, depth + 1).await?;
                 }
@@ -771,9 +865,15 @@ fn sync_github_tree<'a>(
                 if !dl_resp.status().is_success() {
                     return Err(format!("download {name} failed: HTTP {}", dl_resp.status()));
                 }
-                let json_bytes = dl_resp.bytes().await.map_err(|e| e.to_string())?;
+                let json_bytes = tm_crypto_api::read_response_bytes_capped(dl_resp, 8 * 1024 * 1024)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 if serde_json::from_slice::<Value>(&json_bytes).is_ok() {
-                    fs::write(dest_dir.join(name), &json_bytes).map_err(|e| e.to_string())?;
+                    let target_path = dest_dir.join(name);
+                    tokio::task::spawn_blocking(move || fs::write(target_path, json_bytes))
+                        .await
+                        .map_err(|e| format!("write join error: {e}"))?
+                        .map_err(|e| e.to_string())?;
                     count += 1;
                 }
             }
@@ -984,5 +1084,29 @@ mod tests {
             build_cache_key("Y8upc6ZRk", &r2),
             "distinct variable maps containing '&' and '=' must never collide in cache key"
         );
+    }
+
+    #[tokio::test]
+    async fn invalidate_domain_evicts_matching_uids_and_preserves_orthogonal_dashboards() {
+        let cache = DashCache::new();
+        let req = GrafanaQueryRequest::default();
+        let gz = gzip_bytes_fast(&dummy_raw(2)).unwrap();
+
+        let k_drives = build_cache_key("Y8upc6ZRk", &req); // Drives (drives-only)
+        let k_charges = build_cache_key("TSmNYvRRk", &req); // Charges (charges-only)
+        let k_overview = build_cache_key("kOuP_Fggz", &req); // Overview (shared)
+        let k_home = build_cache_key("be2m9kga7b8qoc", &req); // Home (neither)
+
+        cache.put_gzip(k_drives.clone(), gz.clone(), false).await;
+        cache.put_gzip(k_charges.clone(), gz.clone(), false).await;
+        cache.put_gzip(k_overview.clone(), gz.clone(), false).await;
+        cache.put_gzip(k_home.clone(), gz, false).await;
+
+        let evicted = cache.invalidate_domain(CacheDomain::Charges).await;
+        assert_eq!(evicted, 2, "Charges + Overview should be invalidated");
+        assert!(cache.get(&k_drives).await.is_some(), "Drives cache must survive charge update");
+        assert!(cache.get(&k_home).await.is_some(), "Home cache must survive charge update");
+        assert!(cache.get(&k_charges).await.is_none());
+        assert!(cache.get(&k_overview).await.is_none());
     }
 }

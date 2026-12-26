@@ -1,5 +1,6 @@
 import type { ComponentType } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { safeGetItem, safeSetItem } from './lib/storage';
 import {
   api,
   BootstrapData,
@@ -295,42 +296,32 @@ export function App() {
   const [wsConnected, setWsConnected] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [navLayout, setNavLayout] = useState<'sidebar' | 'classic'>(() =>
-    typeof localStorage !== 'undefined' && localStorage.getItem('tm-nav-layout') === 'classic'
-      ? 'classic'
-      : 'sidebar'
+    safeGetItem('tm-nav-layout') === 'classic' ? 'classic' : 'sidebar'
   );
   const [dashOpen, setDashOpen] = useState(false);
   const [burgerOpen, setBurgerOpen] = useState(false);
   const dashMenuRef = useRef<HTMLDivElement>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(
-    () => typeof localStorage !== 'undefined' && localStorage.getItem('tm-sidebar-collapsed') === '1'
+    () => safeGetItem('tm-sidebar-collapsed') === '1'
   );
   const [styleTheme, setStyleTheme] = useState<string>(() => {
-    if (typeof localStorage === 'undefined') return 'default';
-    const raw = localStorage.getItem('tm-theme-style');
+    const raw = safeGetItem('tm-theme-style');
     const normalized = normalizeStyleTheme(raw);
     if (raw && normalized !== raw) {
-      try {
-        localStorage.setItem('tm-theme-style', normalized);
-      } catch {
-        // ignore storage errors
-      }
+      safeSetItem('tm-theme-style', normalized);
     }
     return normalized;
   });
   const [density, setDensity] = useState<'comfortable' | 'compact' | 'large'>(() => {
-    const saved = typeof localStorage !== 'undefined' ? localStorage.getItem('tm-density') : null;
+    const saved = safeGetItem('tm-density');
     return saved === 'compact' || saved === 'large' ? saved : 'comfortable';
   });
   const [defaultGcj, setDefaultGcj] = useState<boolean>(
-    () => typeof localStorage !== 'undefined' && localStorage.getItem('tm-map-gcj') === '1'
+    () => safeGetItem('tm-map-gcj') === '1'
   );
   const [langOverride, setLangOverride] = useState<Lang | null>(() => {
-    if (typeof localStorage !== 'undefined') {
-      const saved = localStorage.getItem('tm-lang');
-      if (saved === 'zh' || saved === 'en') return saved;
-    }
-    return null;
+    const saved = safeGetItem('tm-lang');
+    return saved === 'zh' || saved === 'en' ? saved : null;
   });
 
   const lang: Lang = langOverride ?? normalizeLang(boot?.settings.language);
@@ -338,29 +329,17 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.lang = lang;
-    try {
-      localStorage.setItem('tm-lang', lang);
-    } catch {
-      // ignore
-    }
+    safeSetItem('tm-lang', lang);
   }, [lang]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-density', density);
-    try {
-      localStorage.setItem('tm-density', density);
-    } catch {
-      // ignore
-    }
+    safeSetItem('tm-density', density);
   }, [density]);
 
   function updateSidebarCollapsed(next: boolean) {
     setSidebarCollapsed(next);
-    try {
-      localStorage.setItem('tm-sidebar-collapsed', next ? '1' : '0');
-    } catch {
-      // ignore
-    }
+    safeSetItem('tm-sidebar-collapsed', next ? '1' : '0');
   }
 
   function updateNavLayout(next: 'sidebar' | 'classic') {
@@ -368,17 +347,13 @@ export function App() {
     setDashOpen(false);
     setBurgerOpen(false);
     setDrawerOpen(false);
-    try {
-      localStorage.setItem('tm-nav-layout', next);
-    } catch {
-      // ignore
-    }
+    safeSetItem('tm-nav-layout', next);
   }
 
   function updateDefaultGcj(next: boolean) {
     setDefaultGcj(next);
+    safeSetItem('tm-map-gcj', next ? '1' : '0');
     try {
-      localStorage.setItem('tm-map-gcj', next ? '1' : '0');
       window.dispatchEvent(new CustomEvent('tm-map-gcj-change'));
     } catch {
       // ignore
@@ -494,12 +469,8 @@ export function App() {
       if (meta) {
         meta.setAttribute('content', mode === 'light' || mode === 'dark' ? mode : 'light dark');
       }
-      try {
-        if (mode) localStorage.setItem('tm-theme-mode', mode);
-        localStorage.setItem('tm-theme-style', styleTheme);
-      } catch {
-        // ignore storage errors
-      }
+      if (mode) safeSetItem('tm-theme-mode', mode);
+      safeSetItem('tm-theme-style', styleTheme);
     };
     apply();
     if (mode === 'system' && typeof window !== 'undefined') {

@@ -2,16 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::{Body, Bytes};
-use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
-use futures_util::stream;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -22,8 +20,8 @@ use tm_db::accounts::{
     list_car_account_bindings_conn, set_car_account_override, update_account,
 };
 use tm_db::analytics::{
-    DrivesFilter, HomeSummaryResponse, fetch_drive_gpx_page, get_battery_health_v2,
-    get_charge_telemetry, get_day_timeline, get_drive_gpx_meta, get_drive_speed_bands,
+    DrivesFilter, HomeSummaryResponse, get_battery_health_v2,
+    get_charge_telemetry, get_day_timeline, get_drive_speed_bands,
     get_drive_telemetry, get_efficiency_by_temp_range, get_footprint, get_frequent_places_ext,
     get_home_summary_ext, get_monthly_report_ext, list_charges, list_drives, list_drives_picker,
     list_incomplete_records, summarize_charge_rows, update_charge_cost_opt,
@@ -115,7 +113,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/grafana/dashboards/{uid}/query", post(grafana_dashboard_query))
         .route("/api/grafana/sync-upstream", post(grafana_sync_upstream))
-        .route("/api/grafana/import", post(grafana_import))
+        .route(
+            "/api/grafana/import",
+            post(grafana_import).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/api/cloud-backup/config", get(cloud_config_get).put(cloud_config_put))
         .route("/api/cloud-backup/test", post(cloud_test))
         .route("/api/cloud-backup/status", get(cloud_status))
@@ -149,14 +150,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/device-tokens/pairing-codes/{id}",
             delete(pairing_codes_delete),
         )
-        .route("/api/auth/pair/redeem", post(pairing_redeem))
+        .route(
+            "/api/auth/pair/redeem",
+            post(pairing_redeem).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/push/config", get(push_config_get))
         .route("/api/push/subscribe", post(push_subscribe))
         .route("/api/push/subscriptions/{id}", delete(push_sub_delete))
         .route("/api/push/test", post(push_send_test))
         .route(
             "/mcp",
-            post(crate::mcp::mcp_handler).get(crate::mcp::mcp_method_not_allowed),
+            post(crate::mcp::mcp_handler)
+                .get(crate::mcp::mcp_method_not_allowed)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/ws/live", get(ws_live))
         .fallback(assets::serve_static)
@@ -174,12 +180,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 }
 
 
+use crate::grafana_store::CacheDomain;
+use crate::web_exports::*;
 use crate::web_middleware::*;
 use crate::web_storage::*;
+use crate::web_ws::*;
 
 pub(crate) type ApiRes<T> = Result<Json<T>, (StatusCode, String)>;
 
-fn db_err(e: impl std::fmt::Display) -> (StatusCode, String) {
+pub(crate) fn db_err(e: impl std::fmt::Display) -> (StatusCode, String) {
     tracing::error!(error = %e, "database operation failed");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -494,19 +503,19 @@ async fn patch_car_settings(
 }
 
 #[derive(Deserialize)]
-struct DrivesQuery {
-    car_id: i16,
-    from: Option<String>,
-    to: Option<String>,
-    range: Option<String>,
-    geofence_id: Option<i32>,
-    geofence_ids: Option<String>,
-    q: Option<String>,
-    min_dist: Option<Decimal>,
-    min_speed: Option<Decimal>,
-    efficiency: Option<String>,
-    include_reduced_range: Option<bool>,
-    collapse_reparks: Option<bool>,
+pub(crate) struct DrivesQuery {
+    pub(crate) car_id: i16,
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    pub(crate) range: Option<String>,
+    pub(crate) geofence_id: Option<i32>,
+    pub(crate) geofence_ids: Option<String>,
+    pub(crate) q: Option<String>,
+    pub(crate) min_dist: Option<Decimal>,
+    pub(crate) min_speed: Option<Decimal>,
+    pub(crate) efficiency: Option<String>,
+    pub(crate) include_reduced_range: Option<bool>,
+    pub(crate) collapse_reparks: Option<bool>,
 }
 
 fn parse_csv_i32_list(single: Option<i32>, multi: Option<&str>) -> Option<Vec<i32>> {
@@ -558,7 +567,7 @@ fn parse_range(from: Option<&str>, to: Option<&str>) -> (NaiveDateTime, NaiveDat
     (start, end)
 }
 
-fn parse_list_bounds(
+pub(crate) fn parse_list_bounds(
     from: Option<&str>,
     to: Option<&str>,
     range: Option<&str>,
@@ -603,7 +612,7 @@ async fn drives_picker(
     Ok(Json(rows))
 }
 
-async fn fetch_drives_rows(
+pub(crate) async fn fetch_drives_rows(
     state: &AppState,
     q: DrivesQuery,
 ) -> Result<Vec<tm_db::analytics::DriveListRow>, (StatusCode, String)> {
@@ -663,135 +672,6 @@ async fn drives_list(
     Ok(Json(rows))
 }
 
-fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_owned()
-    }
-}
-
-fn fmt_opt_display<T: std::fmt::Display>(v: Option<T>) -> String {
-    v.map(|x| x.to_string()).unwrap_or_default()
-}
-
-fn fmt_opt_f64(v: Option<f64>, decimals: usize) -> String {
-    v.map(|x| format!("{x:.decimals$}")).unwrap_or_default()
-}
-
-fn build_csv_response(filename: &str, body: String) -> Result<Response, (StatusCode, String)> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{filename}\""),
-        )
-        .header(header::CACHE_CONTROL, "no-store")
-        .body(Body::from(body))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-}
-
-async fn drives_export_csv(
-    State(state): State<Arc<AppState>>,
-    Query(mut q): Query<DrivesQuery>,
-) -> Result<Response, (StatusCode, String)> {
-    use std::fmt::Write as _;
-
-    if q.from.as_deref().is_none_or(|s| s.trim().is_empty())
-        && q.to.as_deref().is_none_or(|s| s.trim().is_empty())
-        && q.range.as_deref().is_none_or(|s| s.trim().is_empty())
-    {
-        q.range = Some("90d".to_owned());
-    }
-    let rows = fetch_drives_rows(&state, q).await?;
-    let mut out = String::with_capacity(rows.len().saturating_mul(140).saturating_add(256));
-    out.push('\u{FEFF}');
-    out.push_str(
-        "drive_id,start_date,duration_min,distance,speed_avg,speed_max,power_max,\
-         start_battery_level,end_battery_level,outside_temp,consumption_kwh,efficiency,\
-         start_address,end_address\r\n",
-    );
-    for r in rows {
-        let start_s = r
-            .start_date
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\r",
-            fmt_opt_display(r.drive_id),
-            csv_escape(&start_s),
-            fmt_opt_display(r.duration_min),
-            fmt_opt_display(r.distance),
-            fmt_opt_display(r.speed_avg),
-            fmt_opt_display(r.speed_max),
-            fmt_opt_display(r.power_max),
-            fmt_opt_display(r.start_battery_level),
-            fmt_opt_display(r.end_battery_level),
-            fmt_opt_display(r.outside_temp),
-            fmt_opt_f64(r.consumption_kwh, 2),
-            fmt_opt_f64(r.efficiency, 3),
-            csv_escape(r.start_address.as_deref().unwrap_or("")),
-            csv_escape(r.end_address.as_deref().unwrap_or("")),
-        );
-    }
-    build_csv_response("teslamate-drives.csv", out)
-}
-
-async fn charges_export_csv(
-    State(state): State<Arc<AppState>>,
-    Query(mut q): Query<ChargesQuery>,
-) -> Result<Response, (StatusCode, String)> {
-    use std::fmt::Write as _;
-
-    if q.from.as_deref().is_none_or(|s| s.trim().is_empty())
-        && q.to.as_deref().is_none_or(|s| s.trim().is_empty())
-        && q.range.as_deref().is_none_or(|s| s.trim().is_empty())
-    {
-        q.range = Some("90d".to_owned());
-    }
-    let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
-    let rows = filter_charge_rows(
-        list_charges(&state.analytics_pool, q.car_id, from, to)
-            .await
-            .map_err(db_err)?,
-        &q,
-    );
-
-    let mut out = String::with_capacity(rows.len().saturating_mul(120).saturating_add(256));
-    out.push('\u{FEFF}');
-    out.push_str(
-        "charge_id,start_date,end_date,duration_min,charger_type,\
-         charge_energy_added_kwh,charge_energy_used_kwh,start_battery_level,\
-         end_battery_level,outside_temp,cost,location\r\n",
-    );
-    for r in rows {
-        let start_s = r.start_date.format("%Y-%m-%d %H:%M:%S").to_string();
-        let end_s = r
-            .end_date
-            .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "{},{},{},{},{},{},{},{},{},{},{},{}\r",
-            r.id,
-            csv_escape(&start_s),
-            csv_escape(&end_s),
-            fmt_opt_display(r.duration_min),
-            csv_escape(&r.charger_type),
-            fmt_opt_display(r.charge_energy_added),
-            fmt_opt_display(r.charge_energy_used),
-            fmt_opt_display(r.start_battery_level),
-            fmt_opt_display(r.end_battery_level),
-            fmt_opt_display(r.outside_temp_avg),
-            fmt_opt_display(r.cost),
-            csv_escape(r.location.as_deref().unwrap_or("")),
-        );
-    }
-    build_csv_response("teslamate-charges.csv", out)
-}
-
 async fn drive_detail(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
@@ -800,285 +680,21 @@ async fn drive_detail(
     Ok(Json(data))
 }
 
-fn is_valid_wgs84(lat: f64, lon: f64) -> bool {
-    lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0
-}
-
-fn fmt_gpx_time(ts_ms: i64) -> Option<String> {
-    DateTime::<Utc>::from_timestamp_millis(ts_ms)
-        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
-}
-
-const GPX_FOOTER: &str = "    </trkseg>\n  </trk>\n</gpx>\n";
-
-fn write_gpx_header(xml: &mut String, drive_id: i32, first_ts_ms: Option<i64>) {
-    use std::fmt::Write as _;
-
-    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    xml.push_str(
-        "<gpx version=\"1.1\" creator=\"teslamate-rs\" \
-         xmlns=\"http://www.topografix.com/GPX/1/1\" \
-         xmlns:tm=\"https://github.com/elvin-li/teslamate-rs/gpx/1\">\n",
-    );
-    xml.push_str("  <metadata>\n");
-    let _ = writeln!(xml, "    <name>Drive #{drive_id}</name>");
-    if let Some(first_time) = first_ts_ms.and_then(fmt_gpx_time) {
-        let _ = writeln!(xml, "    <time>{first_time}</time>");
-    }
-    xml.push_str("  </metadata>\n");
-    xml.push_str("  <trk>\n");
-    let _ = writeln!(xml, "    <name>Drive #{drive_id}</name>");
-    xml.push_str("    <trkseg>\n");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_gpx_trkpt(
-    xml: &mut String,
-    lat: f64,
-    lon: f64,
-    elev: Option<i16>,
-    ts_ms: Option<i64>,
-    spd: Option<i16>,
-    pwr: Option<i16>,
-    soc: Option<i16>,
-) {
-    use std::fmt::Write as _;
-
-    let _ = writeln!(xml, "      <trkpt lat=\"{lat:.6}\" lon=\"{lon:.6}\">");
-    if let Some(ele) = elev {
-        let _ = writeln!(xml, "        <ele>{ele}</ele>");
-    }
-    if let Some(time_str) = ts_ms.and_then(fmt_gpx_time) {
-        let _ = writeln!(xml, "        <time>{time_str}</time>");
-    }
-    if spd.is_some() || pwr.is_some() || soc.is_some() {
-        xml.push_str("        <extensions>\n");
-        if let Some(v) = spd {
-            let _ = writeln!(xml, "          <tm:speed_kmh>{v}</tm:speed_kmh>");
-        }
-        if let Some(v) = pwr {
-            let _ = writeln!(xml, "          <tm:power_kw>{v}</tm:power_kw>");
-        }
-        if let Some(v) = soc {
-            let _ = writeln!(xml, "          <tm:soc>{v}</tm:soc>");
-        }
-        xml.push_str("        </extensions>\n");
-    }
-    xml.push_str("      </trkpt>\n");
-}
-
-#[cfg(test)]
-fn build_drive_gpx_xml(data: &tm_db::analytics::ColumnarDriveTelemetry) -> String {
-    let valid_indices: Vec<usize> = (0..data.ts.len())
-        .filter(|&i| {
-            matches!(
-                (data.lat.get(i).copied(), data.lon.get(i).copied()),
-                (Some(lat), Some(lon)) if is_valid_wgs84(lat, lon)
-            )
-        })
-        .collect();
-
-    let mut xml = String::with_capacity(valid_indices.len().saturating_mul(160) + 512);
-    let first_ts_ms = valid_indices.first().and_then(|&i| data.ts.get(i).copied());
-    write_gpx_header(&mut xml, data.drive_id, first_ts_ms);
-
-    for i in valid_indices {
-        write_gpx_trkpt(
-            &mut xml,
-            data.lat[i],
-            data.lon[i],
-            data.elev.get(i).copied().flatten(),
-            data.ts.get(i).copied(),
-            data.speed.get(i).copied().flatten(),
-            data.power.get(i).copied().flatten(),
-            data.soc.get(i).copied().flatten(),
-        );
-    }
-
-    xml.push_str(GPX_FOOTER);
-    xml
-}
-
-async fn drive_gpx(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<i32>,
-) -> Result<Response, (StatusCode, String)> {
-    const GPX_PAGE_SIZE: i64 = 2000;
-
-    let Some((car_id, start_date, end_date)) = get_drive_gpx_meta(&state.analytics_pool, id).await.map_err(db_err)? else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("Drive #{id} not found or has no GPS points"),
-        ));
-    };
-
-    let mut cursor: Option<(NaiveDateTime, i32)> = None;
-    let mut first_valid_ts: Option<i64> = None;
-    let mut initial_xml = String::new();
-    let mut has_more = false;
-
-    loop {
-        let page = fetch_drive_gpx_page(&state.analytics_pool, id, car_id, start_date, end_date, cursor, GPX_PAGE_SIZE)
-            .await
-            .map_err(db_err)?;
-        if page.is_empty() {
-            break;
-        }
-        let page_full = page.len() as i64 >= GPX_PAGE_SIZE;
-        cursor = page.last().map(|p| (p.date, p.id));
-
-        for pt in &page {
-            if !is_valid_wgs84(pt.lat, pt.lon) {
-                continue;
-            }
-            if first_valid_ts.is_none() {
-                first_valid_ts = Some(pt.ts_ms);
-                initial_xml.reserve(page.len().saturating_mul(160) + 512);
-                write_gpx_header(&mut initial_xml, id, first_valid_ts);
-            }
-            write_gpx_trkpt(
-                &mut initial_xml,
-                pt.lat,
-                pt.lon,
-                pt.elev,
-                Some(pt.ts_ms),
-                pt.speed,
-                pt.power,
-                pt.soc,
-            );
-        }
-
-        if first_valid_ts.is_some() {
-            has_more = page_full;
-            break;
-        }
-        if !page_full {
-            break;
-        }
-    }
-
-    if first_valid_ts.is_none() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("Drive #{id} not found or has no GPS points"),
-        ));
-    }
-
-    if !has_more {
-        initial_xml.push_str(GPX_FOOTER);
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/gpx+xml; charset=utf-8")
-            .header(
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"teslamate-drive-{id}.gpx\""),
-            )
-            .header(header::CACHE_CONTROL, "private, max-age=300")
-            .body(Body::from(initial_xml))
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
-    }
-
-    struct GpxStreamState {
-        pool: sqlx::PgPool,
-        drive_id: i32,
-        car_id: i16,
-        start_date: NaiveDateTime,
-        end_date: Option<NaiveDateTime>,
-        cursor: Option<(NaiveDateTime, i32)>,
-        phase: u8, // 0 = yield initial, 1 = page DB, 2 = done
-    }
-
-    let st = GpxStreamState {
-        pool: state.pool.clone(),
-        drive_id: id,
-        car_id,
-        start_date,
-        end_date,
-        cursor,
-        phase: 0,
-    };
-    let first_chunk = Some(Bytes::from(initial_xml));
-    let byte_stream = stream::unfold((st, first_chunk), |(mut st, mut pending_first)| async move {
-        if let Some(bytes) = pending_first.take() {
-            st.phase = 1;
-            return Some((Ok::<Bytes, std::io::Error>(bytes), (st, None)));
-        }
-        if st.phase != 1 {
-            return None;
-        }
-        match fetch_drive_gpx_page(
-            &st.pool,
-            st.drive_id,
-            st.car_id,
-            st.start_date,
-            st.end_date,
-            st.cursor,
-            GPX_PAGE_SIZE,
-        )
-        .await
-        {
-            Ok(page) => {
-                if page.is_empty() {
-                    st.phase = 2;
-                    return Some((Ok(Bytes::from_static(GPX_FOOTER.as_bytes())), (st, None)));
-                }
-                let page_full = page.len() as i64 >= GPX_PAGE_SIZE;
-                st.cursor = page.last().map(|p| (p.date, p.id));
-                let mut buf = String::with_capacity(page.len().saturating_mul(160) + 32);
-                for pt in &page {
-                    if is_valid_wgs84(pt.lat, pt.lon) {
-                        write_gpx_trkpt(
-                            &mut buf,
-                            pt.lat,
-                            pt.lon,
-                            pt.elev,
-                            Some(pt.ts_ms),
-                            pt.speed,
-                            pt.power,
-                            pt.soc,
-                        );
-                    }
-                }
-                if !page_full {
-                    buf.push_str(GPX_FOOTER);
-                    st.phase = 2;
-                }
-                Some((Ok(Bytes::from(buf)), (st, None)))
-            }
-            Err(e) => {
-                st.phase = 2;
-                Some((Err(std::io::Error::other(e.to_string())), (st, None)))
-            }
-        }
-    });
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/gpx+xml; charset=utf-8")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"teslamate-drive-{id}.gpx\""),
-        )
-        .header(header::CACHE_CONTROL, "private, max-age=300")
-        .body(Body::from_stream(byte_stream))
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
-}
-
 #[derive(Default, Deserialize)]
-struct ChargesQuery {
-    car_id: i16,
-    from: Option<String>,
-    to: Option<String>,
-    range: Option<String>,
-    geofence_id: Option<i32>,
-    geofence_ids: Option<String>,
-    q: Option<String>,
-    charge_type: Option<String>,
-    min_cost: Option<Decimal>,
-    min_duration_min: Option<i16>,
+pub(crate) struct ChargesQuery {
+    pub(crate) car_id: i16,
+    pub(crate) from: Option<String>,
+    pub(crate) to: Option<String>,
+    pub(crate) range: Option<String>,
+    pub(crate) geofence_id: Option<i32>,
+    pub(crate) geofence_ids: Option<String>,
+    pub(crate) q: Option<String>,
+    pub(crate) charge_type: Option<String>,
+    pub(crate) min_cost: Option<Decimal>,
+    pub(crate) min_duration_min: Option<i16>,
 }
 
-fn filter_charge_rows(
+pub(crate) fn filter_charge_rows(
     rows: Vec<tm_db::analytics::ChargeListRow>,
     q: &ChargesQuery,
 ) -> Vec<tm_db::analytics::ChargeListRow> {
@@ -1189,7 +805,7 @@ async fn patch_charge_cost(
             }
             other => db_err(other),
         })?;
-    state.grafana.cache.clear().await;
+    state.grafana.cache.invalidate_domain(CacheDomain::Charges).await;
     Ok(Json(serde_json::json!({ "cost": cost })))
 }
 
@@ -1373,6 +989,10 @@ async fn feature_prefs_patch(
         .await
         .map_err(db_err)?;
     *state.feature_prefs.write().await = updated.clone();
+    if !updated.device_tokens_enabled {
+        state.verified_tokens.clear();
+        state.bump_auth_revocation();
+    }
     Ok(Json(updated))
 }
 
@@ -1519,7 +1139,6 @@ async fn journeys_create(
             tm_db::DbError::Config(m) => (StatusCode::BAD_REQUEST, m),
             other => db_err(other),
         })?;
-    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "id": id })))
 }
 
@@ -1538,7 +1157,6 @@ async fn journeys_update(
     if !ok {
         return Err((StatusCode::NOT_FOUND, "Journey not found".to_owned()));
     }
-    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
@@ -1547,7 +1165,6 @@ async fn journeys_delete(
     Path(id): Path<i32>,
 ) -> ApiRes<serde_json::Value> {
     let ok = delete_journey(&state.pool, id).await.map_err(db_err)?;
-    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
@@ -1572,7 +1189,6 @@ async fn places_override_put(
             tm_db::DbError::Config(m) => (StatusCode::BAD_REQUEST, m),
             other => db_err(other),
         })?;
-    state.grafana.cache.clear().await;
     Ok(Json(row))
 }
 
@@ -1583,7 +1199,6 @@ async fn places_override_delete(
     let ok = delete_place_override(&state.pool, &loc_key)
         .await
         .map_err(db_err)?;
-    state.grafana.cache.clear().await;
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
@@ -1650,6 +1265,7 @@ async fn device_tokens_revoke(
 ) -> ApiRes<serde_json::Value> {
     let ok = revoke_device_token(&state.pool, id).await.map_err(db_err)?;
     state.verified_tokens.clear();
+    state.bump_auth_revocation();
     Ok(Json(serde_json::json!({ "ok": ok })))
 }
 
@@ -1848,7 +1464,7 @@ async fn maintenance_merge_drives(
     let res = merge_drives(&state.pool, &body.drive_ids)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    state.grafana.cache.clear().await;
+    state.grafana.cache.invalidate_domain(CacheDomain::Drives).await;
     Ok(Json(res))
 }
 
@@ -1864,7 +1480,7 @@ async fn maintenance_merge_charges(
     let res = merge_charges(&state.pool, &body.charge_ids)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    state.grafana.cache.clear().await;
+    state.grafana.cache.invalidate_domain(CacheDomain::Charges).await;
     Ok(Json(res))
 }
 
@@ -1875,7 +1491,7 @@ async fn maintenance_delete_drives(
     let deleted = delete_drives(&state.pool, &body.drive_ids)
         .await
         .map_err(db_err)?;
-    state.grafana.cache.clear().await;
+    state.grafana.cache.invalidate_domain(CacheDomain::Drives).await;
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -1886,7 +1502,7 @@ async fn maintenance_delete_charges(
     let deleted = delete_charges(&state.pool, &body.charge_ids)
         .await
         .map_err(db_err)?;
-    state.grafana.cache.clear().await;
+    state.grafana.cache.invalidate_domain(CacheDomain::Charges).await;
     Ok(Json(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -1898,7 +1514,7 @@ async fn maintenance_repair_orphan_drives(
     let (closed, deleted, skipped) = repair_orphan_drives_excluding(&state.pool, &body.drive_ids, &act_d)
         .await
         .map_err(db_err)?;
-    state.grafana.cache.clear().await;
+    state.grafana.cache.invalidate_domain(CacheDomain::Drives).await;
     Ok(Json(serde_json::json!({ "closed": closed, "deleted": deleted, "skipped": skipped })))
 }
 
@@ -1911,7 +1527,7 @@ async fn maintenance_repair_orphan_charges(
         repair_orphan_charges_excluding(&state.pool, &body.charge_ids, &act_c)
             .await
             .map_err(db_err)?;
-    state.grafana.cache.clear().await;
+    state.grafana.cache.invalidate_domain(CacheDomain::Charges).await;
     Ok(Json(serde_json::json!({ "completed": completed, "deleted": deleted, "skipped": skipped })))
 }
 
@@ -2037,7 +1653,9 @@ async fn geofence_tariffs_put(
     } else {
         0
     };
-    state.grafana.cache.clear().await;
+    if recalculated > 0 {
+        state.grafana.cache.invalidate_domain(CacheDomain::Charges).await;
+    }
     Ok(Json(serde_json::json!({
         "rules": saved,
         "recalculated": recalculated,
@@ -2363,85 +1981,7 @@ async fn put_car_account(
     Ok(Json(build_account_summaries(&state).await))
 }
 
-async fn ws_live(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, state))
-}
 
-fn serialize_all_summaries(summaries: &HashMap<i16, tm_core::VehicleSummary>) -> Vec<Arc<str>> {
-    summaries
-        .values()
-        .filter_map(|s| serde_json::to_string(s).ok().map(Arc::<str>::from))
-        .collect()
-}
-
-async fn handle_ws(mut socket: WebSocket, state: Arc<AppState>) {
-    // Send initial snapshots immediately on connect
-    let initial = {
-        let map = state.summaries.read().await;
-        serialize_all_summaries(&map)
-    };
-    for msg in initial {
-        if socket.send(Message::Text(msg.as_ref().into())).await.is_err() {
-            return;
-        }
-    }
-
-    let mut rx = state.ws_tx.subscribe();
-    let mut shutdown_rx = state.shutdown_tx.subscribe();
-    let mut ping_tick = tokio::time::interval(Duration::from_secs(45));
-    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    let _ = socket.send(Message::Close(None)).await;
-                    break;
-                }
-            }
-            _ = ping_tick.tick() => {
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
-                    break;
-                }
-            }
-            inbound = socket.recv() => {
-                match inbound {
-                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
-                }
-            }
-            res = rx.recv() => {
-                match res {
-                    Ok(json) => {
-                        if socket.send(Message::Text(json.as_ref().into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::debug!(skipped, "ws client lagged; resyncing full vehicle summaries");
-                        let snapshots = {
-                            let map = state.summaries.read().await;
-                            serialize_all_summaries(&map)
-                        };
-                        let mut send_failed = false;
-                        for msg in snapshots {
-                            if socket.send(Message::Text(msg.as_ref().into())).await.is_err() {
-                                send_failed = true;
-                                break;
-                            }
-                        }
-                        if send_failed {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-}
 
 // ============================================================================
 // Generic Grafana JSON Engine Endpoints
@@ -2670,6 +2210,8 @@ mod tests {
             verified_tokens: crate::device_auth::VerifiedTokenCache::default(),
             weather_inflight: std::sync::Mutex::new(HashMap::new()),
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+            ws_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+            auth_revocation_tx: tokio::sync::watch::channel(0u64).0,
         })
     }
 
@@ -2778,6 +2320,12 @@ mod tests {
         assert_eq!(csv_escape("Example City, Country"), "\"Example City, Country\"");
         assert_eq!(csv_escape("He said \"Hi\""), "\"He said \"\"Hi\"\"\"");
         assert_eq!(csv_escape("Line1\nLine2"), "\"Line1\nLine2\"");
+        // Spreadsheet formula-injection neutralization while preserving negative numbers
+        assert_eq!(csv_escape("-12.5"), "-12.5");
+        assert_eq!(csv_escape("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_escape("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+        assert_eq!(csv_escape("@IMPORTXML(A1,B1)"), "\"'@IMPORTXML(A1,B1)\"");
+        assert_eq!(csv_escape("-1+1"), "'-1+1");
     }
 
     #[tokio::test]

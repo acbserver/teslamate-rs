@@ -202,10 +202,18 @@ impl SrtmReader {
         self.lookup(lat, lon)
     }
 
+    fn has_cached_fd(&self, tile_file: &str) -> bool {
+        self.fd_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| e.name == tile_file)
+    }
+
     /// Reads elevation from disk if cached, otherwise streams `.hgt.gz` from
     /// Skadi to `{cache_dir}/{tile}.hgt.tmp`, atomically renames to `.hgt`,
     /// and reads elevation via `self.lookup(lat, lon)` without keeping the
-    /// tile in heap memory.
+    /// tile in heap memory or blocking async worker threads on disk syscalls.
     pub async fn get_or_download_elevation(
         &self,
         http: &reqwest::Client,
@@ -220,14 +228,37 @@ impl SrtmReader {
         };
 
         let tile_file = Self::tile_name(lat, lon);
-        let tile_path = dir.join(&tile_file);
-        if is_valid_tile_file(&tile_path) {
+        if self.has_cached_fd(&tile_file) {
             return Ok(self.lookup(lat, lon));
         }
 
+        let tile_path = dir.join(&tile_file);
+        let tp_check = tile_path.clone();
+        if tokio::task::spawn_blocking(move || is_valid_tile_file(&tp_check))
+            .await
+            .unwrap_or(false)
+        {
+            let reader = self.clone();
+            return Ok(tokio::task::spawn_blocking(move || reader.lookup(lat, lon))
+                .await
+                .ok()
+                .flatten());
+        }
+
         let _guard = self.download_lock.lock().await;
-        if is_valid_tile_file(&tile_path) {
+        if self.has_cached_fd(&tile_file) {
             return Ok(self.lookup(lat, lon));
+        }
+        let tp_check = tile_path.clone();
+        if tokio::task::spawn_blocking(move || is_valid_tile_file(&tp_check))
+            .await
+            .unwrap_or(false)
+        {
+            let reader = self.clone();
+            return Ok(tokio::task::spawn_blocking(move || reader.lookup(lat, lon))
+                .await
+                .ok()
+                .flatten());
         }
 
         {
@@ -270,14 +301,6 @@ impl SrtmReader {
             return Err(SrtmError::HttpStatus(status));
         }
 
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_failure();
-            return Err(SrtmError::Io(e));
-        }
-
         static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp_path = dir.join(format!("{tile_file}.{}.{seq}.tmp", std::process::id()));
@@ -288,7 +311,14 @@ impl SrtmReader {
         impl Drop for TempUnlinkGuard {
             fn drop(&mut self) {
                 if self.armed {
-                    let _ = std::fs::remove_file(&self.path);
+                    let p = std::mem::take(&mut self.path);
+                    if tokio::runtime::Handle::try_current().is_ok() {
+                        drop(tokio::task::spawn_blocking(move || {
+                            let _ = std::fs::remove_file(p);
+                        }));
+                    } else {
+                        let _ = std::fs::remove_file(p);
+                    }
                 }
             }
         }
@@ -296,16 +326,9 @@ impl SrtmReader {
             path: tmp_path.clone(),
             armed: true,
         };
-        let result = stream_gunzip_to_file(&mut resp, &tmp_path).await;
+        let result = stream_gunzip_to_file(&mut resp, dir, &tmp_path, &tile_path).await;
         match result {
             Ok(written_len) if written_len == SRTM3_BYTES || written_len == SRTM1_BYTES => {
-                if let Err(e) = std::fs::rename(&tmp_path, &tile_path) {
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .record_failure();
-                    return Err(SrtmError::Io(e));
-                }
                 tmp_guard.armed = false;
                 {
                     let mut fds = self.fd_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,7 +338,11 @@ impl SrtmReader {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .record_success();
-                Ok(self.lookup(lat, lon))
+                let reader = self.clone();
+                Ok(tokio::task::spawn_blocking(move || reader.lookup(lat, lon))
+                    .await
+                    .ok()
+                    .flatten())
             }
             Ok(bad_len) => {
                 self.state
@@ -366,11 +393,19 @@ impl Write for CappedBufWriter {
 
 async fn stream_gunzip_to_file(
     resp: &mut reqwest::Response,
+    dir: &Path,
     tmp_path: &Path,
+    final_path: &Path,
 ) -> Result<u64, SrtmError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_writer = Arc::clone(&aborted);
+    let dir_owned = dir.to_path_buf();
     let tmp_owned = tmp_path.to_path_buf();
+    let final_owned = final_path.to_path_buf();
     let writer = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        std::fs::create_dir_all(&dir_owned)?;
         let file = File::create(&tmp_owned)?;
         let capped = CappedBufWriter {
             inner: BufWriter::new(file),
@@ -381,11 +416,18 @@ async fn stream_gunzip_to_file(
         while let Some(chunk) = rx.blocking_recv() {
             decoder.write_all(&chunk)?;
         }
+        if aborted_writer.load(Ordering::Acquire) {
+            return Ok(0);
+        }
         let mut capped = decoder.finish()?;
         capped.flush()?;
         capped.inner.flush()?;
         capped.inner.get_ref().sync_all()?;
-        Ok(capped.inner.get_ref().metadata()?.len())
+        let len = capped.inner.get_ref().metadata()?.len();
+        if len == SRTM3_BYTES || len == SRTM1_BYTES {
+            std::fs::rename(&tmp_owned, &final_owned)?;
+        }
+        Ok(len)
     });
 
     let mut chunk_err = None;
@@ -398,6 +440,7 @@ async fn stream_gunzip_to_file(
             }
             Ok(None) => break,
             Err(e) => {
+                aborted.store(true, Ordering::Release);
                 chunk_err = Some(e);
                 break;
             }
@@ -408,8 +451,7 @@ async fn stream_gunzip_to_file(
     if let Some(e) = chunk_err {
         return Err(SrtmError::Http(e));
     }
-    let len = writer_res
-        .map_err(|e| SrtmError::Io(std::io::Error::other(e.to_string())))??;
+    let len = writer_res.map_err(|e| SrtmError::Io(std::io::Error::other(e.to_string())))??;
     Ok(len)
 }
 

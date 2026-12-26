@@ -9,9 +9,11 @@ mod mcp;
 mod token_manager;
 mod weather;
 mod web;
+mod web_exports;
 mod web_middleware;
 mod web_push;
 mod web_storage;
+mod web_ws;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -212,6 +214,8 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         verified_tokens: device_auth::VerifiedTokenCache::default(),
         weather_inflight: std::sync::Mutex::new(HashMap::new()),
         reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
+        ws_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
+        auth_revocation_tx: watch::channel(0u64).0,
     });
 
     let terrain_handle = if !cfg.disable_terrain && cfg.srtm_cache_dir.is_some() {
@@ -593,7 +597,10 @@ async fn run_terrain_worker(
         }
         let outcome = run_terrain_pass(&pool, &http, &srtm, &shutdown_rx).await;
         if outcome.updated_any {
-            grafana.cache.clear().await;
+            grafana
+                .cache
+                .invalidate_domain(grafana_store::CacheDomain::Drives)
+                .await;
         }
         let sleep_secs = if outcome.had_failure {
             let secs = (3600u64 << consecutive_failures.min(5)).min(86_400);

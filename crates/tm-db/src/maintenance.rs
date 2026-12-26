@@ -660,12 +660,19 @@ pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeCha
         return Err(DbError::Config("at least 2 distinct charging process IDs required".to_owned()));
     }
 
+    type ChargeMergeRow = (
+        i32,
+        i16,
+        Option<Decimal>,
+        NaiveDateTime,
+        Option<NaiveDateTime>,
+    );
     let mut tx = pool.begin().await?;
-    let rows: Vec<(i32, i16, Option<Decimal>, Option<NaiveDateTime>)> = sqlx::query_as(
-        "SELECT id, car_id, cost, end_date
+    let mut rows: Vec<ChargeMergeRow> = sqlx::query_as(
+        "SELECT id, car_id, cost, start_date, end_date
          FROM public.charging_processes
          WHERE id = ANY($1)
-         ORDER BY start_date ASC, id ASC
+         ORDER BY id ASC
          FOR UPDATE",
     )
     .bind(&ids)
@@ -675,13 +682,14 @@ pub async fn merge_charges(pool: &PgPool, charge_ids: &[i32]) -> Result<MergeCha
     if rows.len() != ids.len() {
         return Err(DbError::Config("one or more charging processes not found".to_owned()));
     }
-    if rows.iter().any(|r| r.3.is_none()) {
+    if rows.iter().any(|r| r.4.is_none()) {
         return Err(DbError::Config("cannot merge open charging process(es)".to_owned()));
     }
     let car_id = rows[0].1;
     if rows.iter().any(|r| r.1 != car_id) {
         return Err(DbError::Config("charging processes belong to different cars".to_owned()));
     }
+    rows.sort_by_key(|r| (r.3, r.0));
 
     let primary_id = rows[0].0;
     let ordered_ids: Vec<i32> = rows.iter().map(|r| r.0).collect();

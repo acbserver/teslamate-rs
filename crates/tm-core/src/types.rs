@@ -133,6 +133,8 @@ pub struct VehicleState {
     pub newest_drive_pos_ts_ms: Option<i64>,
     pub retry_after_until_ms: Option<MonoMs>,
     pub suppress_stream_charge_detect: bool,
+    #[serde(default)]
+    pub last_stream_fetch_trigger_ms: Option<MonoMs>,
     pub last_ideal_range_km: Option<f64>,
     pub last_odometer_km: Option<f64>,
     pub active_drive_id: Option<i32>,
@@ -164,6 +166,7 @@ impl VehicleState {
             newest_drive_pos_ts_ms: None,
             retry_after_until_ms: None,
             suppress_stream_charge_detect: false,
+            last_stream_fetch_trigger_ms: None,
             last_ideal_range_km: None,
             last_odometer_km: None,
             active_drive_id: None,

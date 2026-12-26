@@ -53,6 +53,9 @@ const FORBIDDEN_IDENTIFIERS: &[&str] = &[
     "pg_advisory_lock_shared",
     "pg_try_advisory_lock",
     "pg_try_advisory_lock_shared",
+    "repeat",
+    "lpad",
+    "rpad",
     "pg_advisory_xact_lock",
     "pg_advisory_xact_lock_shared",
     "pg_try_advisory_xact_lock",
@@ -821,6 +824,20 @@ mod tests {
             assert!(
                 !out.contains("EXPANDED_SENTINEL_777"),
                 "recursive expansion occurred on fuzz iteration #{i}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_memory_amplification_string_functions() {
+        for sql in [
+            "SELECT repeat('x', 100000000)",
+            "SELECT LPAD('a', 50000000, 'b') FROM cars",
+            "SELECT pg_catalog.rpad('a', 50000000, 'b')",
+        ] {
+            assert!(
+                validate_read_only_sql(sql).is_err(),
+                "expected memory amplification query to be rejected: {sql}"
             );
         }
     }

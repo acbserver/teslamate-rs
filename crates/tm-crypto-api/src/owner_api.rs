@@ -233,12 +233,21 @@ impl OwnerApiClient {
 
         match status.as_u16() {
             200..=299 => {
-                let wrapped: ApiResponse<T> = resp.json().await?;
+                let raw = crate::read_response_bytes_capped(resp, 2 * 1024 * 1024).await?;
+                let wrapped: ApiResponse<T> = serde_json::from_slice(&raw).map_err(|e| {
+                    ApiError::Unexpected {
+                        status: status.as_u16(),
+                        body: format!("json decode failed: {e}"),
+                    }
+                })?;
                 Ok(wrapped.response)
             }
             401 => Err(ApiError::Unauthorized),
             403 => {
-                let body = resp.text().await.unwrap_or_default();
+                let raw = crate::read_response_bytes_capped(resp, 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let body = String::from_utf8_lossy(&raw);
                 if body.contains("EXCEEDED_LIMIT") {
                     Err(ApiError::TooManyRequests(900))
                 } else {
@@ -253,7 +262,10 @@ impl OwnerApiClient {
             408 => Err(ApiError::VehicleUnavailable),
             429 => Err(ApiError::TooManyRequests(retry_after)),
             code => {
-                let body = resp.text().await.unwrap_or_default();
+                let raw = crate::read_response_bytes_capped(resp, 64 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let body = String::from_utf8_lossy(&raw);
                 Err(ApiError::Unexpected {
                     status: code,
                     body: trunc_body(&body),

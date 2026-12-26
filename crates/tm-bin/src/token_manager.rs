@@ -151,18 +151,18 @@ impl AppState {
             match get_account(&self.pool, account_id).await {
                 Ok(Some(acc_row)) => {
                     if !acc_row.enabled {
-                        let _ = fs::remove_file(&path);
+                        self.remove_emergency_journal(account_id);
                         info!(account_id, "discarded emergency OAuth token journal for disabled account");
                         return None;
                     }
                     if acc_row.updated_at.and_utc().timestamp() > entry.saved_at_unix {
-                        let _ = fs::remove_file(&path);
+                        self.remove_emergency_journal(account_id);
                         info!(account_id, "discarded stale emergency OAuth token journal older than DB row");
                         return None;
                     }
                 }
                 Ok(None) => {
-                    let _ = fs::remove_file(&path);
+                    self.remove_emergency_journal(account_id);
                     info!(account_id, "discarded emergency OAuth token journal for deleted account");
                     return None;
                 }
@@ -183,7 +183,7 @@ impl AppState {
                 .is_ok()
         };
         if persisted {
-            let _ = fs::remove_file(&path);
+            self.remove_emergency_journal(account_id);
             info!(account_id, "replayed rotated OAuth token from emergency encrypted journal into PostgreSQL");
         }
         Some(CachedTokenPair {
@@ -411,9 +411,7 @@ impl AppState {
                     if !is_legacy_account {
                         let _ = update_account_sync_status(&self.pool, account_id, false, None).await;
                     }
-                    if let Some(jpath) = self.emergency_journal_path(account_id) {
-                        let _ = fs::remove_file(jpath);
-                    }
+                    self.remove_emergency_journal(account_id);
                     break;
                 }
                 Err(e) => {

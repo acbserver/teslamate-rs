@@ -20,6 +20,7 @@ import {
   AxisPointerComponent,
 } from 'echarts/components';
 import { CanvasRenderer } from 'echarts/renderers';
+import { computeChartTopologySig } from '../lib/storage';
 import { useThemeColors } from '../lib/themeStore';
 export { useThemeColors };
 
@@ -91,6 +92,7 @@ function withThemeTooltip(
 export function EChart({ option, height = 240, onHoverTimeMs, onResizeWidth }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const prevTopologyRef = useRef<string>('');
   const lastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const resizeRafRef = useRef<number | null>(null);
   const hoverRef = useRef(onHoverTimeMs);
@@ -155,6 +157,7 @@ export function EChart({ option, height = 240, onHoverTimeMs, onResizeWidth }: P
       ro.disconnect();
       chartRef.current?.dispose();
       chartRef.current = null;
+      prevTopologyRef.current = '';
       lastSizeRef.current = { w: 0, h: 0 };
     };
   }, []);
@@ -163,8 +166,11 @@ export function EChart({ option, height = 240, onHoverTimeMs, onResizeWidth }: P
     const chart = chartRef.current;
     if (!chart) return;
     const nextOpt = withThemeTooltip(option, isDark, surface, border, text);
+    const nextSig = computeChartTopologySig(nextOpt);
+    const notMerge = prevTopologyRef.current === '' || prevTopologyRef.current !== nextSig;
     try {
-      chart.setOption(nextOpt, true);
+      chart.setOption(nextOpt, { notMerge, lazyUpdate: true });
+      prevTopologyRef.current = nextSig;
     } catch (err) {
       const el = hostRef.current;
       if (!el) {
@@ -189,7 +195,8 @@ export function EChart({ option, height = 240, onHoverTimeMs, onResizeWidth }: P
         rebuilt.on('globalout', () => {
           hoverRef.current?.(null);
         });
-        rebuilt.setOption(nextOpt, true);
+        rebuilt.setOption(nextOpt, { notMerge: true, lazyUpdate: true });
+        prevTopologyRef.current = nextSig;
       } catch (retryErr) {
         console.error('EChart setOption retry failed:', retryErr);
       }

@@ -71,24 +71,26 @@ impl OsmGeocoder {
             return Some(id);
         }
 
-        // Enforce >= 1.1s spacing per Nominatim usage policy & re-check DB cache under lock
-        {
+        // Reserve a Nominatim pacing slot without holding the mutex across DB I/O or sleep.
+        let slot = {
             let mut guard = self.last_request.lock().await;
-            if let Ok(Some(cached)) = find_address_near(pool, lat, lon, 35.0).await {
-                return Some(cached.id);
-            }
-            if let Some(prev) = *guard {
-                let elapsed = prev.elapsed();
-                if elapsed < self.min_interval {
-                    tokio::time::sleep(self.min_interval - elapsed).await;
-                }
-            }
-            *guard = Some(Instant::now());
+            let now = Instant::now();
+            let next_slot = guard
+                .map(|prev| (prev + self.min_interval).max(now))
+                .unwrap_or(now);
+            *guard = Some(next_slot);
+            next_slot
+        };
+        if slot > Instant::now() {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(slot)).await;
+        }
+        if let Some(id) = self.find_cached_address(pool, lat, lon).await {
+            return Some(id);
         }
 
         let lat_s = lat.to_string();
         let lon_s = lon.to_string();
-        let resp = self
+        let mut resp = self
             .http
             .get("https://nominatim.openstreetmap.org/reverse")
             .query(&[
@@ -97,14 +99,31 @@ impl OsmGeocoder {
                 ("lon", lon_s.as_str()),
                 ("accept-language", lang),
             ])
-            .header(reqwest::header::USER_AGENT, "TeslaMate-RS/0.1 (self-hosted)")
+            .header(
+                reqwest::header::USER_AGENT,
+                concat!("TeslaMate-RS/", env!("CARGO_PKG_VERSION"), " (self-hosted)"),
+            )
             .send()
             .await
             .ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        let raw_val: serde_json::Value = resp.json().await.ok()?;
+        const MAX_GEOCODER_BYTES: usize = 256 * 1024;
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_GEOCODER_BYTES as u64)
+        {
+            return None;
+        }
+        let mut body_bytes = Vec::with_capacity(2048);
+        while let Some(chunk) = resp.chunk().await.ok()? {
+            if body_bytes.len().saturating_add(chunk.len()) > MAX_GEOCODER_BYTES {
+                return None;
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
+        let raw_val: serde_json::Value = serde_json::from_slice(&body_bytes).ok()?;
         if raw_val.get("error").is_some() {
             return None;
         }

@@ -213,7 +213,26 @@ pub fn optimize_panel_raw_sql<'a>(
                     30
                 };
                 return Cow::Owned(format!(
-                    "SELECT time, drive_id, \
+                    "WITH raw_trip_pts AS ( \
+                         SELECT p.date, p.drive_id, p.latitude, p.longitude \
+                         FROM positions p \
+                         JOIN drives d ON d.id = p.drive_id AND d.car_id = p.car_id \
+                         WHERE p.car_id = $car_id \
+                           AND p.ideal_battery_range_km IS NOT NULL \
+                           AND p.latitude IS NOT NULL \
+                           AND p.longitude IS NOT NULL \
+                           AND $__timeFilter(d.start_date) \
+                         UNION ALL \
+                         SELECT p.date, NULL::integer AS drive_id, p.latitude, p.longitude \
+                         FROM positions p \
+                         WHERE p.car_id = $car_id \
+                           AND p.drive_id IS NULL \
+                           AND p.ideal_battery_range_km IS NOT NULL \
+                           AND p.latitude IS NOT NULL \
+                           AND p.longitude IS NOT NULL \
+                           AND $__timeFilter(p.date) \
+                     ) \
+                     SELECT time, drive_id, \
                             ROUND(latitude::numeric, 5)::float8 AS latitude, \
                             ROUND(longitude::numeric, 5)::float8 AS longitude \
                      FROM ( \
@@ -225,13 +244,7 @@ pub fn optimize_panel_raw_sql<'a>(
                                   OR floor(extract(epoch FROM date) / {stride_secs}) \
                                        IS DISTINCT FROM floor(extract(epoch FROM lag(date) OVER w) / {stride_secs}) \
                                   AS keep_pt \
-                         FROM positions \
-                         WHERE car_id = $car_id \
-                           AND ideal_battery_range_km IS NOT NULL \
-                           AND drive_id IS NOT NULL \
-                           AND latitude IS NOT NULL \
-                           AND longitude IS NOT NULL \
-                           AND $__timeFilter(date) \
+                         FROM raw_trip_pts \
                          WINDOW w AS (ORDER BY date ASC) \
                      ) s \
                      WHERE keep_pt \

@@ -243,23 +243,30 @@ pub fn parse_command_topic(
     }
 }
 
+fn write_plain_float(out: &mut String, val: f64) {
+    use std::fmt::Write as _;
+    out.clear();
+    if !val.is_finite() {
+        return;
+    }
+    if val.fract() == 0.0 {
+        let _ = write!(out, "{val:.1}");
+    } else {
+        let _ = write!(out, "{val:.6}");
+        let trimmed_len = out.trim_end_matches('0').len();
+        out.truncate(trimmed_len);
+        if out.ends_with('.') {
+            out.push('0');
+        }
+    }
+}
+
 /// Formats floats matching Elixir's `plain_float/1`: no scientific notation,
 /// whole numbers keep trailing `.0`.
 pub fn plain_float(val: f64) -> String {
-    if !val.is_finite() {
-        return String::new();
-    }
-    if val.fract() == 0.0 {
-        format!("{val:.1}")
-    } else {
-        let s = format!("{val:.6}");
-        let trimmed = s.trim_end_matches('0');
-        if trimmed.ends_with('.') {
-            format!("{trimmed}0")
-        } else {
-            trimmed.to_owned()
-        }
-    }
+    let mut s = String::with_capacity(24);
+    write_plain_float(&mut s, val);
+    s
 }
 
 #[derive(Serialize)]
@@ -298,122 +305,179 @@ pub fn summary_to_messages(
     default_geofence: Option<&str>,
     dirty: &mut DirtyTracker,
 ) -> Vec<OutgoingMessage> {
-    let mut raw: Vec<(&str, String, bool)> = Vec::with_capacity(64);
-    fn push_opt_str<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: &Option<String>, retain: bool) {
-        if let Some(s) = v {
-            raw.push((k, s.clone(), retain));
-        }
-    }
-    fn push_opt_bool<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: Option<bool>) {
-        if let Some(b) = v {
-            raw.push((k, b.to_string(), true));
-        }
-    }
-    fn push_opt_i16<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: Option<i16>) {
-        if let Some(n) = v {
-            raw.push((k, n.to_string(), true));
-        }
-    }
-    fn push_opt_i32<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: Option<i32>) {
-        if let Some(n) = v {
-            raw.push((k, n.to_string(), true));
-        }
-    }
-    fn push_opt_f64<'a>(raw: &mut Vec<(&'a str, String, bool)>, k: &'a str, v: Option<f64>) {
-        if let Some(f) = v {
-            raw.push((k, plain_float(f), true));
+    use std::fmt::Write as _;
+
+    fn emit(
+        out: &mut Vec<OutgoingMessage>,
+        dirty: &mut DirtyTracker,
+        namespace: Option<&str>,
+        car_id: i16,
+        key: &str,
+        payload: &str,
+        retain: bool,
+    ) {
+        let force = key == "healthy";
+        if let Some(topic) = dirty.should_publish_car_key(namespace, car_id, key, payload, force) {
+            out.push(OutgoingMessage {
+                topic,
+                payload: payload.to_owned(),
+                retain,
+                qos: 1,
+            });
         }
     }
 
-    raw.push(("state", summary.state.clone(), true));
+    let car_id = summary.car_id;
+    let mut out = Vec::new();
+    let mut scratch = String::with_capacity(64);
+
+    macro_rules! emit_opt_str {
+        ($k:expr, $v:expr, $retain:expr) => {
+            if let Some(s) = ($v).as_deref() {
+                emit(&mut out, dirty, namespace, car_id, $k, s, $retain);
+            }
+        };
+    }
+    macro_rules! emit_opt_bool {
+        ($k:expr, $v:expr) => {
+            if let Some(b) = $v {
+                emit(
+                    &mut out,
+                    dirty,
+                    namespace,
+                    car_id,
+                    $k,
+                    if b { "true" } else { "false" },
+                    true,
+                );
+            }
+        };
+    }
+    macro_rules! emit_opt_int {
+        ($k:expr, $v:expr) => {
+            if let Some(n) = $v {
+                scratch.clear();
+                let _ = write!(scratch, "{n}");
+                emit(&mut out, dirty, namespace, car_id, $k, &scratch, true);
+            }
+        };
+    }
+    macro_rules! emit_opt_f64 {
+        ($k:expr, $v:expr) => {
+            if let Some(f) = $v {
+                write_plain_float(&mut scratch, f);
+                emit(&mut out, dirty, namespace, car_id, $k, &scratch, true);
+            }
+        };
+    }
+
+    emit(&mut out, dirty, namespace, car_id, "state", &summary.state, true);
     // `healthy` is never retained and always published immediately.
-    raw.push(("healthy", summary.healthy.to_string(), false));
+    emit(
+        &mut out,
+        dirty,
+        namespace,
+        car_id,
+        "healthy",
+        if summary.healthy { "true" } else { "false" },
+        false,
+    );
     if summary.since_unix_ms > 0
         && let Some(dt) = chrono::DateTime::from_timestamp_millis(summary.since_unix_ms)
     {
-        raw.push(("since", dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), true));
+        let rfc = dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        emit(&mut out, dirty, namespace, car_id, "since", &rfc, true);
     }
-    raw.push(("vin", summary.vin.clone(), true));
-    raw.push((
+    emit(&mut out, dirty, namespace, car_id, "vin", &summary.vin, true);
+    emit(
+        &mut out,
+        dirty,
+        namespace,
+        car_id,
         "trim_badging",
-        summary.trim_badging.clone().unwrap_or_default(),
+        summary.trim_badging.as_deref().unwrap_or(""),
         true,
-    ));
+    );
 
-    push_opt_str(&mut raw, "display_name", &summary.display_name, true);
-    push_opt_f64(&mut raw, "latitude", summary.latitude);
-    push_opt_f64(&mut raw, "longitude", summary.longitude);
-    push_opt_i32(&mut raw, "heading", summary.heading);
-    push_opt_i16(&mut raw, "elevation", summary.elevation);
-    push_opt_i16(&mut raw, "speed", summary.speed);
-    push_opt_i16(&mut raw, "power", summary.power);
-    push_opt_f64(&mut raw, "odometer", summary.odometer);
-    push_opt_str(&mut raw, "shift_state", &summary.shift_state, true);
-    push_opt_i16(&mut raw, "battery_level", summary.battery_level);
-    push_opt_i16(&mut raw, "usable_battery_level", summary.usable_battery_level);
-    push_opt_f64(&mut raw, "ideal_battery_range_km", summary.ideal_battery_range_km);
-    push_opt_f64(&mut raw, "est_battery_range_km", summary.est_battery_range_km);
-    push_opt_f64(&mut raw, "rated_battery_range_km", summary.rated_battery_range_km);
-    push_opt_str(&mut raw, "charging_state", &summary.charging_state, true);
-    push_opt_f64(&mut raw, "charge_energy_added", summary.charge_energy_added);
-    push_opt_i16(&mut raw, "charger_power", summary.charger_power);
-    push_opt_i16(&mut raw, "charger_phases", summary.charger_phases);
-    push_opt_i16(&mut raw, "charger_actual_current", summary.charger_actual_current);
-    push_opt_i16(&mut raw, "charger_voltage", summary.charger_voltage);
-    push_opt_bool(&mut raw, "charge_port_door_open", summary.charge_port_door_open);
-    push_opt_bool(&mut raw, "plugged_in", summary.plugged_in);
+    emit_opt_str!("display_name", summary.display_name, true);
+    emit_opt_f64!("latitude", summary.latitude);
+    emit_opt_f64!("longitude", summary.longitude);
+    emit_opt_int!("heading", summary.heading);
+    emit_opt_int!("elevation", summary.elevation);
+    emit_opt_int!("speed", summary.speed);
+    emit_opt_int!("power", summary.power);
+    emit_opt_f64!("odometer", summary.odometer);
+    emit_opt_str!("shift_state", summary.shift_state, true);
+    emit_opt_int!("battery_level", summary.battery_level);
+    emit_opt_int!("usable_battery_level", summary.usable_battery_level);
+    emit_opt_f64!("ideal_battery_range_km", summary.ideal_battery_range_km);
+    emit_opt_f64!("est_battery_range_km", summary.est_battery_range_km);
+    emit_opt_f64!("rated_battery_range_km", summary.rated_battery_range_km);
+    emit_opt_str!("charging_state", summary.charging_state, true);
+    emit_opt_f64!("charge_energy_added", summary.charge_energy_added);
+    emit_opt_int!("charger_power", summary.charger_power);
+    emit_opt_int!("charger_phases", summary.charger_phases);
+    emit_opt_int!("charger_actual_current", summary.charger_actual_current);
+    emit_opt_int!("charger_voltage", summary.charger_voltage);
+    emit_opt_bool!("charge_port_door_open", summary.charge_port_door_open);
+    emit_opt_bool!("plugged_in", summary.plugged_in);
     if let Some(ts) = summary.scheduled_charging_start_time
         && let Some(dt) = chrono::DateTime::from_timestamp(ts, 0)
     {
-        raw.push((
+        let rfc = dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        emit(
+            &mut out,
+            dirty,
+            namespace,
+            car_id,
             "scheduled_charging_start_time",
-            dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            &rfc,
             true,
-        ));
+        );
     }
-    push_opt_i16(&mut raw, "charge_limit_soc", summary.charge_limit_soc);
-    push_opt_f64(&mut raw, "time_to_full_charge", summary.time_to_full_charge);
-    push_opt_i16(&mut raw, "charge_current_request", summary.charge_current_request);
-    push_opt_i16(&mut raw, "charge_current_request_max", summary.charge_current_request_max);
-    push_opt_f64(&mut raw, "outside_temp", summary.outside_temp);
-    push_opt_f64(&mut raw, "inside_temp", summary.inside_temp);
-    push_opt_bool(&mut raw, "is_climate_on", summary.is_climate_on);
-    push_opt_bool(&mut raw, "is_preconditioning", summary.is_preconditioning);
-    push_opt_str(&mut raw, "climate_keeper_mode", &summary.climate_keeper_mode, true);
-    push_opt_bool(&mut raw, "locked", summary.locked);
-    push_opt_bool(&mut raw, "sentry_mode", summary.sentry_mode);
-    push_opt_bool(&mut raw, "is_user_present", summary.is_user_present);
-    push_opt_bool(&mut raw, "doors_open", summary.doors_open);
-    push_opt_bool(&mut raw, "driver_front_door_open", summary.driver_front_door_open);
-    push_opt_bool(&mut raw, "driver_rear_door_open", summary.driver_rear_door_open);
-    push_opt_bool(&mut raw, "passenger_front_door_open", summary.passenger_front_door_open);
-    push_opt_bool(&mut raw, "passenger_rear_door_open", summary.passenger_rear_door_open);
-    push_opt_bool(&mut raw, "windows_open", summary.windows_open);
-    push_opt_bool(&mut raw, "driver_front_window_open", summary.driver_front_window_open);
-    push_opt_bool(&mut raw, "driver_rear_window_open", summary.driver_rear_window_open);
-    push_opt_bool(&mut raw, "passenger_front_window_open", summary.passenger_front_window_open);
-    push_opt_bool(&mut raw, "passenger_rear_window_open", summary.passenger_rear_window_open);
-    push_opt_bool(&mut raw, "trunk_open", summary.trunk_open);
-    push_opt_bool(&mut raw, "frunk_open", summary.frunk_open);
-    push_opt_bool(&mut raw, "service_mode", summary.service_mode);
-    push_opt_i32(&mut raw, "center_display_state", summary.center_display_state);
-    push_opt_str(&mut raw, "version", &summary.version, true);
-    push_opt_bool(&mut raw, "update_available", summary.update_available);
-    push_opt_str(&mut raw, "update_version", &summary.update_version, true);
-    push_opt_i16(&mut raw, "download_perc", summary.download_perc);
-    push_opt_i16(&mut raw, "install_perc", summary.install_perc);
-    push_opt_f64(&mut raw, "tpms_pressure_fl", summary.tpms_pressure_fl);
-    push_opt_f64(&mut raw, "tpms_pressure_fr", summary.tpms_pressure_fr);
-    push_opt_f64(&mut raw, "tpms_pressure_rl", summary.tpms_pressure_rl);
-    push_opt_f64(&mut raw, "tpms_pressure_rr", summary.tpms_pressure_rr);
-    push_opt_bool(&mut raw, "tpms_soft_warning_fl", summary.tpms_soft_warning_fl);
-    push_opt_bool(&mut raw, "tpms_soft_warning_fr", summary.tpms_soft_warning_fr);
-    push_opt_bool(&mut raw, "tpms_soft_warning_rl", summary.tpms_soft_warning_rl);
-    push_opt_bool(&mut raw, "tpms_soft_warning_rr", summary.tpms_soft_warning_rr);
-    push_opt_str(&mut raw, "model", &summary.model, true);
-    push_opt_str(&mut raw, "exterior_color", &summary.exterior_color, true);
-    push_opt_str(&mut raw, "wheel_type", &summary.wheel_type, true);
-    push_opt_str(&mut raw, "spoiler_type", &summary.spoiler_type, true);
+    emit_opt_int!("charge_limit_soc", summary.charge_limit_soc);
+    emit_opt_f64!("time_to_full_charge", summary.time_to_full_charge);
+    emit_opt_int!("charge_current_request", summary.charge_current_request);
+    emit_opt_int!("charge_current_request_max", summary.charge_current_request_max);
+    emit_opt_f64!("outside_temp", summary.outside_temp);
+    emit_opt_f64!("inside_temp", summary.inside_temp);
+    emit_opt_bool!("is_climate_on", summary.is_climate_on);
+    emit_opt_bool!("is_preconditioning", summary.is_preconditioning);
+    emit_opt_str!("climate_keeper_mode", summary.climate_keeper_mode, true);
+    emit_opt_bool!("locked", summary.locked);
+    emit_opt_bool!("sentry_mode", summary.sentry_mode);
+    emit_opt_bool!("is_user_present", summary.is_user_present);
+    emit_opt_bool!("doors_open", summary.doors_open);
+    emit_opt_bool!("driver_front_door_open", summary.driver_front_door_open);
+    emit_opt_bool!("driver_rear_door_open", summary.driver_rear_door_open);
+    emit_opt_bool!("passenger_front_door_open", summary.passenger_front_door_open);
+    emit_opt_bool!("passenger_rear_door_open", summary.passenger_rear_door_open);
+    emit_opt_bool!("windows_open", summary.windows_open);
+    emit_opt_bool!("driver_front_window_open", summary.driver_front_window_open);
+    emit_opt_bool!("driver_rear_window_open", summary.driver_rear_window_open);
+    emit_opt_bool!("passenger_front_window_open", summary.passenger_front_window_open);
+    emit_opt_bool!("passenger_rear_window_open", summary.passenger_rear_window_open);
+    emit_opt_bool!("trunk_open", summary.trunk_open);
+    emit_opt_bool!("frunk_open", summary.frunk_open);
+    emit_opt_bool!("service_mode", summary.service_mode);
+    emit_opt_int!("center_display_state", summary.center_display_state);
+    emit_opt_str!("version", summary.version, true);
+    emit_opt_bool!("update_available", summary.update_available);
+    emit_opt_str!("update_version", summary.update_version, true);
+    emit_opt_int!("download_perc", summary.download_perc);
+    emit_opt_int!("install_perc", summary.install_perc);
+    emit_opt_f64!("tpms_pressure_fl", summary.tpms_pressure_fl);
+    emit_opt_f64!("tpms_pressure_fr", summary.tpms_pressure_fr);
+    emit_opt_f64!("tpms_pressure_rl", summary.tpms_pressure_rl);
+    emit_opt_f64!("tpms_pressure_rr", summary.tpms_pressure_rr);
+    emit_opt_bool!("tpms_soft_warning_fl", summary.tpms_soft_warning_fl);
+    emit_opt_bool!("tpms_soft_warning_fr", summary.tpms_soft_warning_fr);
+    emit_opt_bool!("tpms_soft_warning_rl", summary.tpms_soft_warning_rl);
+    emit_opt_bool!("tpms_soft_warning_rr", summary.tpms_soft_warning_rr);
+    emit_opt_str!("model", summary.model, true);
+    emit_opt_str!("exterior_color", summary.exterior_color, true);
+    emit_opt_str!("wheel_type", summary.wheel_type, true);
+    emit_opt_str!("spoiler_type", summary.spoiler_type, true);
 
     if let (Some(lat), Some(lon)) = (summary.latitude, summary.longitude)
         && let Ok(json) = serde_json::to_string(&LocationPayload {
@@ -421,7 +485,7 @@ pub fn summary_to_messages(
             longitude: lon,
         })
     {
-        raw.push(("location", json, true));
+        emit(&mut out, dirty, namespace, car_id, "location", &json, true);
     }
 
     if let Some(ref ver) = summary.version {
@@ -435,25 +499,51 @@ pub fn summary_to_messages(
             installed_version: ver,
             latest_version: latest,
         }) {
-            raw.push(("software_update", json, true));
+            emit(&mut out, dirty, namespace, car_id, "software_update", &json, true);
         }
     }
 
     if let Some(ref gf) = summary.geofence {
-        raw.push(("geofence", gf.clone(), true));
+        emit(&mut out, dirty, namespace, car_id, "geofence", gf, true);
     } else if let Some(def) = default_geofence {
-        raw.push(("geofence", def.to_owned(), true));
+        emit(&mut out, dirty, namespace, car_id, "geofence", def, true);
     } else if summary.latitude.is_some() {
-        raw.push(("geofence", String::new(), true));
+        emit(&mut out, dirty, namespace, car_id, "geofence", "", true);
     }
 
     if let Some(ref dest) = summary.active_route_destination
         && let (Some(alat), Some(alon)) =
             (summary.active_route_latitude, summary.active_route_longitude)
     {
-        raw.push(("active_route_destination", dest.clone(), true));
-        raw.push(("active_route_latitude", plain_float(alat), true));
-        raw.push(("active_route_longitude", plain_float(alon), true));
+        emit(
+            &mut out,
+            dirty,
+            namespace,
+            car_id,
+            "active_route_destination",
+            dest,
+            true,
+        );
+        write_plain_float(&mut scratch, alat);
+        emit(
+            &mut out,
+            dirty,
+            namespace,
+            car_id,
+            "active_route_latitude",
+            &scratch,
+            true,
+        );
+        write_plain_float(&mut scratch, alon);
+        emit(
+            &mut out,
+            dirty,
+            namespace,
+            car_id,
+            "active_route_longitude",
+            &scratch,
+            true,
+        );
         if let Ok(json) = serde_json::to_string(&ActiveRoutePayload {
             destination: dest,
             energy_at_arrival: summary.active_route_energy_at_arrival,
@@ -466,33 +556,43 @@ pub fn summary_to_messages(
             },
             error: None,
         }) {
-            raw.push(("active_route", json, true));
+            emit(&mut out, dirty, namespace, car_id, "active_route", &json, true);
         }
     } else {
-        raw.push(("active_route_destination", "nil".to_owned(), true));
-        raw.push(("active_route_latitude", "nil".to_owned(), true));
-        raw.push(("active_route_longitude", "nil".to_owned(), true));
+        emit(
+            &mut out,
+            dirty,
+            namespace,
+            car_id,
+            "active_route_destination",
+            "nil",
+            true,
+        );
+        emit(
+            &mut out,
+            dirty,
+            namespace,
+            car_id,
+            "active_route_latitude",
+            "nil",
+            true,
+        );
+        emit(
+            &mut out,
+            dirty,
+            namespace,
+            car_id,
+            "active_route_longitude",
+            "nil",
+            true,
+        );
         if let Ok(json) = serde_json::to_string(&ActiveRouteErrorPayload {
             error: "No active route available",
         }) {
-            raw.push(("active_route", json, true));
+            emit(&mut out, dirty, namespace, car_id, "active_route", &json, true);
         }
     }
 
-    let mut out = Vec::new();
-    for (key, payload, retain) in raw {
-        let force = key == "healthy";
-        if let Some(topic) =
-            dirty.should_publish_car_key(namespace, summary.car_id, key, &payload, force)
-        {
-            out.push(OutgoingMessage {
-                topic,
-                payload,
-                retain,
-                qos: 1,
-            });
-        }
-    }
     out
 }
 
@@ -655,7 +755,20 @@ pub fn spawn_mqtt_client_with_units(
                                     }
                                 }
                             }
-                            drain_offline(&client, &mut offline_buf, &status, 32);
+                            for summary in last_summaries.values() {
+                                let msgs = summary_to_messages(
+                                    summary,
+                                    cfg.namespace.as_deref(),
+                                    cfg.default_geofence.as_deref(),
+                                    &mut dirty,
+                                );
+                                for msg in msgs {
+                                    if publish_or_queue(&client, &mut offline_buf, connected, msg) {
+                                        status.mark_published();
+                                    }
+                                }
+                            }
+                            drain_offline(&client, &mut offline_buf, &status, 64);
                         }
                         Ok(Event::Incoming(Incoming::Publish(pub_msg))) => {
                             if pub_msg.retain {
@@ -732,9 +845,9 @@ pub fn spawn_mqtt_client_with_units(
                                 }
                             }
                             discovery_keys.insert(summary.car_id, fp);
-                            last_summaries.insert(summary.car_id, summary.clone());
                         }
                     }
+                    last_summaries.insert(summary.car_id, summary.clone());
 
                     let msgs = summary_to_messages(
                         &summary,

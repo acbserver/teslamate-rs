@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -918,12 +918,23 @@ fn sanitize_var_value(key: &str, raw: &str, is_trusted_raw: bool) -> String {
             t.parse::<i64>().map(|n| n.to_string()).unwrap_or_else(|_| "1".to_owned())
         }
         "top_n" => t.parse::<i64>().map(|n| n.clamp(1, 500).to_string()).unwrap_or_else(|_| "20".to_owned()),
-        "min_duration" | "min_dist" | "min_distance" | "min_speed" | "bucket_width"
-        | "days_moving_average_percentiles" => t
+        "bucket_width" => t
             .parse::<f64>()
             .ok()
             .filter(|n| n.is_finite())
-            .map(|n| n.to_string())
+            .map(|n| (n.round() as i64).clamp(60, 86_400).to_string())
+            .unwrap_or_else(|| "7200".to_owned()),
+        "days_moving_average_percentiles" => t
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| (n.round() as i64).clamp(1, 365).to_string())
+            .unwrap_or_else(|| "30".to_owned()),
+        "min_duration" | "min_dist" | "min_distance" | "min_speed" => t
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|n| n.max(0.0).to_string())
             .unwrap_or_else(|| "0".to_owned()),
         "cost" => {
             if t.is_empty() {
@@ -1750,21 +1761,43 @@ fn subsample_indices_keeping_ends(arr: &[usize], target: usize) -> Vec<usize> {
     out
 }
 
+fn global_sql_worker_semaphore(pool: &PgPool) -> Arc<Semaphore> {
+    static GLOBAL_SQL_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    Arc::clone(GLOBAL_SQL_SEM.get_or_init(|| {
+        let max_conns = pool.options().get_max_connections() as usize;
+        let cap = if max_conns >= 4 {
+            3
+        } else {
+            2.min(max_conns.max(1))
+        };
+        Arc::new(Semaphore::new(cap))
+    }))
+}
+
 async fn begin_readonly_tx(
     pool: &PgPool,
+) -> std::result::Result<sqlx::Transaction<'static, sqlx::Postgres>, String> {
+    begin_readonly_tx_with_timeout(pool, 15_000).await
+}
+
+async fn begin_readonly_tx_with_timeout(
+    pool: &PgPool,
+    timeout_ms: u32,
 ) -> std::result::Result<sqlx::Transaction<'static, sqlx::Postgres>, String> {
     let mut tx = pool
         .begin_with("BEGIN TRANSACTION READ ONLY")
         .await
         .map_err(|e| format!("tx begin error: {e}"))?;
-    // Batch all 4 transaction-local GUCs into a single prepared round-trip (1 round-trip instead
-    // of 3) and cap `temp_file_limit` at 64MB to protect SSDs against runaway temp spills.
+    let timeout_str = format!("{}ms", timeout_ms.clamp(1_000, 60_000));
+    // Batch all 4 transaction-local GUCs into a single round-trip and cap `temp_file_limit`
+    // at 64MB to protect SSDs against runaway temp spills.
     sqlx::query(
         "SELECT set_config('TimeZone', 'UTC', true), \
                 set_config('work_mem', '16MB', true), \
-                set_config('statement_timeout', '15000ms', true), \
+                set_config('statement_timeout', $1, true), \
                 set_config('temp_file_limit', '64MB', true)",
     )
+    .bind(&timeout_str)
     .execute(&mut *tx)
     .await
     .map_err(|e| format!("tx local config error: {e}"))?;
@@ -2218,6 +2251,7 @@ async fn execute_drive_details_all_fast(
         if !need_summary {
             return Ok(None);
         }
+        let _permit = global_sql_worker_semaphore(&p_sum).acquire_owned().await.ok();
         let t0 = Instant::now();
         let mut tx = begin_readonly_tx(&p_sum).await?;
         let range_expr = if pref_range == "rated" {
@@ -2253,6 +2287,7 @@ async fn execute_drive_details_all_fast(
         if !need_rest {
             return Ok(None);
         }
+        let _permit = global_sql_worker_semaphore(&p_rest).acquire_owned().await.ok();
         let t0 = Instant::now();
         let mut tx = begin_readonly_tx(&p_rest).await?;
         let q = "WITH buckets AS ( \
@@ -2304,6 +2339,7 @@ async fn execute_drive_details_all_fast(
     let geo_res = if need_pk_geo || need_geo_fallback {
         let t0 = Instant::now();
         async {
+            let _permit = global_sql_worker_semaphore(pool).acquire_owned().await.ok();
             let mut tx = begin_readonly_tx(pool).await?;
             let (min_probes, probe_budget, max_per_drive): (i32, f64, i32) = if span_secs >= 30 * 86400 {
                 (0, 1800.0, 35)
@@ -2464,6 +2500,7 @@ async fn execute_drive_details_all_fast(
                     ORDER BY id ASC LIMIT 1 \
                 ) p";
             let res = async {
+                let _permit = global_sql_worker_semaphore(&p4).acquire_owned().await.ok();
                 let mut tx = begin_readonly_tx(&p4).await?;
                 let r = sqlx::query_as::<_, (Option<f64>, Option<f64>, f64)>(q)
                     .bind(cid)
@@ -2532,6 +2569,7 @@ async fn execute_drive_details_all_fast(
                 );
                 let t0 = Instant::now();
                 let res = async {
+                    let _permit = global_sql_worker_semaphore(&p4).acquire_owned().await.ok();
                     let mut tx = begin_readonly_tx(&p4).await?;
                     let r = sqlx::query_as::<_, (i64, f64, String)>(&q35)
                         .bind(cid)
@@ -2565,6 +2603,7 @@ async fn execute_drive_details_all_fast(
                     ) SELECT COALESCE(sum(power * (seconds / 3600.0)) * -1, 0)::float8 FROM data WHERE seconds IS NOT NULL AND seconds > 0 AND seconds < 1.5";
                 let t0 = Instant::now();
                 let res = async {
+                    let _permit = global_sql_worker_semaphore(&p4).acquire_owned().await.ok();
                     let mut tx = begin_readonly_tx(&p4).await?;
                     let r = sqlx::query_scalar::<_, f64>(q40)
                         .bind(cid)
@@ -2949,6 +2988,7 @@ async fn execute_projected_range_fast(
     );
 
     let res = async {
+        let _permit = global_sql_worker_semaphore(pool).acquire_owned().await.ok();
         let mut tx = begin_readonly_tx(pool).await?;
         let r = sqlx::query_as::<_, BucketRow>(&sql)
             .bind(cid)
@@ -3288,13 +3328,8 @@ pub async fn query_grafana_dashboard(
     let trusted_arc = Arc::new(trusted_raw);
     let hidden_err_arc = Arc::new(hidden_var_err);
     let dash_uid = uid.to_owned();
-    let max_conns = pool.options().get_max_connections() as usize;
-    let worker_cap = if max_conns >= 4 {
-        3
-    } else {
-        2.min(max_conns.max(1))
-    };
-    let sem = Arc::new(Semaphore::new(worker_cap));
+    let stmt_timeout_ms: u32 = if norm.source == "custom" { 5_000 } else { 15_000 };
+    let sem = global_sql_worker_semaphore(pool);
     let mut handles = Vec::new();
     let user_has_from = req.from_ms.is_some();
     let shared_src_ids: std::collections::HashSet<i64> = norm
@@ -3330,7 +3365,7 @@ pub async fn query_grafana_dashboard(
             let _permit = sem_c.acquire_owned().await.ok();
             let mut frames = Vec::new();
             let mut panel_err: Option<String> = None;
-            let mut tx_opt = match begin_readonly_tx(&pool_c).await {
+            let mut tx_opt = match begin_readonly_tx_with_timeout(&pool_c, stmt_timeout_ms).await {
                 Ok(tx) => Some(tx),
                 Err(e) => {
                     panel_err = Some(e);
@@ -3382,7 +3417,7 @@ pub async fn query_grafana_dashboard(
                                 if let Some(prev_tx) = tx_opt.take() {
                                     let _ = prev_tx.rollback().await;
                                 }
-                                match begin_readonly_tx(&pool_c).await {
+                                match begin_readonly_tx_with_timeout(&pool_c, stmt_timeout_ms).await {
                                     Ok(new_tx) => tx_opt = Some(new_tx),
                                     Err(be) => {
                                         panel_err = Some(be);
@@ -3455,10 +3490,34 @@ pub async fn query_grafana_dashboard(
                 Some(tf) => parse_panel_time_from(tf, to_ms),
                 None => from_ms,
             };
+            let panel_span_ms = to_ms
+                .max(panel_from_ms)
+                .saturating_sub(to_ms.min(panel_from_ms))
+                .max(dash_span_ms);
             let exec_mode = QueryExecMode::from_panel(&p.panel_type, false);
             let mut frames = Vec::new();
             let mut panel_err: Option<String> = None;
-            for t in &p.targets {
+            let has_sql_target = p
+                .targets
+                .iter()
+                .any(|t| t.shared_panel_id.is_none() && !t.raw_sql.trim().is_empty());
+            let _mixed_permit = if has_sql_target {
+                sem.clone().acquire_owned().await.ok()
+            } else {
+                None
+            };
+            let mut tx_opt = if has_sql_target {
+                match begin_readonly_tx_with_timeout(pool, stmt_timeout_ms).await {
+                    Ok(tx) => Some(tx),
+                    Err(e) => {
+                        panel_err = Some(e);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            for (idx, t) in p.targets.iter().enumerate() {
                 if let Some(src_id) = t.shared_panel_id {
                     if let Some(src_res) = computed.get(&src_id) {
                         for mut df in src_res.frames.clone() {
@@ -3467,8 +3526,9 @@ pub async fn query_grafana_dashboard(
                         }
                     }
                 } else if !t.raw_sql.trim().is_empty() {
+                    let raw_sql = optimize_panel_raw_sql(&dash_uid, p.id, &t.ref_id, panel_span_ms, &t.raw_sql);
                     let compiled = compile_grafana_sql_with_texts_and_tz(
-                        &t.raw_sql,
+                        &raw_sql,
                         panel_from_ms,
                         to_ms,
                         tz_mins,
@@ -3477,21 +3537,59 @@ pub async fn query_grafana_dashboard(
                         &trusted_arc,
                         Some(&tz_verified),
                     );
-                    match execute_readonly_query_mode(pool, &t.ref_id, &compiled, exec_mode).await {
-                        Ok(df) => frames.push(df),
-                        Err(e) => {
-                            panel_err = Some(e.clone());
-                            frames.push(ColumnarDataFrame {
-                                ref_id: t.ref_id.clone(),
-                                columns: Vec::new(),
-                                cols: Vec::new(),
-                                row_count: 0,
-                                elapsed_ms: 0,
-                                error: Some(e),
-                            });
+                    if let Err(ve) = validate_read_only_sql(&compiled) {
+                        panel_err = Some(ve.clone());
+                        frames.push(ColumnarDataFrame {
+                            ref_id: t.ref_id.clone(),
+                            columns: Vec::new(),
+                            cols: Vec::new(),
+                            row_count: 0,
+                            elapsed_ms: 0,
+                            error: Some(ve),
+                        });
+                        continue;
+                    }
+                    if let Some(ref mut tx) = tx_opt {
+                        match execute_on_conn(tx, &t.ref_id, &compiled, exec_mode).await {
+                            Ok(df) => frames.push(df),
+                            Err(e) => {
+                                panel_err = Some(e.clone());
+                                frames.push(ColumnarDataFrame {
+                                    ref_id: t.ref_id.clone(),
+                                    columns: Vec::new(),
+                                    cols: Vec::new(),
+                                    row_count: 0,
+                                    elapsed_ms: 0,
+                                    error: Some(e),
+                                });
+                                if p.targets[idx + 1..]
+                                    .iter()
+                                    .any(|nt| nt.shared_panel_id.is_none() && !nt.raw_sql.trim().is_empty())
+                                {
+                                    if let Some(prev_tx) = tx_opt.take() {
+                                        let _ = prev_tx.rollback().await;
+                                    }
+                                    if let Ok(new_tx) = begin_readonly_tx_with_timeout(pool, stmt_timeout_ms).await {
+                                        tx_opt = Some(new_tx);
+                                    }
+                                }
+                            }
                         }
+                    } else {
+                        let e = panel_err.clone().unwrap_or_else(|| "pool error".to_owned());
+                        frames.push(ColumnarDataFrame {
+                            ref_id: t.ref_id.clone(),
+                            columns: Vec::new(),
+                            cols: Vec::new(),
+                            row_count: 0,
+                            elapsed_ms: 0,
+                            error: Some(e),
+                        });
                     }
                 }
+            }
+            if let Some(tx) = tx_opt {
+                let _ = tx.rollback().await;
             }
             out_panels.insert(
                 p.id.to_string(),

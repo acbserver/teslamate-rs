@@ -1251,31 +1251,76 @@ pub async fn delete_journey(pool: &PgPool, journey_id: i32) -> Result<bool> {
 
 pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<JourneyRoute> {
     let rows: Vec<(i32, f64, f64)> = sqlx::query_as(
-        "WITH raw_pts AS (
+        "WITH j_drives AS (
+             SELECT d.id, d.car_id, d.start_date, d.end_date, d.start_position_id, d.end_position_id
+             FROM public.tm_journey_drives jd
+             JOIN public.drives d ON d.id = jd.drive_id
+             WHERE jd.journey_id = $1
+         ),
+         fast_probes AS (
+             SELECT DISTINCT ON (d.id, p.id)
+                 d.id AS drive_id,
+                 d.start_date AS drive_start,
+                 p.date,
+                 p.id,
+                 p.latitude::float8 AS lat,
+                 p.longitude::float8 AS lon
+             FROM j_drives d
+             CROSS JOIN LATERAL (
+                 SELECT gs AS tid
+                 FROM generate_series(
+                     d.start_position_id::bigint,
+                     d.end_position_id::bigint,
+                     GREATEST(1::bigint, (d.end_position_id::bigint - d.start_position_id::bigint) / 250)
+                 ) gs
+                 UNION
+                 SELECT d.end_position_id::bigint AS tid
+             ) targets
+             CROSS JOIN LATERAL (
+                 SELECT p.id, p.date, p.latitude, p.longitude
+                 FROM public.positions p
+                 WHERE p.id >= targets.tid
+                   AND p.id <= d.end_position_id
+                   AND p.drive_id = d.id
+                   AND p.latitude IS NOT NULL
+                   AND p.longitude IS NOT NULL
+                 ORDER BY p.id ASC
+                 LIMIT 1
+             ) p
+             WHERE d.start_position_id IS NOT NULL
+               AND d.end_position_id IS NOT NULL
+               AND d.end_position_id >= d.start_position_id
+             ORDER BY d.id, p.id
+         ),
+         legacy_pts AS (
              SELECT
                  d.id AS drive_id,
                  d.start_date AS drive_start,
+                 p.date,
+                 p.id,
                  p.latitude::float8 AS lat,
                  p.longitude::float8 AS lon,
                  row_number() OVER (PARTITION BY d.id ORDER BY p.date ASC, p.id ASC) AS rn,
                  count(*) OVER (PARTITION BY d.id) AS total_pts
-             FROM public.tm_journey_drives jd
-             JOIN public.drives d ON d.id = jd.drive_id
+             FROM j_drives d
              JOIN public.positions p
                ON p.drive_id = d.id
               AND p.car_id = d.car_id
               AND p.date >= d.start_date - INTERVAL '1 day'
               AND (d.end_date IS NULL OR p.date <= d.end_date + INTERVAL '1 hour')
-             WHERE jd.journey_id = $1
+             WHERE (d.start_position_id IS NULL OR d.end_position_id IS NULL OR d.end_position_id < d.start_position_id)
                AND p.latitude IS NOT NULL
                AND p.longitude IS NOT NULL
          )
          SELECT drive_id, lat, lon
-         FROM raw_pts
-         WHERE rn = 1
-            OR rn = total_pts
-            OR ((rn - 1) % GREATEST(1, total_pts / 250)) = 0
-         ORDER BY drive_start ASC, drive_id ASC, rn ASC",
+         FROM (
+             SELECT drive_id, drive_start, date, id, lat, lon FROM fast_probes
+             UNION ALL
+             SELECT drive_id, drive_start, date, id, lat, lon
+             FROM legacy_pts
+             WHERE rn = 1 OR rn = total_pts OR ((rn - 1) % GREATEST(1, total_pts / 250)) = 0
+         ) u
+         ORDER BY drive_start ASC, drive_id ASC, date ASC, id ASC",
     )
     .bind(journey_id)
     .fetch_all(pool)
@@ -1974,6 +2019,20 @@ pub async fn revoke_device_token(pool: &PgPool, id: i32) -> Result<bool> {
     .execute(pool)
     .await?;
     Ok(res.rows_affected() > 0)
+}
+
+pub async fn is_device_token_active(pool: &PgPool, id: i32) -> Result<bool> {
+    let active: Option<i32> = sqlx::query_scalar(
+        "SELECT id
+         FROM private.tm_device_tokens
+         WHERE id = $1
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > NOW() AT TIME ZONE 'UTC')",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(active.is_some())
 }
 
 pub async fn verify_device_token_hash(

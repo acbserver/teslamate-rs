@@ -35,6 +35,7 @@ fn disconnect_stream(state: &mut VehicleState, effects: &mut Effects) {
     state.stream_connected = false;
     state.stream_blind = None;
     state.stream_heard_at_ms = None;
+    state.last_stream_fetch_trigger_ms = None;
     effects.push(Effect::DisconnectStream);
 }
 
@@ -289,7 +290,13 @@ pub fn transition(
                         }
                     } else {
                         effects.push(Effect::ScheduleFetch { after_ms: 1_000 });
-                        emit_api_or_defer(&state, now_ms, Effect::FetchVehicleData, &mut effects);
+                        if state
+                            .last_stream_fetch_trigger_ms
+                            .is_none_or(|prev| now_ms.saturating_sub(prev) >= 5_000)
+                        {
+                            state.last_stream_fetch_trigger_ms = Some(now_ms);
+                            emit_api_or_defer(&state, now_ms, Effect::FetchVehicleData, &mut effects);
+                        }
                     }
                     effects.push(Effect::BroadcastSummary);
                 }
@@ -310,7 +317,13 @@ pub fn transition(
                     if driving {
                         start_drive_from_stream(&mut state, frame, now_ms, &mut effects);
                     } else if charging {
-                        emit_api_or_defer(&state, now_ms, Effect::FetchVehicleData, &mut effects);
+                        if state
+                            .last_stream_fetch_trigger_ms
+                            .is_none_or(|prev| now_ms.saturating_sub(prev) >= 5_000)
+                        {
+                            state.last_stream_fetch_trigger_ms = Some(now_ms);
+                            emit_api_or_defer(&state, now_ms, Effect::FetchVehicleData, &mut effects);
+                        }
                         effects.push(Effect::BroadcastSummary);
                     } else {
                         if frame.power_kw == Some(0) {
@@ -657,6 +670,7 @@ fn process_vehicle_data(
     state.healthy = true;
     state.retry_after_until_ms = None;
     state.activity_offline_since_ms = None;
+    state.last_stream_fetch_trigger_ms = None;
     if let (Some(ts), Some(last_ts)) = (data.drive.timestamp_ms, state.last_poll_ts_ms)
         && ts < last_ts
     {
@@ -811,6 +825,8 @@ fn transition_to_sleep(
     state.last_driving_snapshot = None;
     state.last_poll_ts_ms = None;
     state.last_stream_ts_ms = None;
+    state.suppress_stream_charge_detect = false;
+    state.last_stream_fetch_trigger_ms = None;
     effects.push(Effect::FlushPositions);
     effects.push(Effect::RecordDbState {
         status: db_kind,
@@ -1557,5 +1573,55 @@ mod proptests {
                 "climate_keeper_mode={mode} must keep vehicle Online instead of Suspending"
             );
         }
+    }
+
+    #[test]
+    fn throttles_stream_fetch_triggers_to_5s_and_resets_charge_suppress_on_sleep() {
+        let settings = CarSettings::default();
+        let mut st = VehicleState::new(0);
+        st.phase = VehiclePhase::Online;
+        st.stream_active = true;
+        st.stream_connected = true;
+
+        let charging_frame = crate::types::StreamSnapshot {
+            timestamp_ms: 1_000,
+            power_kw: Some(-7),
+            shift_state: None,
+            ..crate::types::StreamSnapshot::default()
+        };
+        let (st1, eff1) = transition(
+            st,
+            InputEvent::StreamFrame(charging_frame.clone()),
+            1_000,
+            &settings,
+        );
+        assert!(eff1.iter().any(|e| matches!(e, Effect::FetchVehicleData)));
+
+        // Within 5s window (e.g. 2 Hz stream at 1_500 ms), duplicate REST poll must be throttled
+        let mut frame2 = charging_frame.clone();
+        frame2.timestamp_ms = 1_500;
+        let (st2, eff2) = transition(st1, InputEvent::StreamFrame(frame2), 1_500, &settings);
+        assert!(!eff2.iter().any(|e| matches!(e, Effect::FetchVehicleData)));
+
+        // After >= 5s without REST clearing it, trigger is permitted again
+        let mut frame3 = charging_frame;
+        frame3.timestamp_ms = 6_200;
+        let (mut st3, eff3) = transition(st2, InputEvent::StreamFrame(frame3), 6_200, &settings);
+        assert!(eff3.iter().any(|e| matches!(e, Effect::FetchVehicleData)));
+
+        // Going Asleep must clear `suppress_stream_charge_detect`
+        st3.suppress_stream_charge_detect = true;
+        let (asleep_st, _) = transition(
+            st3,
+            InputEvent::VehicleSummary {
+                api_state: "asleep".to_owned(),
+                display_name: None,
+            },
+            10_000,
+            &settings,
+        );
+        assert_eq!(asleep_st.phase, VehiclePhase::Asleep);
+        assert!(!asleep_st.suppress_stream_charge_detect);
+        assert!(asleep_st.last_stream_fetch_trigger_ms.is_none());
     }
 }
