@@ -7,6 +7,7 @@ import {
   resolveGrafanaThresholdColor,
 } from '../../lib/grafanaTransforms';
 import { t, translateGrafanaLabel } from '../../lib/i18n';
+import { parseTimeRangeFromSearchParams } from '../../lib/timeRangePrefs';
 import {
   GrafanaPanelBaseContext,
   PanelHeader,
@@ -116,12 +117,7 @@ export function TablePanel({
           parsedVars[k.slice(4)] = v;
         }
       });
-      const fromParam = params.get('from');
-      const toParam = params.get('to');
-      const tr: TimeRangeQuery | undefined =
-        fromParam || toParam
-          ? { from: fromParam || undefined, to: toParam || undefined, nonce: Date.now() }
-          : undefined;
+      const tr = parseTimeRangeFromSearchParams(params);
       onOpenDashboard(dashMatch[1], {
         vars: Object.keys(parsedVars).length ? parsedVars : undefined,
         timeRange: tr,

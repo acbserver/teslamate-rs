@@ -429,7 +429,12 @@ export function App() {
     const onHash = () => {
       const r = parseHashRoute();
       setSection(r.section);
-      if (r.dashUid) setDashUid(r.dashUid);
+      if (r.dashUid) {
+        setDashUid(r.dashUid);
+        setDashInit((prev) => (prev && prev.uid === r.dashUid ? prev : null));
+      } else {
+        setDashInit(null);
+      }
       if (
         r.section === 'geofences' &&
         (r.geoEditId != null || (r.geoLat != null && r.geoLon != null))
@@ -608,12 +613,16 @@ export function App() {
   ) {
     if (cid != null) setCarId(cid);
     const hasOpts = Boolean(opts && (opts.vars || opts.timeRange));
-    setDashInit((prev) => ({
-      uid,
-      vars: hasOpts ? opts?.vars : undefined,
-      timeRange: hasOpts ? opts?.timeRange : undefined,
-      nonce: Math.max(Date.now(), (prev?.nonce ?? 0) + 1),
-    }));
+    if (hasOpts) {
+      setDashInit((prev) => ({
+        uid,
+        vars: opts?.vars,
+        timeRange: opts?.timeRange,
+        nonce: Math.max(Date.now(), (prev?.nonce ?? 0) + 1),
+      }));
+    } else {
+      setDashInit(null);
+    }
     setDashUid(uid);
     navigateSection('dashboards', `#/dashboards/${encodeURIComponent(uid)}`);
   }

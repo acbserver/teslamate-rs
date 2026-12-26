@@ -14,7 +14,8 @@ use tm_db::analytics::{fetch_drive_gpx_page, get_drive_gpx_meta, list_charges};
 
 use crate::actor::AppState;
 use crate::web::{
-    ChargesQuery, DrivesQuery, db_err, fetch_drives_rows, filter_charge_rows, parse_list_bounds,
+    ChargesQuery, DrivesQuery, db_err, fetch_drives_rows, filter_charge_rows,
+    parse_list_bounds_with_default,
 };
 
 fn is_csv_formula_trigger(s: &str) -> bool {
@@ -119,15 +120,10 @@ pub(crate) async fn drives_export_csv(
 
 pub(crate) async fn charges_export_csv(
     State(state): State<Arc<AppState>>,
-    Query(mut q): Query<ChargesQuery>,
+    Query(q): Query<ChargesQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    if q.from.as_deref().is_none_or(|s| s.trim().is_empty())
-        && q.to.as_deref().is_none_or(|s| s.trim().is_empty())
-        && q.range.as_deref().is_none_or(|s| s.trim().is_empty())
-    {
-        q.range = Some("90d".to_owned());
-    }
-    let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
+    let (from, to) =
+        parse_list_bounds_with_default(q.from.as_deref(), q.to.as_deref(), q.range.as_deref(), "90d");
     let rows = Arc::new(filter_charge_rows(
         list_charges(&state.analytics_pool, q.car_id, from, to)
             .await

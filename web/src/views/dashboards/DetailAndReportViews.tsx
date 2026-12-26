@@ -30,6 +30,7 @@ import { ShareCardModal } from '../../components/ShareCardModal';
 import { ShareCardData } from '../../lib/shareCard';
 import { TpmsChassisWidget } from '../../components/TeslaIcons';
 import { Lang, t } from '../../lib/i18n';
+import { persistReportMonth, resolveSavedReportMonth } from '../../lib/timeRangePrefs';
 
 const toLen = (km: number | null | undefined, u: 'km' | 'mi') =>
   km == null ? null : Number((u === 'mi' ? km / 1.609344 : km).toFixed(2));
@@ -1019,10 +1020,7 @@ export function MonthlyReportDashboardView({
   prefs?: FeaturePrefs;
   lang?: Lang;
 }) {
-  const [month, setMonth] = useState(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  });
+  const [month, setMonth] = useState(() => resolveSavedReportMonth());
   const [rep, setRep] = useState<MonthlyReport | null>(null);
   const [fp, setFp] = useState<FootprintResponse | null>(null);
   const [places, setPlaces] = useState<FrequentPlace[]>([]);
@@ -1158,7 +1156,11 @@ export function MonthlyReportDashboardView({
             class="input is-small"
             style={{ width: '160px' }}
             value={month}
-            onInput={(e) => setMonth((e.target as HTMLInputElement).value)}
+            onInput={(e) => {
+              const v = (e.target as HTMLInputElement).value;
+              setMonth(v);
+              persistReportMonth(v);
+            }}
           />
           {prefs.share_cards_enabled && rep && (
             <button type="button" class="button is-small is-light" onClick={() => setShareOpen(true)}>

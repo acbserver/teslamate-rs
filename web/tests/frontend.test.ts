@@ -16,10 +16,25 @@ import { selectSeriesIndices, simplifyTrackPolyline } from '../src/lib/downsampl
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../src/lib/coords';
 import { isMobileWidth } from '../src/lib/useViewport';
 import {
+  ALL_TIME_EPOCH_MS,
+  BUILTIN_DASH_DEFAULT_PRESETS,
+  formatTimeRangeLabel,
+  hasPersistedTimeRange,
   mapTimeFromToPresetKey,
+  normalizeTimeRangeInput,
+  parseBoundDateMs,
+  parseTimeRangeFromSearchParams,
+  persistDashboardVars,
+  persistReportMonth,
+  persistReviewYear,
   persistTimeRangeSelection,
+  resetPersistedTimeRange,
   resolveDefaultRangeKey,
+  resolveEffectiveTimeRange,
   resolveInitialTimeRange,
+  resolveSavedDashboardVars,
+  resolveSavedReportMonth,
+  resolveSavedReviewYear,
   type StorageLike,
 } from '../src/lib/timeRangePrefs';
 import {
@@ -36,6 +51,9 @@ function makeMemoryStorage(): StorageLike {
     getItem: (k) => (m.has(k) ? m.get(k)! : null),
     setItem: (k, v) => {
       m.set(k, v);
+    },
+    removeItem: (k) => {
+      m.delete(k);
     },
   };
 }
@@ -224,41 +242,125 @@ test('WGS-84 <-> GCJ-02 round-trips Mainland China coords and leaves overseas co
   assert.equal(usLon, -117.8265);
 });
 
-test('timeRangePrefs defaults daily/record dashboards to 12h and remembers last selected options', () => {
+test('timeRangePrefs enforces strict per-dashboard isolation, synchronous defaults, and reset memory', () => {
   const store = makeMemoryStorage();
 
-  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, store), { range: '12h' });
-  assert.deepEqual(resolveInitialTimeRange('TSmNYvRRk', undefined, store), { range: '12h' });
+  // Every built-in dashboard resolves an explicit preset synchronously on frame 0 (never `{}`)
+  assert.equal(Object.keys(BUILTIN_DASH_DEFAULT_PRESETS).length, 22);
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, undefined, store), { range: '12h' });
+  assert.deepEqual(resolveInitialTimeRange('TSmNYvRRk', undefined, undefined, store), { range: '12h' });
+  assert.deepEqual(resolveInitialTimeRange('zm7wN6Zgz', undefined, undefined, store), { range: '30d' });
+  assert.deepEqual(resolveInitialTimeRange('WopVO_mgz', undefined, undefined, store), { range: '6M' });
+  assert.deepEqual(resolveInitialTimeRange('_7WkNSyWk', undefined, undefined, store), { range: '1y' });
+  assert.deepEqual(resolveInitialTimeRange('IiC07mgWz', undefined, undefined, store), { range: 'all' });
   assert.equal(resolveDefaultRangeKey('Y8upc6ZRk', 'now-3M'), '12h');
-  assert.equal(mapTimeFromToPresetKey('now-12h'), '12h');
-
-  assert.deepEqual(resolveInitialTimeRange('IiC07mgWz', undefined, store), {});
   assert.equal(resolveDefaultRangeKey('IiC07mgWz', 'now-10y'), 'all');
+  assert.equal(mapTimeFromToPresetKey('now-12h'), '12h');
+  assert.equal(mapTimeFromToPresetKey('now-2d'), '7d');
+  assert.equal(mapTimeFromToPresetKey('now-3M'), '90d');
+  assert.equal(mapTimeFromToPresetKey('now-10y'), 'all');
 
+  // Changing Drives (Y8upc6ZRk) NEVER mutates Charges (TSmNYvRRk), Visited (RG_DxSmgk), or Updates (IiC07mgWz)
   persistTimeRangeSelection('Y8upc6ZRk', { range: '7d', nonce: 1 }, store);
-  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, store), { range: '7d' });
-  assert.deepEqual(resolveInitialTimeRange('TSmNYvRRk', undefined, store), { range: '7d' });
+  assert.equal(hasPersistedTimeRange('Y8upc6ZRk', store), true);
+  assert.equal(hasPersistedTimeRange('TSmNYvRRk', store), false);
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, undefined, store), { range: '7d' });
+  assert.deepEqual(resolveInitialTimeRange('TSmNYvRRk', undefined, undefined, store), { range: '12h' });
+  assert.deepEqual(resolveInitialTimeRange('RG_DxSmgk', undefined, undefined, store), { range: '12h' });
+  assert.deepEqual(resolveInitialTimeRange('IiC07mgWz', undefined, undefined, store), { range: 'all' });
 
-  persistTimeRangeSelection('TSmNYvRRk', { range: '30d', nonce: 2 }, store);
-  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, store), { range: '7d' });
-  assert.deepEqual(resolveInitialTimeRange('TSmNYvRRk', undefined, store), { range: '30d' });
+  // Custom dashboard not in built-in catalog uses dashTimeFrom
+  assert.deepEqual(resolveInitialTimeRange('custom-dash-1', undefined, 'now-7d', store), { range: '7d' });
 
-  persistTimeRangeSelection('IiC07mgWz', { range: 'all', nonce: 3 }, store);
-  assert.deepEqual(resolveInitialTimeRange('IiC07mgWz', undefined, store), { range: 'all' });
-  assert.deepEqual(resolveInitialTimeRange('SUBgwtigz', undefined, store), { range: '30d' });
-
+  // Custom datetime bounds persist per-UID and preserve exact minute/second precision
   persistTimeRangeSelection(
     'Y8upc6ZRk',
     { from: '2026-12-24T08:00', to: '2026-12-24T20:00', nonce: 4 },
     store
   );
-  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, store), {
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, undefined, store), {
     from: '2026-12-24T08:00',
     to: '2026-12-24T20:00',
   });
-  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', { range: '90d' }, store), {
+  // Explicit initialTimeRange takes priority for one-off navigation without erasing saved preference
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', { range: '90d' }, undefined, store), {
     range: '90d',
   });
+  assert.deepEqual(resolveInitialTimeRange('Y8upc6ZRk', undefined, undefined, store), {
+    from: '2026-12-24T08:00',
+    to: '2026-12-24T20:00',
+  });
+
+  // Resetting clears only that dashboard's saved override
+  persistTimeRangeSelection('TSmNYvRRk', { range: '30d', nonce: 2 }, store);
+  const resetRes = resetPersistedTimeRange('Y8upc6ZRk', undefined, store);
+  assert.equal(resetRes.range, '12h');
+  assert.equal(hasPersistedTimeRange('Y8upc6ZRk', store), false);
+  assert.deepEqual(resolveInitialTimeRange('TSmNYvRRk', undefined, undefined, store), { range: '30d' });
+});
+
+test('timeRangePrefs unifies URL param parsing, effective [from_ms, to_ms] bounds, and filter/period memory', () => {
+  const store = makeMemoryStorage();
+
+  // Relative Grafana data-link URL params normalize cleanly to presets
+  const relTr = parseTimeRangeFromSearchParams(new URLSearchParams('from=now-90d&to=now'));
+  assert.equal(relTr?.range, '90d');
+  assert.equal(relTr?.from, undefined);
+  assert.equal(relTr?.to, undefined);
+
+  // Epoch millisecond data-link params preserve millisecond fidelity and auto-order reversed bounds
+  const msTr = normalizeTimeRangeInput({ from: '1766566842789', to: '1766563215345' });
+  assert.deepEqual(msTr, { from: '1766563215345', to: '1766566842789' });
+
+  const nowAnchor = Date.UTC(2026, 11, 26, 12, 0, 0, 0);
+  const eff7d = resolveEffectiveTimeRange({ range: '7d' }, 'Y8upc6ZRk', 'now-3M', nowAnchor);
+  assert.equal(eff7d.isCustom, false);
+  assert.equal(eff7d.presetKey, '7d');
+  assert.equal(eff7d.to_ms, nowAnchor);
+  assert.equal(eff7d.from_ms, nowAnchor - 7 * 86400_000);
+  assert.equal(
+    formatTimeRangeLabel(eff7d, 'zh', (_l, k) => (k === 'range.7d' ? '7天' : k)),
+    '7天'
+  );
+
+  const effAll = resolveEffectiveTimeRange({ range: 'all' }, 'IiC07mgWz', 'now-10y', nowAnchor);
+  assert.equal(effAll.from_ms, ALL_TIME_EPOCH_MS);
+  assert.equal(effAll.from_iso, '2008-01-01T00:00:00.000Z');
+  assert.equal(parseBoundDateMs(1766563215, false), 1766563215000);
+
+  // Toolbar filter variables persist per dashboard while stripping ephemeral car_id / drive_id / charging_process_id
+  persistDashboardVars(
+    'Y8upc6ZRk',
+    {
+      car_id: '1',
+      drive_id: '99',
+      charging_process_id: '88',
+      efficiency: 'by distance',
+      min_dist: '5',
+    },
+    store
+  );
+  persistDashboardVars('TSmNYvRRk', { charge_type: 'DC', cost: '10' }, store);
+  assert.deepEqual(resolveSavedDashboardVars('Y8upc6ZRk', store), {
+    efficiency: 'by distance',
+    min_dist: '5',
+  });
+  assert.deepEqual(resolveSavedDashboardVars('TSmNYvRRk', store), {
+    charge_type: 'DC',
+    cost: '10',
+  });
+
+  // Monthly Report & per-car Year in Review period memory
+  persistReportMonth('2026-11', store);
+  assert.equal(resolveSavedReportMonth(store), '2026-11');
+  persistReportMonth('invalid-month', store);
+  assert.equal(resolveSavedReportMonth(store), '2026-11');
+
+  persistReviewYear(1, 2025, store);
+  persistReviewYear(2, 2026, store);
+  assert.equal(resolveSavedReviewYear(1, store), 2025);
+  assert.equal(resolveSavedReviewYear(2, store), 2026);
+  assert.equal(resolveSavedReviewYear(3, store), undefined);
 });
 
 test('simplifyTrackPolyline preserves sharp hairpin turn while compressing straight highway points', () => {

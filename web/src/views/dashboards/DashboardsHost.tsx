@@ -12,7 +12,11 @@ import {
 } from '../../lib/api';
 import { Lang, t, translateDashboardTitle } from '../../lib/i18n';
 import {
+  BUILTIN_DASH_DEFAULT_PRESETS,
+  STATIC_LIFETIME_DASH_UIDS,
+  hasPersistedTimeRange,
   persistTimeRangeSelection,
+  resetPersistedTimeRange,
   resolveDefaultRangeKey,
   resolveInitialTimeRange,
 } from '../../lib/timeRangePrefs';
@@ -47,14 +51,6 @@ interface Props {
   onOpenGeofenceLink?: (href: string) => void;
 }
 
-const STATIC_LIFETIME_UIDS = new Set([
-  'monthly-report',
-  'journeys',
-  'year-review',
-  'jchmRiqUfXgTM',
-  'jchmDbInfo',
-]);
-
 export function DashboardsHost({
   uid,
   dashboards,
@@ -72,15 +68,43 @@ export function DashboardsHost({
   onSelectCarId,
   onOpenGeofenceLink,
 }: Props) {
-  const [timeRange, setTimeRange] = useState<TimeRangeQuery>(() =>
-    resolveInitialTimeRange(uid, initialTimeRange)
-  );
-  const [defaultRangeKey, setDefaultRangeKey] = useState<string | undefined>(() =>
-    resolveDefaultRangeKey(uid)
-  );
-  const [driveDetail, setDriveDetail] = useState<{ id: number; carId: number } | null>(null);
-  const [chargeDetail, setChargeDetail] = useState<{ id: number; carId: number } | null>(null);
+  const scopeKey = `${uid}|${initNonce}`;
+  const [rangeState, setRangeState] = useState<{
+    scopeKey: string;
+    timeRange: TimeRangeQuery;
+    dashTimeFrom?: string;
+  }>(() => ({
+    scopeKey,
+    timeRange: resolveInitialTimeRange(uid, initialTimeRange),
+    dashTimeFrom: undefined,
+  }));
+  const [driveDetail, setDriveDetail] = useState<{ id: number; carId: number; uid: string } | null>(null);
+  const [chargeDetail, setChargeDetail] = useState<{ id: number; carId: number; uid: string } | null>(null);
   const [batForecast, setBatForecast] = useState<BatteryHealthReport | null>(null);
+
+  // Synchronous render-time scope resolution: switching `uid` NEVER leaks the previous
+  // dashboard's `timeRange` or `defaultRangeKey` onto Frame 0 of the newly mounted view.
+  const activeTimeRange =
+    rangeState.scopeKey === scopeKey
+      ? rangeState.timeRange
+      : resolveInitialTimeRange(uid, initialTimeRange);
+  const activeDashTimeFrom =
+    rangeState.scopeKey === scopeKey ? rangeState.dashTimeFrom : undefined;
+  const activeDefaultRangeKey = resolveDefaultRangeKey(uid, activeDashTimeFrom);
+
+  useEffect(() => {
+    setDriveDetail(null);
+    setChargeDetail(null);
+    setRangeState((prev) =>
+      prev.scopeKey === scopeKey
+        ? prev
+        : {
+            scopeKey,
+            timeRange: resolveInitialTimeRange(uid, initialTimeRange),
+            dashTimeFrom: undefined,
+          }
+    );
+  }, [scopeKey]);
 
   useEffect(() => {
     if (uid !== 'jchmRiqUfXgTM') {
@@ -101,20 +125,10 @@ export function DashboardsHost({
     };
   }, [uid, carId]);
 
-  useEffect(() => {
-    setDriveDetail(null);
-    setChargeDetail(null);
-    setTimeRange(resolveInitialTimeRange(uid, initialTimeRange));
-    setDefaultRangeKey(resolveDefaultRangeKey(uid));
-  }, [uid, initNonce]);
-
-  useEffect(() => {
-    setDriveDetail(null);
-    setChargeDetail(null);
-  }, [carId]);
-
-  const driveDetailId = driveDetail && driveDetail.carId === carId ? driveDetail.id : null;
-  const chargeDetailId = chargeDetail && chargeDetail.carId === carId ? chargeDetail.id : null;
+  const driveDetailId =
+    driveDetail && driveDetail.carId === carId && driveDetail.uid === uid ? driveDetail.id : null;
+  const chargeDetailId =
+    chargeDetail && chargeDetail.carId === carId && chargeDetail.uid === uid ? chargeDetail.id : null;
 
   const currentItem = dashboards.find((d) => d.uid === uid);
   const currentCar = cars.find((c) => c.car.id === carId);
@@ -187,13 +201,26 @@ export function DashboardsHost({
             )}
           </div>
 
-          {!STATIC_LIFETIME_UIDS.has(uid) && (
+          {!STATIC_LIFETIME_DASH_UIDS.has(uid) && (
             <TimeRangeBar
-              value={timeRange}
-              defaultRangeKey={defaultRangeKey}
+              key={uid}
+              value={activeTimeRange}
+              defaultRangeKey={activeDefaultRangeKey}
               onChange={(next) => {
-                persistTimeRangeSelection(uid, next);
-                setTimeRange(next);
+                const saved = persistTimeRangeSelection(uid, next);
+                setRangeState({
+                  scopeKey,
+                  timeRange: { ...saved, nonce: next.nonce ?? Date.now() },
+                  dashTimeFrom: activeDashTimeFrom,
+                });
+              }}
+              onReset={() => {
+                const fallback = resetPersistedTimeRange(uid, activeDashTimeFrom);
+                setRangeState({
+                  scopeKey,
+                  timeRange: fallback,
+                  dashTimeFrom: activeDashTimeFrom,
+                });
               }}
               lang={lang}
             />
@@ -219,7 +246,14 @@ export function DashboardsHost({
           lang={lang}
           onClose={() => setChargeDetail(null)}
           onCostSaved={() =>
-            setTimeRange((prev) => ({ ...prev, nonce: (prev.nonce || 0) + 1 }))
+            setRangeState((prev) => {
+              const base = prev.scopeKey === scopeKey ? prev.timeRange : activeTimeRange;
+              return {
+                scopeKey,
+                timeRange: { ...base, nonce: (base.nonce || 0) + 1 },
+                dashTimeFrom: activeDashTimeFrom,
+              };
+            })
           }
         />
       ) : uid === 'monthly-report' ? (
@@ -237,7 +271,7 @@ export function DashboardsHost({
           settings={settings}
           prefs={prefs}
           lang={lang}
-          onOpenDrive={(id) => setDriveDetail({ id, carId })}
+          onOpenDrive={(id) => setDriveDetail({ id, carId, uid })}
         />
       ) : uid === 'year-review' ? (
         <YearReviewView
@@ -246,7 +280,7 @@ export function DashboardsHost({
           settings={settings}
           prefs={prefs}
           lang={lang}
-          onOpenDrive={(id) => setDriveDetail({ id, carId })}
+          onOpenDrive={(id) => setDriveDetail({ id, carId, uid })}
         />
       ) : (
         <>
@@ -295,12 +329,42 @@ export function DashboardsHost({
             carId={carId}
             carName={carName}
             settings={settings}
-            timeRange={timeRange}
+            timeRange={activeTimeRange}
             initialVars={initialVars}
             lang={lang}
-            onDashLoaded={(tf) => setDefaultRangeKey(resolveDefaultRangeKey(uid, tf))}
-            onOpenDrive={(id) => setDriveDetail({ id, carId })}
-            onOpenCharge={(id) => setChargeDetail({ id, carId })}
+            onDashLoaded={(tf) => {
+              setRangeState((prev) => {
+                const curRange =
+                  prev.scopeKey === scopeKey
+                    ? prev.timeRange
+                    : resolveInitialTimeRange(uid, initialTimeRange, tf);
+                const shouldAdoptDashDefault =
+                  !(uid in BUILTIN_DASH_DEFAULT_PRESETS) &&
+                  !initialTimeRange &&
+                  !hasPersistedTimeRange(uid) &&
+                  !curRange.from &&
+                  !curRange.to;
+                const nextRange = shouldAdoptDashDefault
+                  ? { range: resolveDefaultRangeKey(uid, tf) }
+                  : curRange;
+                if (
+                  prev.scopeKey === scopeKey &&
+                  prev.dashTimeFrom === tf &&
+                  prev.timeRange.range === nextRange.range &&
+                  prev.timeRange.from === nextRange.from &&
+                  prev.timeRange.to === nextRange.to
+                ) {
+                  return prev;
+                }
+                return {
+                  scopeKey,
+                  timeRange: nextRange,
+                  dashTimeFrom: tf,
+                };
+              });
+            }}
+            onOpenDrive={(id) => setDriveDetail({ id, carId, uid })}
+            onOpenCharge={(id) => setChargeDetail({ id, carId, uid })}
             onOpenDashboard={(u, opts) => onSelectDashboard(u, opts)}
             onOpenGeofenceLink={onOpenGeofenceLink}
           />

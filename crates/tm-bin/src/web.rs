@@ -455,29 +455,138 @@ fn parse_csv_i32_list(single: Option<i32>, multi: Option<&str>) -> Option<Vec<i3
     if out.is_empty() { None } else { Some(out) }
 }
 
-fn parse_dt_bound(s: &str, default_end: bool) -> Option<NaiveDateTime> {
+fn all_time_epoch() -> NaiveDateTime {
+    NaiveDate::from_ymd_opt(2008, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+}
+
+fn parse_relative_duration(raw: &str) -> Option<chrono::Duration> {
+    let s = raw.trim().strip_prefix("now-").unwrap_or(raw.trim()).trim();
+    if s.len() < 2 {
+        return None;
+    }
+    let (num_str, unit) = s.split_at(s.len() - 1);
+    let n: i64 = num_str.parse().ok()?;
+    if n <= 0 || n > 100_000_000 {
+        return None;
+    }
+    match unit {
+        "s" => Some(chrono::Duration::seconds(n)),
+        "m" => Some(chrono::Duration::minutes(n)),
+        "h" => Some(chrono::Duration::hours(n)),
+        "d" => Some(chrono::Duration::days(n.min(36_500))),
+        "w" => Some(chrono::Duration::days(n.saturating_mul(7).min(36_500))),
+        "M" => Some(chrono::Duration::days(n.saturating_mul(30).min(36_500))),
+        "y" => Some(chrono::Duration::days(n.saturating_mul(365).min(36_500))),
+        _ => None,
+    }
+}
+
+fn parse_dt_bound_at(s: &str, default_end: bool, now: NaiveDateTime) -> Option<NaiveDateTime> {
     let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "now" {
+        return Some(now);
+    }
+    if trimmed == "all" {
+        return Some(if default_end { now } else { all_time_epoch() });
+    }
+    if trimmed.starts_with("now-")
+        && let Some(dur) = parse_relative_duration(trimmed)
+    {
+        return Some((now - dur).max(all_time_epoch()));
+    }
+    if (10..=14).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_digit() || (i == 0 && b == b'-'))
+        && let Ok(n) = trimmed.parse::<i64>()
+    {
+        let digits = trimmed.trim_start_matches('-').len();
+        let dt = if digits <= 10 {
+            DateTime::<Utc>::from_timestamp(n, 0)
+        } else {
+            DateTime::<Utc>::from_timestamp_millis(n)
+        };
+        if let Some(utc_dt) = dt {
+            return Some(utc_dt.naive_utc());
+        }
+    }
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.naive_utc());
     }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%dT%H:%M:%S") {
-        return Some(dt);
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(dt);
+        }
     }
-    let date_prefix = trimmed.get(..10).unwrap_or(trimmed);
-    NaiveDate::parse_from_str(date_prefix, "%Y-%m-%d")
-        .ok()
-        .and_then(|d| if default_end { d.and_hms_opt(23, 59, 59) } else { d.and_hms_opt(0, 0, 0) })
+    for fmt in ["%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Some(if default_end {
+                dt + chrono::Duration::seconds(59)
+            } else {
+                dt
+            });
+        }
+    }
+    if trimmed.len() == 10 {
+        return NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| {
+                if default_end {
+                    d.and_hms_opt(23, 59, 59)
+                } else {
+                    d.and_hms_opt(0, 0, 0)
+                }
+            });
+    }
+    None
 }
 
-fn parse_range(from: Option<&str>, to: Option<&str>) -> (NaiveDateTime, NaiveDateTime) {
-    let now = Utc::now().naive_utc();
-    let start = from
-        .and_then(|s| parse_dt_bound(s, false))
-        .unwrap_or_else(|| NaiveDate::from_ymd_opt(2008, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap());
-    let end = to
-        .and_then(|s| parse_dt_bound(s, true))
-        .unwrap_or(now);
-    (start, end)
+fn parse_list_bounds_with_default_at(
+    from: Option<&str>,
+    to: Option<&str>,
+    range: Option<&str>,
+    default_range: Option<&str>,
+    now: NaiveDateTime,
+) -> (NaiveDateTime, NaiveDateTime) {
+    let has_from = from.is_some_and(|s| !s.trim().is_empty());
+    let has_to = to.is_some_and(|s| !s.trim().is_empty());
+    if has_from || has_to {
+        let mut start = from
+            .and_then(|s| parse_dt_bound_at(s, false, now))
+            .unwrap_or_else(all_time_epoch);
+        let mut end = to
+            .and_then(|s| parse_dt_bound_at(s, true, now))
+            .unwrap_or(now);
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        return (start, end);
+    }
+    if let Some(r) = range
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(default_range)
+    {
+        if r == "all" {
+            return (all_time_epoch(), now);
+        }
+        if let Some(dur) = parse_relative_duration(r) {
+            return ((now - dur).max(all_time_epoch()), now);
+        }
+    }
+    (all_time_epoch(), now)
 }
 
 pub(crate) fn parse_list_bounds(
@@ -485,32 +594,33 @@ pub(crate) fn parse_list_bounds(
     to: Option<&str>,
     range: Option<&str>,
 ) -> (NaiveDateTime, NaiveDateTime) {
-    if from.is_some_and(|s| !s.trim().is_empty()) || to.is_some_and(|s| !s.trim().is_empty()) {
-        return parse_range(from, to);
+    parse_list_bounds_with_default_at(from, to, range, None, Utc::now().naive_utc())
+}
+
+pub(crate) fn parse_list_bounds_with_default(
+    from: Option<&str>,
+    to: Option<&str>,
+    range: Option<&str>,
+    default_range: &str,
+) -> (NaiveDateTime, NaiveDateTime) {
+    parse_list_bounds_with_default_at(
+        from,
+        to,
+        range,
+        Some(default_range),
+        Utc::now().naive_utc(),
+    )
+}
+
+fn parse_optional_since_at(range: Option<&str>, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    let r = range?.trim();
+    if r.is_empty() || r == "all" {
+        return None;
     }
-    if let Some(r) = range.filter(|s| !s.trim().is_empty()) {
-        let now = Utc::now().naive_utc();
-        let start = match r {
-            "6h" => now - chrono::Duration::hours(6),
-            "12h" => now - chrono::Duration::hours(12),
-            "24h" => now - chrono::Duration::hours(24),
-            "7d" => now - chrono::Duration::days(7),
-            "30d" => now - chrono::Duration::days(30),
-            "90d" | "3M" => now - chrono::Duration::days(90),
-            "6M" => now - chrono::Duration::days(180),
-            "1y" => now - chrono::Duration::days(365),
-            "all" => NaiveDate::from_ymd_opt(2008, 1, 1)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap(),
-            _ => NaiveDate::from_ymd_opt(2008, 1, 1)
-                .unwrap()
-                .and_hms_opt(0, 0, 0)
-                .unwrap(),
-        };
-        return (start, now);
+    if let Some(dur) = parse_relative_duration(r) {
+        return Some((now - dur).max(all_time_epoch()));
     }
-    parse_range(None, None)
+    parse_dt_bound_at(r, false, now)
 }
 
 async fn drives_picker(
@@ -856,17 +966,7 @@ async fn frequent_places(
         let (_, from_utc, _) = resolve_month_bounds(q.month.as_deref(), q.tz_offset.unwrap_or(0));
         Some(from_utc)
     } else {
-        match q.range.as_deref() {
-            Some("6h") => Some(now - chrono::Duration::hours(6)),
-            Some("12h") => Some(now - chrono::Duration::hours(12)),
-            Some("24h") => Some(now - chrono::Duration::hours(24)),
-            Some("7d") => Some(now - chrono::Duration::days(7)),
-            Some("30d") => Some(now - chrono::Duration::days(30)),
-            Some("90d" | "3M") => Some(now - chrono::Duration::days(90)),
-            Some("6M") => Some(now - chrono::Duration::days(180)),
-            Some("1y") => Some(now - chrono::Duration::days(365)),
-            _ => None,
-        }
+        parse_optional_since_at(q.range.as_deref(), now)
     };
     let lim = q.limit.unwrap_or(25).clamp(1, 200) as i64;
     let rows = get_frequent_places_ext(
@@ -1681,6 +1781,53 @@ mod tests {
         assert_eq!(f_all.format("%Y-%m-%d").to_string(), "2008-01-01");
         let (f_3m, t_3m) = parse_list_bounds(None, None, Some("3M"));
         assert_eq!((t_3m - f_3m).num_days(), 90);
+
+        let now_anchor = NaiveDate::from_ymd_opt(2026, 12, 26)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        // Minute-granularity datetime-local strings must preserve HH:MM instead of truncating to midnight
+        let (f_min, t_min) = parse_list_bounds_with_default_at(
+            Some("2026-12-24T08:30"),
+            Some("2026-12-24T20:45"),
+            None,
+            None,
+            now_anchor,
+        );
+        assert_eq!(f_min.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-12-24 08:30:00");
+        assert_eq!(t_min.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-12-24 20:45:59");
+
+        // Reversed bounds auto-order safely; relative `now-7d` and epoch ms bounds parse identically
+        let (f_rev, t_rev) = parse_list_bounds_with_default_at(
+            Some("2026-12-25"),
+            Some("2026-12-20"),
+            None,
+            None,
+            now_anchor,
+        );
+        assert_eq!(f_rev.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-12-20 23:59:59");
+        assert_eq!(t_rev.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-12-25 00:00:00");
+
+        let (f_rel, t_rel) = parse_list_bounds_with_default_at(
+            Some("now-2d"),
+            Some("now"),
+            None,
+            None,
+            now_anchor,
+        );
+        assert_eq!((t_rel - f_rel).num_hours(), 48);
+        assert_eq!(
+            parse_dt_bound_at("1700000000000", false, now_anchor)
+                .unwrap()
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string(),
+            "2023-11-14 22:13:20"
+        );
+        assert_eq!(
+            parse_optional_since_at(Some("7d"), now_anchor),
+            Some(now_anchor - chrono::Duration::days(7))
+        );
+        assert_eq!(parse_optional_since_at(Some("all"), now_anchor), None);
 
         let mk_row = |id: i32, gid: Option<i32>, loc: &str, ctype: &str, dur: i16, cost: Option<i64>| {
             ChargeListRow {

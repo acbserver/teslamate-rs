@@ -17,7 +17,12 @@ import {
   resolveFieldConfig,
 } from '../../lib/grafanaTransforms';
 import { Lang, t, translateGrafanaLabel, translateGrafanaOption } from '../../lib/i18n';
-import { mapTimeFromToPresetKey } from '../../lib/timeRangePrefs';
+import {
+  formatTimeRangeLabel,
+  persistDashboardVars,
+  resolveEffectiveTimeRange,
+  resolveSavedDashboardVars,
+} from '../../lib/timeRangePrefs';
 import { GrafanaPanelRenderer } from '../../components/GrafanaPanelRenderer';
 import { preloadEChart } from '../../components/LazyEChart';
 import {
@@ -61,95 +66,6 @@ interface Props {
     opts?: { vars?: Record<string, string>; timeRange?: TimeRangeQuery }
   ) => void;
   onOpenGeofenceLink?: (href: string) => void;
-}
-
-function parseLocalBoundDate(raw: string, endOfDay: boolean): Date | null {
-  const s = raw.trim();
-  if (!s) return null;
-  if (/^\d{10,13}$/.test(s)) {
-    const n = Number(s);
-    const d = new Date(s.length <= 10 ? n * 1000 : n);
-    return Number.isFinite(d.getTime()) ? d : null;
-  }
-  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
-  if (dateOnly) {
-    const d = new Date(
-      Number(dateOnly[1]),
-      Number(dateOnly[2]) - 1,
-      Number(dateOnly[3]),
-      endOfDay ? 23 : 0,
-      endOfDay ? 59 : 0,
-      endOfDay ? 59 : 0,
-      endOfDay ? 999 : 0
-    );
-    return Number.isFinite(d.getTime()) ? d : null;
-  }
-  const naiveDt = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(s);
-  if (naiveDt) {
-    const hasSec = naiveDt[6] != null;
-    const d = new Date(
-      Number(naiveDt[1]),
-      Number(naiveDt[2]) - 1,
-      Number(naiveDt[3]),
-      Number(naiveDt[4]),
-      Number(naiveDt[5]),
-      hasSec ? Number(naiveDt[6]) : endOfDay ? 59 : 0,
-      !hasSec && endOfDay ? 999 : 0
-    );
-    return Number.isFinite(d.getTime()) ? d : null;
-  }
-  const dt = new Date(s);
-  return Number.isFinite(dt.getTime()) ? dt : null;
-}
-
-function parseRangeBoundMs(raw: string, endOfDay: boolean): number | undefined {
-  const dt = parseLocalBoundDate(raw, endOfDay);
-  return dt ? dt.getTime() : undefined;
-}
-
-function resolveRangeMs(tr: TimeRangeQuery, defaultFrom: string): { from_ms?: number; to_ms?: number } {
-  const now = Date.now();
-  if (tr.from || tr.to) {
-    const fMs = tr.from ? parseRangeBoundMs(tr.from, false) : undefined;
-    const tMs = tr.to ? parseRangeBoundMs(tr.to, true) : now;
-    return {
-      from_ms: fMs,
-      to_ms: tMs ?? now,
-    };
-  }
-  const r = (tr.range || defaultFrom.replace(/^now-/, '')).trim();
-  if (r === 'all') {
-    return { from_ms: Date.UTC(2012, 0, 1), to_ms: now };
-  }
-  const m = /^(\d+)([smhdwMy])$/.exec(r);
-  if (m) {
-    const n = Number(m[1]);
-    const u = m[2];
-    const mult =
-      u === 's'
-        ? 1000
-        : u === 'm'
-        ? 60_000
-        : u === 'h'
-        ? 3600_000
-        : u === 'd'
-        ? 86400_000
-        : u === 'w'
-        ? 7 * 86400_000
-        : u === 'M'
-        ? 30 * 86400_000
-        : 365 * 86400_000;
-    return { from_ms: now - n * mult, to_ms: now };
-  }
-  return {};
-}
-
-function fmtUtcIsoBound(raw: string | undefined, endOfDay: boolean): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const d = parseLocalBoundDate(trimmed, endOfDay);
-  return d ? d.toISOString() : trimmed;
 }
 
 function fmtLocalPickerDate(raw?: string | null): string {
@@ -403,7 +319,10 @@ export function GrafanaDashboardView({
   onOpenGeofenceLink,
 }: Props) {
   const [dash, setDash] = useState<NormalizedDashboard | null>(null);
-  const [vars, setVars] = useState<Record<string, string>>(() => stripCarId(initialVars));
+  const [vars, setVars] = useState<Record<string, string>>(() => ({
+    ...resolveSavedDashboardVars(uid),
+    ...stripCarId(initialVars),
+  }));
   const [draftVars, setDraftVars] = useState<Record<string, string>>({});
   const [qState, setQState] = useState<{ key: string; res: GrafanaQueryResponse; clientMs: number } | null>(null);
   const [collapsedRows, setCollapsedRows] = useState<Record<number, boolean>>({});
@@ -414,9 +333,6 @@ export function GrafanaDashboardView({
   const isDriveDetail = uid === 'zm7wN6Zgz';
   const isChargeDetail = uid === 'BHhxFeZRz';
   const isDetailDash = isDriveDetail || isChargeDetail;
-  const curDetailKey = isDetailDash
-    ? `${uid}|${dash?.uid ?? ''}|${dash?.time_from ?? ''}|${carId}|${timeRange.range ?? ''}|${timeRange.from ?? ''}|${timeRange.to ?? ''}|${timeRange.nonce ?? ''}|${settings.unit_of_length}`
-    : '';
   const [detailOptions, setDetailOptions] = useState<{ id: string; label: string }[]>([]);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailErr, setDetailErr] = useState<string | null>(null);
@@ -426,6 +342,54 @@ export function GrafanaDashboardView({
   const initialVarsRef = useRef(initialVars);
   initialVarsRef.current = initialVars;
   const handleRetryQuery = useCallback(() => setQueryNonce((n) => n + 1), []);
+
+  const updateUserFilterVar = useCallback(
+    (name: string, val: string) => {
+      setVars((prev) => {
+        const next = { ...prev, [name]: val };
+        persistDashboardVars(uid, next);
+        return next;
+      });
+    },
+    [uid]
+  );
+
+  // Stamp `nowMs` stably per user query trigger so async dashboard metadata arrival
+  // never shifts `[from_ms, to_ms]` or fires duplicate queries.
+  const anchorRef = useRef<{ sig: string; nowMs: number }>({ sig: '', nowMs: Date.now() });
+  const rangeTriggerSig = `${uid}|${carId}|${timeRange.range ?? ''}|${timeRange.from ?? ''}|${timeRange.to ?? ''}|${timeRange.nonce ?? ''}|${queryNonce}|${detailNonce}`;
+  if (anchorRef.current.sig !== rangeTriggerSig) {
+    anchorRef.current = { sig: rangeTriggerSig, nowMs: Date.now() };
+  }
+
+  const effectiveRange = useMemo(
+    () =>
+      resolveEffectiveTimeRange(
+        timeRange,
+        uid,
+        isDetailDash ? 'now-30d' : dash?.time_from,
+        anchorRef.current.nowMs
+      ),
+    [
+      timeRange.range,
+      timeRange.from,
+      timeRange.to,
+      timeRange.nonce,
+      uid,
+      isDetailDash,
+      dash?.time_from,
+      rangeTriggerSig,
+    ]
+  );
+
+  const currentRangeMs = useMemo(
+    () => ({ from_ms: effectiveRange.from_ms, to_ms: effectiveRange.to_ms }),
+    [effectiveRange.from_ms, effectiveRange.to_ms]
+  );
+
+  const curDetailKey = isDetailDash
+    ? `${uid}|${dash?.uid ?? ''}|${carId}|${effectiveRange.from_ms}|${effectiveRange.to_ms}|${settings.unit_of_length}`
+    : '';
   const detailLoaded = !isDetailDash || loadedDetailKey === curDetailKey;
 
   useEffect(() => {
@@ -461,9 +425,29 @@ export function GrafanaDashboardView({
             initCollapsed[p.id] = p.collapsed;
           }
         }
+        const savedVars = resolveSavedDashboardVars(uid);
         for (const tv of d.templating) {
-          if (tv.hide !== 2 && tv.name !== 'car_id' && tv.current != null) {
-            initVars[tv.name] = tv.current;
+          if (tv.hide !== 2 && tv.name !== 'car_id') {
+            if (tv.current != null) {
+              initVars[tv.name] = tv.current;
+            }
+            const savedVal = savedVars[tv.name];
+            if (savedVal !== undefined) {
+              const useSelect = tv.kind !== 'textbox' && tv.options.length > 0;
+              if (!useSelect) {
+                initVars[tv.name] = savedVal;
+              } else {
+                const joinedAll = tv.options.map((o) => o.value).join(',');
+                const isValidAll =
+                  tv.include_all &&
+                  (savedVal === '$__all' ||
+                    savedVal === tv.all_value ||
+                    Boolean(joinedAll && savedVal === joinedAll));
+                if (isValidAll || tv.options.some((o) => o.value === savedVal)) {
+                  initVars[tv.name] = savedVal;
+                }
+              }
+            }
           }
         }
         const curInit = initialVarsRef.current;
@@ -514,12 +498,8 @@ export function GrafanaDashboardView({
     setDetailLoading(true);
     setDetailErr(null);
     const varKey = isDriveDetail ? 'drive_id' : 'charging_process_id';
-    const defaultRange = isDetailDash
-      ? '30d'
-      : (dash.time_from || '').replace(/^now-/, '').trim() || '30d';
-    const rangeArg = timeRange.from || timeRange.to ? undefined : (timeRange.range || defaultRange);
-    const fromArg = fmtUtcIsoBound(timeRange.from, false);
-    const toArg = fmtUtcIsoBound(timeRange.to, true);
+    const fromArg = effectiveRange.from_iso;
+    const toArg = effectiveRange.to_iso;
 
     const loader = isDriveDetail
       ? api
@@ -528,7 +508,6 @@ export function GrafanaDashboardView({
             {
               from: fromArg,
               to: toArg,
-              range: rangeArg,
             },
             ac.signal
           )
@@ -547,7 +526,7 @@ export function GrafanaDashboardView({
             })
           )
       : api
-          .charges(carId, fromArg, toArg, rangeArg, ac.signal)
+          .charges(carId, fromArg, toArg, undefined, ac.signal)
           .then((res) =>
             (res.items || []).map((c) => {
               const dt = fmtLocalPickerDate(c.start_date);
@@ -561,16 +540,26 @@ export function GrafanaDashboardView({
     loader
       .then((items) => {
         if (ac.signal.aborted) return;
+        const explicitInitId = initialVarsRef.current?.[varKey]?.trim();
+        const hasExplicitNumericInit = Boolean(explicitInitId && /^\d+$/.test(explicitInitId));
+        let finalItems = items;
+        if (
+          hasExplicitNumericInit &&
+          explicitInitId &&
+          !items.some((it) => it.id === explicitInitId)
+        ) {
+          finalItems = [{ id: explicitInitId, label: `#${explicitInitId}` }, ...items];
+        }
         setDetailErr(null);
-        setDetailOptions(items);
+        setDetailOptions(finalItems);
         setVars((prev) => {
           const next = { ...prev };
-          const wanted = next[varKey] || initialVarsRef.current?.[varKey];
+          const wanted = next[varKey] || explicitInitId;
           if (isDriveDetail && wanted === 'all') {
             next[varKey] = 'all';
-          } else if (items.length > 0) {
-            if (!wanted || !items.some((it) => it.id === wanted)) {
-              next[varKey] = items[0].id;
+          } else if (finalItems.length > 0) {
+            if (!wanted || !finalItems.some((it) => it.id === wanted)) {
+              next[varKey] = finalItems[0].id;
             } else {
               next[varKey] = wanted;
             }
@@ -594,12 +583,7 @@ export function GrafanaDashboardView({
     return () => {
       ac.abort();
     };
-  }, [uid, dash?.uid, dash?.time_from, carId, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce, settings.unit_of_length, curDetailKey, detailNonce]);
-
-  const currentRangeMs = useMemo(
-    () => (dash ? resolveRangeMs(timeRange, isDetailDash ? 'now-30d' : dash.time_from) : {}),
-    [dash, isDetailDash, timeRange.range, timeRange.from, timeRange.to, timeRange.nonce]
-  );
+  }, [uid, dash?.uid, carId, effectiveRange.from_iso, effectiveRange.to_iso, settings.unit_of_length, curDetailKey, detailNonce]);
 
   const varsKey = useMemo(() => stableVarsKey(vars), [vars]);
   const mergedVars = useMemo(() => {
@@ -764,32 +748,12 @@ export function GrafanaDashboardView({
   const isCsvDash = uid === 'Y8upc6ZRk' || uid === 'TSmNYvRRk';
   const { csvHref, csvRangeLabel } = useMemo(() => {
     if (!isCsvDash || carId == null) return { csvHref: null, csvRangeLabel: '' };
-    const sp = new URLSearchParams({ car_id: String(carId) });
-    const utcFrom = fmtUtcIsoBound(timeRange.from, false);
-    const utcTo = fmtUtcIsoBound(timeRange.to, true);
-    let label = '';
-    if (utcFrom || utcTo) {
-      if (utcFrom) sp.set('from', utcFrom);
-      if (utcTo) sp.set('to', utcTo);
-      label = `${timeRange.from || '...'} ~ ${timeRange.to || '...'}`;
-    } else if (currentRangeMs.from_ms != null && currentRangeMs.to_ms != null) {
-      sp.set('from', new Date(currentRangeMs.from_ms).toISOString());
-      sp.set('to', new Date(currentRangeMs.to_ms).toISOString());
-      const rawKey =
-        timeRange.range ||
-        (dash?.time_from || '').replace(/^now-/, '').trim() ||
-        '12h';
-      const presetKey = mapTimeFromToPresetKey(rawKey);
-      label = presetKey ? t(lang, `range.${presetKey}`) : rawKey;
-    } else {
-      const r =
-        timeRange.range ||
-        (dash?.time_from || '').replace(/^now-/, '').trim() ||
-        '12h';
-      sp.set('range', r);
-      const presetKey = mapTimeFromToPresetKey(r);
-      label = presetKey ? t(lang, `range.${presetKey}`) : r;
-    }
+    const sp = new URLSearchParams({
+      car_id: String(carId),
+      from: effectiveRange.from_iso,
+      to: effectiveRange.to_iso,
+    });
+    const label = formatTimeRangeLabel(effectiveRange, lang, t);
 
     const activeVars = activeQres?.resolved_vars || mergedVars;
     const tvByName = new Map((dash?.templating || []).map((tv) => [tv.name, tv]));
@@ -839,13 +803,8 @@ export function GrafanaDashboardView({
     uid,
     carId,
     lang,
-    dash?.time_from,
     dash?.templating,
-    timeRange.from,
-    timeRange.to,
-    timeRange.range,
-    currentRangeMs.from_ms,
-    currentRangeMs.to_ms,
+    effectiveRange,
     activeQres?.resolved_vars,
     mergedVars,
   ]);
@@ -1072,10 +1031,7 @@ export function GrafanaDashboardView({
                       <select
                         value={curVal}
                         onChange={(e) =>
-                          setVars((prev) => ({
-                            ...prev,
-                            [tv.name]: (e.target as HTMLSelectElement).value,
-                          }))
+                          updateUserFilterVar(tv.name, (e.target as HTMLSelectElement).value)
                         }
                       >
                         {tv.include_all && (
@@ -1104,7 +1060,7 @@ export function GrafanaDashboardView({
                           delete next[tv.name];
                           return next;
                         });
-                        setVars((prev) => ({ ...prev, [tv.name]: val }));
+                        updateUserFilterVar(tv.name, val);
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter') {
@@ -1114,7 +1070,7 @@ export function GrafanaDashboardView({
                             delete next[tv.name];
                             return next;
                           });
-                          setVars((prev) => ({ ...prev, [tv.name]: val }));
+                          updateUserFilterVar(tv.name, val);
                         }
                       }}
                     />

@@ -2,6 +2,11 @@ import { ComponentType } from 'preact';
 import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import type { OverviewStateSpan, TimeRangeQuery, VehicleSummary } from '../lib/api';
 import { Lang, t, translateVehicleState } from '../lib/i18n';
+import {
+  VALID_RANGE_PRESETS,
+  isReversedTimeBounds,
+  toLocalDatetimeInputValue,
+} from '../lib/timeRangePrefs';
 import { useThemeColors } from '../lib/themeStore';
 import { NavIcon, StatusPill } from './TeslaIcons';
 import type { OsmMapProps, OsmPin } from './OsmMapImpl';
@@ -344,54 +349,23 @@ export function StateTimelinePanel({
   );
 }
 
-function toLocalDatetimeInputValue(raw: string | undefined, endOfDay: boolean): string {
-  if (!raw) return '';
-  const s = raw.trim();
-  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) return s;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return `${s}T${endOfDay ? '23:59' : '00:00'}`;
-  const d = /^\d{10,13}$/.test(s)
-    ? new Date(s.length <= 10 ? Number(s) * 1000 : Number(s))
-    : new Date(s);
-  if (Number.isNaN(d.getTime())) return s.slice(0, 16);
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}T${hh}:${mi}`;
-}
-
-function isReversedRange(fromStr: string, toStr: string): boolean {
-  const f = fromStr.trim();
-  const t0 = toStr.trim();
-  if (!f || !t0) return false;
-  const fMs = new Date(f).getTime();
-  const tMs = new Date(t0).getTime();
-  return Number.isFinite(fMs) && Number.isFinite(tMs) && fMs > tMs;
-}
-
 export function TimeRangeBar({
   value,
   defaultRangeKey,
   onChange,
+  onReset,
   lang = 'en',
 }: {
   value: TimeRangeQuery;
   defaultRangeKey?: string;
   onChange: (next: TimeRangeQuery) => void;
+  onReset?: () => void;
   lang?: Lang;
 }) {
-  const presets = [
-    { key: '6h', label: t(lang, 'range.6h') },
-    { key: '12h', label: t(lang, 'range.12h') },
-    { key: '24h', label: t(lang, 'range.24h') },
-    { key: '7d', label: t(lang, 'range.7d') },
-    { key: '30d', label: t(lang, 'range.30d') },
-    { key: '90d', label: t(lang, 'range.90d') },
-    { key: '6M', label: t(lang, 'range.6M') },
-    { key: '1y', label: t(lang, 'range.1y') },
-    { key: 'all', label: t(lang, 'range.all') },
-  ];
+  const presets = VALID_RANGE_PRESETS.map((key) => ({
+    key,
+    label: t(lang, `range.${key}`),
+  }));
   const [fromIn, setFromIn] = useState(() => toLocalDatetimeInputValue(value.from, false));
   const [toIn, setToIn] = useState(() => toLocalDatetimeInputValue(value.to, true));
   const hasAppliedCustom = Boolean(value.from || value.to);
@@ -403,9 +377,13 @@ export function TimeRangeBar({
   const presetsRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    const applied = Boolean(value.from || value.to);
     setFromIn(toLocalDatetimeInputValue(value.from, false));
     setToIn(toLocalDatetimeInputValue(value.to, true));
     setRangeErr(null);
+    if (applied) {
+      setCustomOpen(true);
+    }
   }, [value.from, value.to]);
 
   const activeKey = value.range || defaultRangeKey;
@@ -431,7 +409,7 @@ export function TimeRangeBar({
       : 'Start time must be before end time';
 
   const validatePair = (nextFrom: string, nextTo: string, showIfInvalid: boolean) => {
-    if (isReversedRange(nextFrom, nextTo)) {
+    if (isReversedTimeBounds(nextFrom, nextTo)) {
       if (showIfInvalid) setRangeErr(reversedMsg);
       return false;
     }
@@ -500,12 +478,12 @@ export function TimeRangeBar({
             onInput={(e) => {
               const v = (e.target as HTMLInputElement).value;
               setFromIn(v);
-              if (!isReversedRange(v, toIn)) setRangeErr(null);
+              if (!isReversedTimeBounds(v, toIn)) setRangeErr(null);
             }}
             onChange={(e) => {
               const v = (e.target as HTMLInputElement).value;
               setFromIn(v);
-              if (!isReversedRange(v, toIn)) setRangeErr(null);
+              if (!isReversedTimeBounds(v, toIn)) setRangeErr(null);
             }}
             onBlur={() => {
               if (fromIn && toIn) validatePair(fromIn, toIn, true);
@@ -527,12 +505,12 @@ export function TimeRangeBar({
             onInput={(e) => {
               const v = (e.target as HTMLInputElement).value;
               setToIn(v);
-              if (!isReversedRange(fromIn, v)) setRangeErr(null);
+              if (!isReversedTimeBounds(fromIn, v)) setRangeErr(null);
             }}
             onChange={(e) => {
               const v = (e.target as HTMLInputElement).value;
               setToIn(v);
-              if (!isReversedRange(fromIn, v)) setRangeErr(null);
+              if (!isReversedTimeBounds(fromIn, v)) setRangeErr(null);
             }}
             onBlur={() => {
               if (fromIn && toIn) validatePair(fromIn, toIn, true);
@@ -564,7 +542,11 @@ export function TimeRangeBar({
                   setToIn('');
                   setRangeErr(null);
                   setCustomOpen(false);
-                  onChange({ range: defaultRangeKey || '12h', nonce: Date.now() });
+                  if (onReset) {
+                    onReset();
+                  } else {
+                    onChange({ range: defaultRangeKey || '30d', nonce: Date.now() });
+                  }
                 }}
               >
                 ×

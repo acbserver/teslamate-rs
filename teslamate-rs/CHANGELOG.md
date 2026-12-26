@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.10
+
+- **Unified Single-Source-of-Truth Time-Range & Per-Dashboard Memory (`web/src/lib/timeRangePrefs.ts`, `DashboardsHost`, `GrafanaDashboardView`, `TimeRangeBar`, `TablePanel`, `App`)**:
+  - Eliminated cross-page time-range mutation (`tm-dash-last-range` vs `tm-dash-time-ranges` hybrid coupling) so every dashboard (`uid`) maintains 100% isolated, predictable persistent time-range memory in `localStorage` (`tm-dash-time-ranges`), with compile-time defaults across all 22 range-enabled built-in dashboards (`12h` daily/activity, `30d` detail pickers, `6M` medium-horizon, `1y` annual, `all` lifetime) and `×` reset back to each page's canonical default.
+  - Replaced post-render `useEffect([uid, initNonce])` state syncing in `DashboardsHost` with synchronous render-time `scopeKey` resolution and keyed `<TimeRangeBar key={uid} />`, eliminating Frame-0 previous-page `timeRange` query leaks, preset button flashes, and leaked custom date draft inputs across dashboard switches, while auto-opening applied custom date ranges on revisit.
+  - Consolidated 3 duplicate frontend date/range parsers (`TimeRangeBar`, `GrafanaDashboardView`, `TablePanel`) into `resolveEffectiveTimeRange`, `parseBoundDateMs`, `normalizeTimeRangeInput`, `parseTimeRangeFromSearchParams`, and `formatTimeRangeLabel` (aligned to `2008-01-01T00:00:00Z` `'all'` epoch with per-trigger `nowMs` stamping so Grafana panel queries, detail dropdown pickers, `${__url_time_range}` data links, and `CSV · <range>` exports share identical `[from_ms, to_ms]` bounds), preserved deep-linked `drive_id` / `charging_process_id` targets outside the default 30-day picker window, and cleared one-off `dashInit` overrides on menu and browser Back/Forward navigation.
+  - Added persistent per-dashboard toolbar filter variable memory (`tm-dash-filter-vars` — `efficiency` / `坡度修正`, `charge_type`, `geofence`, `min_dist`, `min_speed`, `cost`, `min_duration_min`, `location`, etc., validated against dashboard templating while excluding ephemeral `car_id` / `drive_id` / `charging_process_id`), plus persistent `Monthly Report` month (`tm-report-month`) and per-vehicle `Year in Review` year (`tm-review-years`) memory.
+- **Centralized Backend Time-Bound & Relative-Span Parser (`crates/tm-bin/src/web.rs`, `web_exports.rs`)**:
+  - Unified `parse_dt_bound_at`, `parse_relative_duration`, `parse_list_bounds`, `parse_list_bounds_with_default`, and `parse_optional_since_at` across `/api/drives`, `/api/drives/picker`, `/api/drives/export.csv`, `/api/charges`, `/api/charges/export.csv`, `/api/places`, `/api/home-summary`, and `/api/efficiency-temp`; fixed minute-granularity custom datetime bounds (`YYYY-MM-DDTHH:MM` / `YYYY-MM-DD HH:MM`) previously truncated to `YYYY-MM-DD` midnight, and added RFC3339, epoch s/ms, `now-<N><s|m|h|d|w|M|y>`, and reversed-bound auto-ordering support.
+
 ## 0.9.9
 
 - **PostgreSQL 19 11.25M-Row Slow-Query Elimination & Single-Scan Aggregations (`tm-db`)**:

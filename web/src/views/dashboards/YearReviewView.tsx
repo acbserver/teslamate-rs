@@ -15,6 +15,7 @@ import { useThemeColors } from '../../lib/themeStore';
 import { ShareCardModal } from '../../components/ShareCardModal';
 import { ShareCardData } from '../../lib/shareCard';
 import { Lang, t } from '../../lib/i18n';
+import { persistReviewYear, resolveSavedReviewYear } from '../../lib/timeRangePrefs';
 
 interface Props {
   carId: number;
@@ -26,7 +27,7 @@ interface Props {
 }
 
 export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDrive }: Props) {
-  const [year, setYear] = useState<number | undefined>(undefined);
+  const [year, setYear] = useState<number | undefined>(() => resolveSavedReviewYear(carId));
   const [rep, setRep] = useState<YearReviewReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
@@ -40,11 +41,12 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
 
   useEffect(() => {
     const carChanged = prevCarIdRef.current !== carId;
-    const effectiveYear = carChanged ? undefined : year;
+    const savedYear = carChanged ? resolveSavedReviewYear(carId) : undefined;
+    const effectiveYear = carChanged ? savedYear : year;
     if (carChanged) {
       prevCarIdRef.current = carId;
       loadedKeyRef.current = null;
-      setYear(undefined);
+      setYear(savedYear);
       setRep(null);
       setShareOpen(false);
     } else if (effectiveYear != null && loadedKeyRef.current === `${carId}:${effectiveYear}`) {
@@ -59,7 +61,9 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
         if (!ac.signal.aborted) {
           loadedKeyRef.current = `${carId}:${res.year}`;
           setRep(res);
-          if (effectiveYear == null) setYear(res.year);
+          if (effectiveYear == null || res.year !== effectiveYear) {
+            setYear(res.year);
+          }
         }
       })
       .catch((e: any) => {
@@ -167,7 +171,14 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
         <div class="is-flex is-align-items-center" style={{ gap: '0.5rem' }}>
           {rep && (
             <div class="select is-small">
-              <select value={rep.year} onChange={(e) => setYear(Number((e.target as HTMLSelectElement).value))}>
+              <select
+                value={rep.year}
+                onChange={(e) => {
+                  const y = Number((e.target as HTMLSelectElement).value);
+                  persistReviewYear(carId, y);
+                  setYear(y);
+                }}
+              >
                 {rep.available_years.map((y) => (
                   <option key={y} value={y}>{y}</option>
                 ))}
