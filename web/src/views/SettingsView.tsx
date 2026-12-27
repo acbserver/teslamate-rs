@@ -78,7 +78,7 @@ function CollapsibleBox({
         onClick={toggle}
       >
         <span class="title is-5 mb-0">{title}</span>
-        <span class="is-size-7 has-text-grey">{open ? '▾' : '▸'}</span>
+        <span class="tm-fold-chevron" aria-hidden="true" />
       </button>
       {open && <div class="mt-3">{children}</div>}
     </div>

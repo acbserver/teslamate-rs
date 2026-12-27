@@ -260,14 +260,13 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: embedded ? '0.85rem' : '1rem' }}>
       {embedded ? (
         <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
-          <p class="is-size-7 has-text-grey">
-            {lang === 'zh'
-              ? '将多段连贯出行合并为一次完整旅程，聚合里程、耗时、途中充电与路线预览。'
-              : 'Combine multi-leg drives into single journeys with combined stats, charging, and route preview.'}
-          </p>
+          <h4 class="title is-6 mb-0">
+            {t(lang, 'jrn.title')}
+            {!loading && items.length > 0 ? ` (${items.length})` : ''}
+          </h4>
           <button type="button" class="button is-small is-link" onClick={openCreateModal}>
             + {t(lang, 'jrn.new')}
           </button>
@@ -291,11 +290,11 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
       {err && <div class="notification is-warning is-light is-size-7 mb-0">{err}</div>}
 
       {loading ? (
-        <div class="box has-text-centered py-6 is-size-7 has-text-grey">{t(lang, 'common.loading')}</div>
+        <div class={`${embedded ? 'tm-subcard' : 'box mb-0'} has-text-centered py-5 is-size-7 has-text-grey`}>{t(lang, 'common.loading')}</div>
       ) : (
         <>
           {items.length === 0 ? (
-            <div class="box has-text-centered py-5 is-size-7 has-text-grey mb-0">{t(lang, 'jrn.empty')}</div>
+            <div class={`${embedded ? 'tm-subcard' : 'box mb-0'} has-text-centered py-4 is-size-7 has-text-grey`}>{t(lang, 'jrn.empty')}</div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
               {items.map((j) => {
@@ -303,7 +302,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                 const route = routes[j.id];
                 const weather = weatherMap[j.id];
                 return (
-                  <div key={j.id} class="box mb-0">
+                  <div key={j.id} class={embedded ? 'tm-subcard' : 'box mb-0'}>
                     <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
                       <div style={{ cursor: 'pointer', flex: 1, minWidth: '200px' }} onClick={() => toggleExpand(j)}>
                         <div class="is-flex is-align-items-center" style={{ gap: '0.5rem', flexWrap: 'wrap' }}>
@@ -410,7 +409,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
           )}
 
           {/* Suggestions */}
-          <div class="box mb-0">
+          <div class={embedded ? 'tm-subcard' : 'box mb-0'}>
             <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
               <h3 class="title is-6 mb-0">{t(lang, 'jrn.suggestions')}</h3>
               <div class="is-flex is-align-items-center" style={{ gap: '0.4rem' }}>

@@ -491,7 +491,7 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
                     : 'Combine multi-leg drives into single journeys with combined stats, charging, and route preview.'}
                 </p>
               </div>
-              <span class="is-size-7 has-text-grey">{journeysOpen ? '▾' : '▸'}</span>
+              <span class="tm-fold-chevron" aria-hidden="true" />
             </button>
             {journeysOpen && (
               <div class="mt-3 pt-3" style={{ borderTop: '1px solid var(--tm-border)' }}>
@@ -706,13 +706,13 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
                 </select>
               </div>
             </div>
-            <label class="checkbox is-size-7" style={{ minHeight: '30px' }}>
+            <label class="checkbox is-size-7 is-inline-flex is-align-items-center" style={{ gap: '0.4rem', height: '2.5em' }}>
               <input
                 type="checkbox"
                 checked={deleteSourceCar}
                 onChange={(e) => setDeleteSourceCar(e.currentTarget.checked)}
               />
-              {t(lang, 'dm.del_src_car')}
+              <span>{t(lang, 'dm.del_src_car')}</span>
             </label>
             <button
               type="button"

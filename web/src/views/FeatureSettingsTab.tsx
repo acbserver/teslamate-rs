@@ -43,12 +43,14 @@ const CARD_LABEL: Record<string, { zh: string; en: string }> = {
 
 function Toggle({
   label,
+  ariaLabel,
   desc,
   checked,
   disabled = false,
   onChange,
 }: {
   label: string;
+  ariaLabel?: string;
   desc?: string;
   checked: boolean;
   disabled?: boolean;
@@ -70,7 +72,7 @@ function Toggle({
           checked={checked}
           onChange={(e) => onChange((e.target as HTMLInputElement).checked)}
         />
-        <label for={swId} aria-label={label} />
+        <label for={swId} aria-label={ariaLabel || label} />
       </div>
     </div>
   );
@@ -219,7 +221,8 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
       <CollapsibleBox id="feat-repark" title={t(lang, 'feat.repark')} defaultOpen>
         <Toggle disabled={busy}
-          label={t(lang, 'feat.repark')}
+          label={lang === 'zh' ? '启用此功能' : 'Enable module'}
+          ariaLabel={t(lang, 'feat.repark')}
           desc={t(lang, 'feat.repark_desc')}
           checked={prefs.repark_collapse_enabled}
           onChange={(v) => patch({ repark_collapse_enabled: v })}
@@ -355,7 +358,8 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
       <CollapsibleBox id="feat-mcp" title={t(lang, 'feat.mcp')} defaultOpen={prefs.mcp_enabled}>
         <Toggle disabled={busy}
-          label={t(lang, 'feat.mcp')}
+          label={lang === 'zh' ? '启用此功能' : 'Enable module'}
+          ariaLabel={t(lang, 'feat.mcp')}
           desc={t(lang, 'feat.mcp_desc')}
           checked={prefs.mcp_enabled}
           onChange={(v) => patch({ mcp_enabled: v })}
@@ -376,7 +380,8 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
       <CollapsibleBox id="feat-push" title={t(lang, 'feat.push')} defaultOpen={prefs.web_push_enabled}>
         <Toggle disabled={busy}
-          label={t(lang, 'feat.push')}
+          label={lang === 'zh' ? '启用此功能' : 'Enable module'}
+          ariaLabel={t(lang, 'feat.push')}
           desc={t(lang, 'feat.push_desc')}
           checked={prefs.web_push_enabled}
           onChange={(v) => patch({ web_push_enabled: v })}
@@ -493,7 +498,8 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
       <CollapsibleBox id="feat-tokens" title={t(lang, 'feat.tokens')} defaultOpen={false}>
         <Toggle disabled={busy}
-          label={t(lang, 'feat.tokens')}
+          label={lang === 'zh' ? '启用此功能' : 'Enable module'}
+          ariaLabel={t(lang, 'feat.tokens')}
           desc={t(lang, 'feat.tokens_desc')}
           checked={prefs.device_tokens_enabled}
           onChange={(v) => patch({ device_tokens_enabled: v })}
