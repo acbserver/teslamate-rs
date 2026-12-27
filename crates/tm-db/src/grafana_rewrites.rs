@@ -220,32 +220,70 @@ pub fn optimize_panel_raw_sql<'a>(
         }
         if span_ms >= 14 * DAY_MS {
             if panel_id == 6 && ref_id == "A" {
-                let stride_secs = if span_ms >= 180 * DAY_MS {
-                    300
-                } else if span_ms >= 90 * DAY_MS {
-                    180
-                } else {
-                    30
-                };
-                return Cow::Owned(format!(
+                if span_ms >= 90 * DAY_MS {
+                    let min_stride = if span_ms >= 180 * DAY_MS { 300 } else { 180 };
+                    return Cow::Owned(format!(
+                        "WITH bounds AS ( \
+                             SELECT \
+                                 (SELECT p.date FROM positions p \
+                                  WHERE p.car_id = $car_id AND p.ideal_battery_range_km IS NOT NULL \
+                                    AND p.date >= ($__timeFrom()::timestamp - INTERVAL '1 day') \
+                                    AND p.date <= ($__timeTo()::timestamp + INTERVAL '7 days') \
+                                  ORDER BY p.date ASC LIMIT 1) AS min_dt, \
+                                 (SELECT p.date FROM positions p \
+                                  WHERE p.car_id = $car_id AND p.ideal_battery_range_km IS NOT NULL \
+                                    AND p.date >= ($__timeFrom()::timestamp - INTERVAL '1 day') \
+                                    AND p.date <= ($__timeTo()::timestamp + INTERVAL '7 days') \
+                                  ORDER BY p.date DESC LIMIT 1) AS max_dt \
+                         ), grid AS ( \
+                             SELECT gs AS b_start, gs + make_interval(secs => st.step_s) AS b_end \
+                             FROM bounds bd \
+                             CROSS JOIN LATERAL ( \
+                                 SELECT GREATEST({min_stride}::double precision, CEIL(EXTRACT(EPOCH FROM (bd.max_dt - bd.min_dt)) / 2400.0)) AS step_s \
+                             ) st \
+                             CROSS JOIN LATERAL generate_series(bd.min_dt, bd.max_dt, make_interval(secs => st.step_s)) gs \
+                             WHERE bd.min_dt IS NOT NULL AND bd.max_dt IS NOT NULL \
+                         ) \
+                         SELECT p.date AS time, \
+                                p.drive_id, \
+                                ROUND(p.latitude::numeric, 5)::float8 AS latitude, \
+                                ROUND(p.longitude::numeric, 5)::float8 AS longitude \
+                         FROM grid b \
+                         CROSS JOIN LATERAL ( \
+                             SELECT p.date, p.drive_id, p.latitude, p.longitude \
+                             FROM positions p \
+                             LEFT JOIN drives d ON d.id = p.drive_id \
+                             WHERE p.car_id = $car_id \
+                               AND p.ideal_battery_range_km IS NOT NULL \
+                               AND p.date >= b.b_start \
+                               AND p.date < b.b_end \
+                               AND p.latitude IS NOT NULL \
+                               AND p.longitude IS NOT NULL \
+                               AND ( \
+                                   (p.drive_id IS NULL AND $__timeFilter(p.date)) \
+                                   OR (d.id IS NOT NULL AND $__timeFilter(d.start_date)) \
+                               ) \
+                             ORDER BY p.date ASC \
+                             LIMIT 1 \
+                         ) p \
+                         ORDER BY time ASC"
+                    ));
+                }
+                return Cow::Borrowed(
                     "WITH raw_trip_pts AS ( \
                          SELECT p.date, p.drive_id, p.latitude, p.longitude \
                          FROM positions p \
-                         JOIN drives d ON d.id = p.drive_id AND d.car_id = p.car_id \
+                         LEFT JOIN drives d ON d.id = p.drive_id \
                          WHERE p.car_id = $car_id \
                            AND p.ideal_battery_range_km IS NOT NULL \
+                           AND p.date >= ($__timeFrom()::timestamp - INTERVAL '1 day') \
+                           AND p.date <= ($__timeTo()::timestamp + INTERVAL '7 days') \
                            AND p.latitude IS NOT NULL \
                            AND p.longitude IS NOT NULL \
-                           AND $__timeFilter(d.start_date) \
-                         UNION ALL \
-                         SELECT p.date, NULL::integer AS drive_id, p.latitude, p.longitude \
-                         FROM positions p \
-                         WHERE p.car_id = $car_id \
-                           AND p.drive_id IS NULL \
-                           AND p.ideal_battery_range_km IS NOT NULL \
-                           AND p.latitude IS NOT NULL \
-                           AND p.longitude IS NOT NULL \
-                           AND $__timeFilter(p.date) \
+                           AND ( \
+                               (p.drive_id IS NULL AND $__timeFilter(p.date)) \
+                               OR (d.id IS NOT NULL AND $__timeFilter(d.start_date)) \
+                           ) \
                      ) \
                      SELECT time, drive_id, \
                             ROUND(latitude::numeric, 5)::float8 AS latitude, \
@@ -256,15 +294,15 @@ pub fn optimize_panel_raw_sql<'a>(
                                 latitude, \
                                 longitude, \
                                 drive_id IS DISTINCT FROM lag(drive_id) OVER w \
-                                  OR floor(extract(epoch FROM date) / {stride_secs}) \
-                                       IS DISTINCT FROM floor(extract(epoch FROM lag(date) OVER w) / {stride_secs}) \
+                                  OR floor(extract(epoch FROM date) / 30) \
+                                       IS DISTINCT FROM floor(extract(epoch FROM lag(date) OVER w) / 30) \
                                   AS keep_pt \
                          FROM raw_trip_pts \
                          WINDOW w AS (ORDER BY date ASC) \
                      ) s \
                      WHERE keep_pt \
-                     ORDER BY time ASC"
-                ));
+                     ORDER BY time ASC",
+                );
             }
             if panel_id == 8 && ref_id == "A" {
                 let iv = if span_ms >= 180 * DAY_MS {
@@ -290,26 +328,59 @@ pub fn optimize_panel_raw_sql<'a>(
     }
 
     // Visited (`RG_DxSmgk`) Panel 10 Target Positions/A (GPS heatmap/track points):
-    // Coarsen 1-minute grouping on multi-week/yearly spans and always apply partial-index predicate.
+    // Use bounded partial-index LATERAL bucket probes on >=90d spans (eliminating 500k-row scans),
+    // 5-minute grouping on 14..90d spans, and partial-index predicate on <14d spans.
     if uid == "RG_DxSmgk" && panel_id == 10 && matches!(ref_id, "A" | "Positions") {
-        if span_ms >= 14 * DAY_MS {
-            let bucket_secs = if span_ms >= 180 * DAY_MS {
-                1800
-            } else if span_ms >= 90 * DAY_MS {
-                900
-            } else {
-                300
-            };
+        if span_ms >= 90 * DAY_MS {
+            let min_bucket = if span_ms >= 180 * DAY_MS { 1800 } else { 900 };
             return Cow::Owned(format!(
+                "WITH bounds AS ( \
+                     SELECT \
+                         (SELECT p.date FROM positions p \
+                          WHERE p.car_id = $car_id AND p.ideal_battery_range_km IS NOT NULL AND $__timeFilter(p.date) \
+                          ORDER BY p.date ASC LIMIT 1) AS min_dt, \
+                         (SELECT p.date FROM positions p \
+                          WHERE p.car_id = $car_id AND p.ideal_battery_range_km IS NOT NULL AND $__timeFilter(p.date) \
+                          ORDER BY p.date DESC LIMIT 1) AS max_dt \
+                 ), grid AS ( \
+                     SELECT gs AS b_start, gs + make_interval(secs => st.step_s) AS b_end \
+                     FROM bounds bd \
+                     CROSS JOIN LATERAL ( \
+                         SELECT GREATEST({min_bucket}::double precision, CEIL(EXTRACT(EPOCH FROM (bd.max_dt - bd.min_dt)) / 2400.0)) AS step_s \
+                     ) st \
+                     CROSS JOIN LATERAL generate_series(bd.min_dt, bd.max_dt, make_interval(secs => st.step_s)) gs \
+                     WHERE bd.min_dt IS NOT NULL AND bd.max_dt IS NOT NULL \
+                 ) \
+                 SELECT b.b_start AS time, \
+                        ROUND(p.latitude::numeric, 5)::float8 AS latitude, \
+                        ROUND(p.longitude::numeric, 5)::float8 AS longitude \
+                 FROM grid b \
+                 CROSS JOIN LATERAL ( \
+                     SELECT latitude, longitude \
+                     FROM positions \
+                     WHERE car_id = $car_id \
+                       AND ideal_battery_range_km IS NOT NULL \
+                       AND date >= b.b_start \
+                       AND date < b.b_end \
+                       AND latitude IS NOT NULL \
+                       AND longitude IS NOT NULL \
+                     ORDER BY date ASC \
+                     LIMIT 1 \
+                 ) p \
+                 ORDER BY 1"
+            ));
+        }
+        if span_ms >= 14 * DAY_MS {
+            return Cow::Borrowed(
                 "SELECT \
-                   to_timestamp(floor(extract(epoch FROM date) / {bucket_secs}) * {bucket_secs}) AS time, \
+                   to_timestamp(floor(extract(epoch FROM date) / 300) * 300) AS time, \
                    ROUND(avg(latitude)::numeric, 5)::float8 AS latitude, \
                    ROUND(avg(longitude)::numeric, 5)::float8 AS longitude \
                  FROM positions \
                  WHERE car_id = $car_id AND $__timeFilter(date) AND ideal_battery_range_km IS NOT NULL \
                  GROUP BY 1 \
-                 ORDER BY 1"
-            ));
+                 ORDER BY 1",
+            );
         }
         if !raw_sql.contains("ideal_battery_range_km IS NOT NULL") {
             return Cow::Owned(replace_ws_flexible(
@@ -432,17 +503,15 @@ mod tests {
         vars.insert("preferred_range".to_owned(), "ideal".to_owned());
         vars.insert("length_unit".to_owned(), "km".to_owned());
 
-        for (days, expected_bucket, expected_iv) in [
-            (30_i64, "/ 30", "'15m'"),
-            (120_i64, "/ 180", "'1h'"),
-            (365_i64, "/ 300", "'2h'"),
+        for (days, expected_p6_token, expected_iv) in [
+            (30_i64, "WINDOW w AS (ORDER BY date ASC)", "'15m'"),
+            (120_i64, "GREATEST(180::double precision", "'1h'"),
+            (365_i64, "GREATEST(300::double precision", "'2h'"),
         ] {
             let span_ms = days * DAY_MS;
             let p6 = optimize_panel_raw_sql("FkUpJpQZk", 6, "A", span_ms, "SELECT 1");
-            assert!(p6.contains("WINDOW w AS (ORDER BY date ASC)"));
-            assert!(p6.contains("lag(drive_id) OVER w"));
-            assert!(p6.contains(expected_bucket));
-            assert!(p6.contains("ROUND(latitude::numeric, 5)::float8"));
+            assert!(p6.contains(expected_p6_token), "days={days}: {p6}");
+            assert!(p6.contains("latitude::numeric, 5)::float8"));
             let compiled_p6 = compile_grafana_sql(
                 &p6,
                 1_700_000_000_000,
@@ -487,8 +556,10 @@ mod tests {
         vars.insert("car_id".to_owned(), "1".to_owned());
         vars.insert("temp_unit".to_owned(), "C".to_owned());
 
+        let v10_30d = optimize_panel_raw_sql("RG_DxSmgk", 10, "Positions", 30 * DAY_MS, "SELECT 1");
+        assert!(v10_30d.contains("/ 300) * 300"));
         let v10 = optimize_panel_raw_sql("RG_DxSmgk", 10, "Positions", 365 * DAY_MS, "SELECT 1");
-        assert!(v10.contains("/ 1800) * 1800"));
+        assert!(v10.contains("GREATEST(1800::double precision"));
         let compiled_v10 = compile_grafana_sql(
             &v10,
             1_700_000_000_000,

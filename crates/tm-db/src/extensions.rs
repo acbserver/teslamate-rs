@@ -1287,45 +1287,72 @@ pub async fn delete_journey(pool: &PgPool, journey_id: i32) -> Result<bool> {
 pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<JourneyRoute> {
     let rows: Vec<(i32, f64, f64)> = sqlx::query_as(
         "WITH j_drives AS (
-             SELECT d.id, d.car_id, d.start_date, d.end_date, d.start_position_id, d.end_position_id
+             SELECT d.id, d.car_id, d.start_date, d.end_date
              FROM public.tm_journey_drives jd
              JOIN public.drives d ON d.id = jd.drive_id
              WHERE jd.journey_id = $1
          ),
          fast_probes AS (
-             SELECT DISTINCT ON (d.id, p.id)
-                 d.id AS drive_id,
-                 d.start_date AS drive_start,
-                 p.date,
-                 p.id,
-                 p.latitude::float8 AS lat,
-                 p.longitude::float8 AS lon
-             FROM j_drives d
-             CROSS JOIN LATERAL (
-                 SELECT gs AS tid
-                 FROM generate_series(
-                     d.start_position_id::bigint,
-                     d.end_position_id::bigint,
-                     GREATEST(1::bigint, (d.end_position_id::bigint - d.start_position_id::bigint) / 250)
-                 ) gs
-                 UNION
-                 SELECT d.end_position_id::bigint AS tid
-             ) targets
-             CROSS JOIN LATERAL (
-                 SELECT p.id, p.date, p.latitude, p.longitude
-                 FROM public.positions p
-                 WHERE p.id >= targets.tid
-                   AND p.id <= d.end_position_id
-                   AND p.drive_id = d.id
-                   AND p.latitude IS NOT NULL
-                   AND p.longitude IS NOT NULL
-                 ORDER BY p.id ASC
-                 LIMIT 1
-             ) p
-             WHERE d.start_position_id IS NOT NULL
-               AND d.end_position_id IS NOT NULL
-               AND d.end_position_id >= d.start_position_id
-             ORDER BY d.id, p.id
+             SELECT DISTINCT ON (drive_id, id)
+                 drive_id,
+                 drive_start,
+                 date,
+                 id,
+                 lat,
+                 lon
+             FROM (
+                 SELECT
+                     d.id AS drive_id,
+                     d.start_date AS drive_start,
+                     p.date,
+                     p.id,
+                     p.latitude::float8 AS lat,
+                     p.longitude::float8 AS lon
+                 FROM j_drives d
+                 CROSS JOIN LATERAL generate_series(
+                     d.start_date,
+                     d.end_date,
+                     GREATEST(INTERVAL '1 second', (d.end_date - d.start_date) / 250)
+                 ) AS t_probe
+                 CROSS JOIN LATERAL (
+                     SELECT p.id, p.date, p.latitude, p.longitude
+                     FROM public.positions p
+                     WHERE p.drive_id = d.id
+                       AND p.drive_id IS NOT NULL
+                       AND p.date >= t_probe
+                       AND p.date <= d.end_date + INTERVAL '5 minutes'
+                       AND p.latitude IS NOT NULL
+                       AND p.longitude IS NOT NULL
+                     ORDER BY p.date ASC, p.id ASC
+                     LIMIT 1
+                 ) p
+                 WHERE d.end_date IS NOT NULL
+                   AND d.end_date >= d.start_date
+                 UNION ALL
+                 SELECT
+                     d.id AS drive_id,
+                     d.start_date AS drive_start,
+                     p.date,
+                     p.id,
+                     p.latitude::float8 AS lat,
+                     p.longitude::float8 AS lon
+                 FROM j_drives d
+                 CROSS JOIN LATERAL (
+                     SELECT p.id, p.date, p.latitude, p.longitude
+                     FROM public.positions p
+                     WHERE p.drive_id = d.id
+                       AND p.drive_id IS NOT NULL
+                       AND p.date >= d.start_date - INTERVAL '5 minutes'
+                       AND p.date <= d.end_date + INTERVAL '5 minutes'
+                       AND p.latitude IS NOT NULL
+                       AND p.longitude IS NOT NULL
+                     ORDER BY p.date DESC, p.id DESC
+                     LIMIT 1
+                 ) p
+                 WHERE d.end_date IS NOT NULL
+                   AND d.end_date >= d.start_date
+             ) raw_probes
+             ORDER BY drive_id, id
          ),
          legacy_pts AS (
              SELECT
@@ -1340,10 +1367,11 @@ pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<Journey
              FROM j_drives d
              JOIN public.positions p
                ON p.drive_id = d.id
+              AND p.drive_id IS NOT NULL
               AND p.car_id = d.car_id
               AND p.date >= d.start_date - INTERVAL '1 day'
               AND (d.end_date IS NULL OR p.date <= d.end_date + INTERVAL '1 hour')
-             WHERE (d.start_position_id IS NULL OR d.end_position_id IS NULL OR d.end_position_id < d.start_position_id)
+             WHERE (d.end_date IS NULL OR d.end_date < d.start_date)
                AND p.latitude IS NOT NULL
                AND p.longitude IS NOT NULL
          )
@@ -1366,6 +1394,9 @@ pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<Journey
     let mut cur_did: Option<i32> = None;
     for (did, lat, lon) in rows {
         if cur_did != Some(did) {
+            if let Some(prev) = segments.last_mut() {
+                prev.shrink_to_fit();
+            }
             cur_did = Some(did);
             segments.push(Vec::new());
         }
@@ -1373,6 +1404,10 @@ pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<Journey
             seg.push([lat, lon]);
         }
     }
+    if let Some(last_seg) = segments.last_mut() {
+        last_seg.shrink_to_fit();
+    }
+    segments.shrink_to_fit();
     for seg in &segments {
         if let (Some(&first_pt), Some(&last_pt)) = (seg.first(), seg.last()) {
             if stops.is_empty() {
@@ -1381,6 +1416,7 @@ pub async fn get_journey_route(pool: &PgPool, journey_id: i32) -> Result<Journey
             stops.push(last_pt);
         }
     }
+    stops.shrink_to_fit();
 
     Ok(JourneyRoute {
         journey_id,

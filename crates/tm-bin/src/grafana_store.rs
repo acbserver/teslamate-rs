@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -43,12 +43,17 @@ pub struct DashboardListItem {
     pub panel_count: usize,
 }
 
-const MAX_CACHE_ENTRIES: usize = 12;
-const MAX_CACHE_TOTAL_BYTES: usize = 1536 * 1024;
-const MAX_SINGLE_ENTRY_BYTES: usize = 512 * 1024;
+const MAX_CACHE_ENTRIES: usize = 6;
+const MAX_CACHE_TOTAL_BYTES: usize = 512 * 1024;
+const MAX_SINGLE_ENTRY_BYTES: usize = 256 * 1024;
 
-const MAX_NORM_ENTRIES: usize = 4;
-const NORM_TTL: Duration = Duration::from_secs(180);
+const MAX_NORM_ENTRIES: usize = 2;
+const NORM_TTL: Duration = Duration::from_secs(60);
+
+static LAST_TRIM_UNIX_SECS: AtomicU64 = AtomicU64::new(0);
+static NEEDS_ALLOC_TRIM: AtomicBool = AtomicBool::new(false);
+static SAW_ACTIVE_WRITE_CONNS: AtomicBool = AtomicBool::new(false);
+static SAW_ACTIVE_ANALYTICS_CONNS: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -72,20 +77,53 @@ pub fn trim_allocator_memory() {
     }
 }
 
-async fn trim_allocator_memory_async() {
-    static LAST_TRIM_UNIX_SECS: AtomicU64 = AtomicU64::new(0);
+/// Record that a request allocated transient large buffers so trailing-edge housekeeping
+/// still reclaims allocator magazines even when a burst hits the cooldown window.
+pub fn mark_allocator_dirty() {
+    NEEDS_ALLOC_TRIM.store(true, Ordering::Release);
+}
+
+pub async fn trim_allocator_memory_async() {
+    NEEDS_ALLOC_TRIM.store(true, Ordering::Release);
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let prev = LAST_TRIM_UNIX_SECS.load(Ordering::Relaxed);
-    if now_secs.saturating_sub(prev) < 30 {
+    if now_secs.saturating_sub(prev) < 15 {
         return;
     }
     if LAST_TRIM_UNIX_SECS
         .compare_exchange(prev, now_secs, Ordering::Relaxed, Ordering::Relaxed)
         .is_ok()
     {
+        NEEDS_ALLOC_TRIM.store(false, Ordering::Release);
+        let _ = tokio::task::spawn_blocking(trim_allocator_memory).await;
+    }
+}
+
+/// Trailing-edge allocator sweep invoked once per housekeeping tick without waking idle DB pools.
+pub async fn flush_housekeeping_memory(write_pool: &PgPool, analytics_pool: &PgPool) {
+    let w_size = write_pool.size();
+    let a_size = analytics_pool.size();
+    let mut pool_scaled_to_zero = false;
+    if w_size > 0 {
+        SAW_ACTIVE_WRITE_CONNS.store(true, Ordering::Release);
+    } else if SAW_ACTIVE_WRITE_CONNS.swap(false, Ordering::AcqRel) {
+        pool_scaled_to_zero = true;
+    }
+    if a_size > 0 {
+        SAW_ACTIVE_ANALYTICS_CONNS.store(true, Ordering::Release);
+    } else if SAW_ACTIVE_ANALYTICS_CONNS.swap(false, Ordering::AcqRel) {
+        pool_scaled_to_zero = true;
+    }
+    let dirty = NEEDS_ALLOC_TRIM.swap(false, Ordering::AcqRel);
+    if dirty || pool_scaled_to_zero {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        LAST_TRIM_UNIX_SECS.store(now_secs, Ordering::Relaxed);
         let _ = tokio::task::spawn_blocking(trim_allocator_memory).await;
     }
 }
@@ -196,7 +234,11 @@ impl DashCache {
     }
 
     pub async fn clear(&self) {
-        self.entries.write().await.clear();
+        {
+            let mut map = self.entries.write().await;
+            map.clear();
+            map.shrink_to_fit();
+        }
         trim_allocator_memory_async().await;
     }
 
@@ -207,7 +249,11 @@ impl DashCache {
             map.retain(|k, _| {
                 extract_uid_from_cache_key(k).is_some_and(|uid| !domain.matches_uid(uid))
             });
-            before.saturating_sub(map.len())
+            let diff = before.saturating_sub(map.len());
+            if diff > 0 {
+                map.shrink_to_fit();
+            }
+            diff
         };
         if removed > 0 {
             trim_allocator_memory_async().await;
@@ -220,7 +266,11 @@ impl DashCache {
         let mut map = self.entries.write().await;
         let before = map.len();
         map.retain(|_, v| now.duration_since(v.inserted_at) < v.ttl);
-        before.saturating_sub(map.len())
+        let removed = before.saturating_sub(map.len());
+        if removed > 0 {
+            map.shrink_to_fit();
+        }
+        removed
     }
 
     async fn get(&self, key: &str) -> Option<Bytes> {
@@ -423,7 +473,11 @@ impl GrafanaStore {
             m
         });
         *self.catalog.write().await = fresh;
-        self.norm_cache.write().await.clear();
+        {
+            let mut ncache = self.norm_cache.write().await;
+            ncache.clear();
+            ncache.shrink_to_fit();
+        }
         self.cache.clear().await;
         self.version.fetch_add(1, Ordering::Release);
     }
@@ -434,7 +488,11 @@ impl GrafanaStore {
             let mut ncache = self.norm_cache.write().await;
             let before = ncache.len();
             ncache.retain(|_, v| v.idle_duration(now) < NORM_TTL);
-            before.saturating_sub(ncache.len())
+            let removed = before.saturating_sub(ncache.len());
+            if removed > 0 {
+                ncache.shrink_to_fit();
+            }
+            removed
         };
         let evicted_resp = self.cache.evict_expired().await;
         if evicted_norm + evicted_resp > 0 {
@@ -647,8 +705,10 @@ impl GrafanaStore {
             self.cache.put_gzip(cache_key, gz_cached, is_historical).await;
         }
 
-        if raw_len > 64 * 1024 {
+        if raw_len >= 32 * 1024 {
             trim_allocator_memory_async().await;
+        } else {
+            mark_allocator_dirty();
         }
         Ok(out)
     }

@@ -461,12 +461,177 @@ pub async fn list_geofences(pool: &PgPool) -> Result<Vec<GeofenceRow>> {
     Ok(sqlx::query_as(LIST_GEOFENCES_SQL).fetch_all(pool).await?)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+struct GeofenceSyncSnapshot {
+    gf_digest: String,
+    drive_count: i64,
+    max_drive_id: i32,
+    open_drive_count: i64,
+    cp_count: i64,
+    max_cp_id: i32,
+    open_cp_count: i64,
+}
+
+async fn ensure_geofence_sync_state_table(pool: &PgPool) -> Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS public.tm_geofence_sync_state (
+            id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+            gf_digest TEXT NOT NULL,
+            drive_count BIGINT NOT NULL,
+            max_drive_id INTEGER NOT NULL,
+            open_drive_count BIGINT NOT NULL,
+            cp_count BIGINT NOT NULL,
+            max_cp_id INTEGER NOT NULL,
+            open_cp_count BIGINT NOT NULL,
+            updated_at TIMESTAMP(0) WITHOUT TIME ZONE NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
+        )",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn read_geofence_sync_snapshot(pool: &PgPool) -> Result<GeofenceSyncSnapshot> {
+    let snap: GeofenceSyncSnapshot = sqlx::query_as(
+        "SELECT
+            COALESCE((
+                SELECT md5(string_agg(
+                    concat_ws(':',
+                        g.id::text,
+                        g.latitude::text,
+                        g.longitude::text,
+                        g.radius::text,
+                        COALESCE(g.cost_per_unit::text, ''),
+                        COALESCE(g.session_fee::text, ''),
+                        g.billing_type::text
+                    ),
+                    '|' ORDER BY g.id ASC
+                ))
+                FROM public.geofences g
+            ), 'empty') AS gf_digest,
+            (SELECT count(*)::bigint FROM public.drives) AS drive_count,
+            (SELECT COALESCE(max(id), 0)::int4 FROM public.drives) AS max_drive_id,
+            (SELECT count(*)::bigint FROM public.drives WHERE end_date IS NULL) AS open_drive_count,
+            (SELECT count(*)::bigint FROM public.charging_processes) AS cp_count,
+            (SELECT COALESCE(max(id), 0)::int4 FROM public.charging_processes) AS max_cp_id,
+            (SELECT count(*)::bigint FROM public.charging_processes WHERE end_date IS NULL) AS open_cp_count",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(snap)
+}
+
+async fn save_geofence_sync_snapshot(pool: &PgPool, snap: &GeofenceSyncSnapshot) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO public.tm_geofence_sync_state (
+            id, gf_digest, drive_count, max_drive_id, open_drive_count,
+            cp_count, max_cp_id, open_cp_count, updated_at
+         )
+         VALUES (1, $1, $2, $3, $4, $5, $6, $7, NOW() AT TIME ZONE 'UTC')
+         ON CONFLICT (id) DO UPDATE SET
+            gf_digest = EXCLUDED.gf_digest,
+            drive_count = EXCLUDED.drive_count,
+            max_drive_id = EXCLUDED.max_drive_id,
+            open_drive_count = EXCLUDED.open_drive_count,
+            cp_count = EXCLUDED.cp_count,
+            max_cp_id = EXCLUDED.max_cp_id,
+            open_cp_count = EXCLUDED.open_cp_count,
+            updated_at = NOW() AT TIME ZONE 'UTC'",
+    )
+    .bind(&snap.gf_digest)
+    .bind(snap.drive_count)
+    .bind(snap.max_drive_id)
+    .bind(snap.open_drive_count)
+    .bind(snap.cp_count)
+    .bind(snap.max_cp_id)
+    .bind(snap.open_cp_count)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Fast startup geofence relation sync:
+/// - Skips scanning all historical drives & `positions` PKs when `public.geofences` and
+///   drive/charge watermarks have not changed since the last sync (`< 2 ms` vs `1.6s+`).
+/// - Incrementally syncs only newly appended drives/charges (`id > saved_max_*`) when
+///   geofences are unchanged and only new tail sessions were recorded.
+/// - Falls back to a full `sync_all_geofence_relations` whenever geofence definitions
+///   changed, rows were deleted/imported out-of-order, or no watermark exists yet.
+pub async fn sync_geofence_relations_on_startup(pool: &PgPool) -> Result<bool> {
+    crate::tariffs::ensure_manual_charge_costs_table(pool).await?;
+    ensure_geofence_sync_state_table(pool).await?;
+
+    let saved: Option<GeofenceSyncSnapshot> = sqlx::query_as(
+        "SELECT gf_digest, drive_count, max_drive_id, open_drive_count,
+                cp_count, max_cp_id, open_cp_count
+         FROM public.tm_geofence_sync_state
+         WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    let cur = read_geofence_sync_snapshot(pool).await?;
+    if let Some(prev) = saved
+        && prev.gf_digest == cur.gf_digest
+    {
+        if prev == cur && cur.open_drive_count == 0 && cur.open_cp_count == 0 {
+            return Ok(false);
+        }
+        if prev.open_drive_count == 0
+            && prev.open_cp_count == 0
+            && cur.drive_count >= prev.drive_count
+            && cur.cp_count >= prev.cp_count
+        {
+            let (tail_drives, tail_cps): (i64, i64) = sqlx::query_as(
+                "SELECT
+                    (SELECT count(*)::bigint FROM public.drives WHERE id > $1),
+                    (SELECT count(*)::bigint FROM public.charging_processes WHERE id > $2)",
+            )
+            .bind(prev.max_drive_id)
+            .bind(prev.max_cp_id)
+            .fetch_one(pool)
+            .await?;
+
+            if tail_drives == cur.drive_count - prev.drive_count
+                && tail_cps == cur.cp_count - prev.cp_count
+            {
+                let mutated = sync_geofence_relations_since(
+                    pool,
+                    Some(prev.max_drive_id),
+                    Some(prev.max_cp_id),
+                )
+                .await?;
+                let post = read_geofence_sync_snapshot(pool).await?;
+                save_geofence_sync_snapshot(pool, &post).await?;
+                return Ok(mutated);
+            }
+        }
+    }
+
+    let mutated = sync_geofence_relations_since(pool, None, None).await?;
+    let post = read_geofence_sync_snapshot(pool).await?;
+    save_geofence_sync_snapshot(pool, &post).await?;
+    Ok(mutated)
+}
+
 /// Synchronizes `drives.start_geofence_id`, `drives.end_geofence_id`, and
 /// `charging_processes.geofence_id` against `public.geofences` using PK position lookups
 /// (never scanning `public.positions` directly), clears non-manual stale costs on charges
 /// whose geofence changed, and backfills flat-rate `cost` on completed unpriced charges.
 pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
     crate::tariffs::ensure_manual_charge_costs_table(pool).await?;
+    ensure_geofence_sync_state_table(pool).await?;
+    let _ = sync_geofence_relations_since(pool, None, None).await?;
+    let post = read_geofence_sync_snapshot(pool).await?;
+    save_geofence_sync_snapshot(pool, &post).await?;
+    Ok(())
+}
+
+async fn sync_geofence_relations_since(
+    pool: &PgPool,
+    min_exclusive_drive_id: Option<i32>,
+    min_exclusive_cp_id: Option<i32>,
+) -> Result<bool> {
     let (has_geofences, has_geofence_tariffs, has_manual_costs): (bool, bool, bool) =
         sqlx::query_as(
             "SELECT EXISTS (
@@ -480,13 +645,16 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
         .await?;
 
     if !has_geofences {
-        sqlx::query(
+        let r1 = sqlx::query(
             "UPDATE public.drives
              SET start_geofence_id = NULL, end_geofence_id = NULL
-             WHERE start_geofence_id IS NOT NULL OR end_geofence_id IS NOT NULL",
+             WHERE (start_geofence_id IS NOT NULL OR end_geofence_id IS NOT NULL)
+               AND ($1::int4 IS NULL OR id > $1)",
         )
+        .bind(min_exclusive_drive_id)
         .execute(pool)
-        .await?;
+        .await?
+        .rows_affected();
         let clear_cp_sql = if has_manual_costs {
             "UPDATE public.charging_processes cp
              SET geofence_id = NULL,
@@ -497,94 +665,121 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
                      ) THEN cp.cost
                      ELSE NULL
                  END
-             WHERE cp.geofence_id IS NOT NULL"
+             WHERE cp.geofence_id IS NOT NULL
+               AND ($1::int4 IS NULL OR cp.id > $1)"
         } else {
             "UPDATE public.charging_processes cp
              SET geofence_id = NULL,
                  cost = NULL
-             WHERE cp.geofence_id IS NOT NULL"
+             WHERE cp.geofence_id IS NOT NULL
+               AND ($1::int4 IS NULL OR cp.id > $1)"
         };
-        sqlx::query(clear_cp_sql).execute(pool).await?;
-        return Ok(());
+        let r2 = sqlx::query(clear_cp_sql)
+            .bind(min_exclusive_cp_id)
+            .execute(pool)
+            .await?
+            .rows_affected();
+        return Ok(r1 + r2 > 0);
     }
 
-    // Pre-materialize `gf` once (K geofences) with degree latitude bounds + earth center/box,
-    // and compute `ll_to_earth` once per endpoint instead of 6*K times per drive (~80x faster).
-    sqlx::query(
-        "WITH gf AS MATERIALIZED (
-             SELECT
-                 g.id,
-                 g.radius::float8 AS r,
-                 g.latitude::float8 - (g.radius::float8 / 110540.0 + 0.002) AS min_lat,
-                 g.latitude::float8 + (g.radius::float8 / 110540.0 + 0.002) AS max_lat,
-                 public.ll_to_earth(g.latitude::float8, g.longitude::float8) AS center,
-                 public.earth_box(
-                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
-                     g.radius::float8
-                 ) AS box
-             FROM public.geofences g
-             WHERE g.radius > 0
-               AND g.latitude IS NOT NULL
-               AND g.longitude IS NOT NULL
-         ),
-         drv_pos AS (
-             SELECT
-                 d.id,
-                 d.start_geofence_id,
-                 d.end_geofence_id,
-                 sp.latitude::float8 AS slat,
-                 CASE
-                     WHEN sp.latitude IS NOT NULL AND sp.longitude IS NOT NULL
-                     THEN public.ll_to_earth(sp.latitude::float8, sp.longitude::float8)
-                 END AS spt,
-                 ep.latitude::float8 AS elat,
-                 CASE
-                     WHEN ep.latitude IS NOT NULL AND ep.longitude IS NOT NULL
-                     THEN public.ll_to_earth(ep.latitude::float8, ep.longitude::float8)
-                 END AS ept
-             FROM public.drives d
-             LEFT JOIN public.positions sp ON sp.id = d.start_position_id
-             LEFT JOIN public.positions ep ON ep.id = d.end_position_id
-         ),
-         resolved AS (
-             SELECT
-                 dp.id,
-                 sg.id AS new_start_gid,
-                 eg.id AS new_end_gid
-             FROM drv_pos dp
-             LEFT JOIN LATERAL (
-                 SELECT g.id
-                 FROM gf g
-                 CROSS JOIN LATERAL (SELECT public.earth_distance(g.center, dp.spt) AS dist) dd
-                 WHERE dp.spt IS NOT NULL
-                   AND dp.slat BETWEEN g.min_lat AND g.max_lat
-                   AND g.box @> dp.spt
-                   AND dd.dist < g.r
-                 ORDER BY dd.dist ASC
-                 LIMIT 1
-             ) sg ON true
-             LEFT JOIN LATERAL (
-                 SELECT g.id
-                 FROM gf g
-                 CROSS JOIN LATERAL (SELECT public.earth_distance(g.center, dp.ept) AS dist) dd
-                 WHERE dp.ept IS NOT NULL
-                   AND dp.elat BETWEEN g.min_lat AND g.max_lat
-                   AND g.box @> dp.ept
-                   AND dd.dist < g.r
-                 ORDER BY dd.dist ASC
-                 LIMIT 1
-             ) eg ON true
-             WHERE dp.start_geofence_id IS DISTINCT FROM sg.id
-                OR dp.end_geofence_id IS DISTINCT FROM eg.id
-         )
-         UPDATE public.drives d
-         SET start_geofence_id = r.new_start_gid,
-             end_geofence_id = r.new_end_gid
-         FROM resolved r
-         WHERE d.id = r.id",
-    )
-    .execute(pool)
-    .await?;
+    let mut total_mutated: u64 = 0;
+
+    if min_exclusive_drive_id.is_none()
+        || sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM public.drives WHERE id > $1)")
+            .bind(min_exclusive_drive_id)
+            .fetch_one(pool)
+            .await?
+    {
+        let r_drv = sqlx::query(
+            "WITH gf AS MATERIALIZED (
+                 SELECT
+                     g.id,
+                     g.radius::float8 AS r,
+                     g.latitude::float8 - (g.radius::float8 / 110540.0 + 0.002) AS min_lat,
+                     g.latitude::float8 + (g.radius::float8 / 110540.0 + 0.002) AS max_lat,
+                     g.longitude::float8 - (g.radius::float8 / (111320.0 * GREATEST(cos(radians(g.latitude::float8)), 0.05)) + 0.003) AS min_lon,
+                     g.longitude::float8 + (g.radius::float8 / (111320.0 * GREATEST(cos(radians(g.latitude::float8)), 0.05)) + 0.003) AS max_lon,
+                     public.ll_to_earth(g.latitude::float8, g.longitude::float8) AS center,
+                     public.earth_box(
+                         public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                         g.radius::float8
+                     ) AS box
+                 FROM public.geofences g
+                 WHERE g.radius > 0
+                   AND g.latitude IS NOT NULL
+                   AND g.longitude IS NOT NULL
+             ),
+             drv_pos AS (
+                 SELECT
+                     d.id,
+                     d.start_geofence_id,
+                     d.end_geofence_id,
+                     sp.latitude::float8 AS slat,
+                     sp.longitude::float8 AS slon,
+                     ep.latitude::float8 AS elat,
+                     ep.longitude::float8 AS elon
+                 FROM public.drives d
+                 LEFT JOIN public.positions sp ON sp.id = d.start_position_id
+                 LEFT JOIN public.positions ep ON ep.id = d.end_position_id
+                 WHERE ($1::int4 IS NULL OR d.id > $1)
+             ),
+             resolved AS (
+                 SELECT
+                     dp.id,
+                     sg.id AS new_start_gid,
+                     eg.id AS new_end_gid
+                 FROM drv_pos dp
+                 LEFT JOIN LATERAL (
+                     SELECT g.id
+                     FROM gf g
+                     CROSS JOIN LATERAL (
+                         SELECT public.ll_to_earth(dp.slat, dp.slon) AS spt
+                     ) pt
+                     CROSS JOIN LATERAL (
+                         SELECT public.earth_distance(g.center, pt.spt) AS dist
+                     ) dd
+                     WHERE dp.slat IS NOT NULL
+                       AND dp.slon IS NOT NULL
+                       AND dp.slat BETWEEN g.min_lat AND g.max_lat
+                       AND (g.min_lon <= -180.0 OR g.max_lon >= 180.0 OR dp.slon BETWEEN g.min_lon AND g.max_lon)
+                       AND g.box @> pt.spt
+                       AND dd.dist < g.r
+                     ORDER BY dd.dist ASC
+                     LIMIT 1
+                 ) sg ON true
+                 LEFT JOIN LATERAL (
+                     SELECT g.id
+                     FROM gf g
+                     CROSS JOIN LATERAL (
+                         SELECT public.ll_to_earth(dp.elat, dp.elon) AS ept
+                     ) pt
+                     CROSS JOIN LATERAL (
+                         SELECT public.earth_distance(g.center, pt.ept) AS dist
+                     ) dd
+                     WHERE dp.elat IS NOT NULL
+                       AND dp.elon IS NOT NULL
+                       AND dp.elat BETWEEN g.min_lat AND g.max_lat
+                       AND (g.min_lon <= -180.0 OR g.max_lon >= 180.0 OR dp.elon BETWEEN g.min_lon AND g.max_lon)
+                       AND g.box @> pt.ept
+                       AND dd.dist < g.r
+                     ORDER BY dd.dist ASC
+                     LIMIT 1
+                 ) eg ON true
+                 WHERE dp.start_geofence_id IS DISTINCT FROM sg.id
+                    OR dp.end_geofence_id IS DISTINCT FROM eg.id
+             )
+             UPDATE public.drives d
+             SET start_geofence_id = r.new_start_gid,
+                 end_geofence_id = r.new_end_gid
+             FROM resolved r
+             WHERE d.id = r.id",
+        )
+        .bind(min_exclusive_drive_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        total_mutated += r_drv;
+    }
 
     let cp_cost_expr = if has_manual_costs {
         "CASE
@@ -597,60 +792,81 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
     } else {
         "NULL"
     };
-    let cp_sync_sql = format!(
-        "WITH gf AS MATERIALIZED (
-             SELECT
-                 g.id,
-                 g.radius::float8 AS r,
-                 g.latitude::float8 - (g.radius::float8 / 110540.0 + 0.002) AS min_lat,
-                 g.latitude::float8 + (g.radius::float8 / 110540.0 + 0.002) AS max_lat,
-                 public.ll_to_earth(g.latitude::float8, g.longitude::float8) AS center,
-                 public.earth_box(
-                     public.ll_to_earth(g.latitude::float8, g.longitude::float8),
-                     g.radius::float8
-                 ) AS box
-             FROM public.geofences g
-             WHERE g.radius > 0
-               AND g.latitude IS NOT NULL
-               AND g.longitude IS NOT NULL
-         ),
-         cp_pos AS (
-             SELECT
-                 cp.id,
-                 cp.geofence_id,
-                 p.latitude::float8 AS lat,
-                 CASE
-                     WHEN p.latitude IS NOT NULL AND p.longitude IS NOT NULL
-                     THEN public.ll_to_earth(p.latitude::float8, p.longitude::float8)
-                 END AS pt
-             FROM public.charging_processes cp
-             JOIN public.positions p ON p.id = cp.position_id
-         ),
-         resolved AS (
-             SELECT
-                 cpp.id,
-                 ng.id AS new_gid
-             FROM cp_pos cpp
-             LEFT JOIN LATERAL (
-                 SELECT g.id
-                 FROM gf g
-                 CROSS JOIN LATERAL (SELECT public.earth_distance(g.center, cpp.pt) AS dist) dd
-                 WHERE cpp.pt IS NOT NULL
-                   AND cpp.lat BETWEEN g.min_lat AND g.max_lat
-                   AND g.box @> cpp.pt
-                   AND dd.dist < g.r
-                 ORDER BY dd.dist ASC
-                 LIMIT 1
-             ) ng ON true
-             WHERE cpp.geofence_id IS DISTINCT FROM ng.id
-         )
-         UPDATE public.charging_processes cp
-         SET geofence_id = r.new_gid,
-             cost = {cp_cost_expr}
-         FROM resolved r
-         WHERE cp.id = r.id"
-    );
-    sqlx::query(&cp_sync_sql).execute(pool).await?;
+    if min_exclusive_cp_id.is_none()
+        || sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM public.charging_processes WHERE id > $1)",
+        )
+        .bind(min_exclusive_cp_id)
+        .fetch_one(pool)
+        .await?
+    {
+        let cp_sync_sql = format!(
+            "WITH gf AS MATERIALIZED (
+                 SELECT
+                     g.id,
+                     g.radius::float8 AS r,
+                     g.latitude::float8 - (g.radius::float8 / 110540.0 + 0.002) AS min_lat,
+                     g.latitude::float8 + (g.radius::float8 / 110540.0 + 0.002) AS max_lat,
+                     g.longitude::float8 - (g.radius::float8 / (111320.0 * GREATEST(cos(radians(g.latitude::float8)), 0.05)) + 0.003) AS min_lon,
+                     g.longitude::float8 + (g.radius::float8 / (111320.0 * GREATEST(cos(radians(g.latitude::float8)), 0.05)) + 0.003) AS max_lon,
+                     public.ll_to_earth(g.latitude::float8, g.longitude::float8) AS center,
+                     public.earth_box(
+                         public.ll_to_earth(g.latitude::float8, g.longitude::float8),
+                         g.radius::float8
+                     ) AS box
+                 FROM public.geofences g
+                 WHERE g.radius > 0
+                   AND g.latitude IS NOT NULL
+                   AND g.longitude IS NOT NULL
+             ),
+             cp_pos AS (
+                 SELECT
+                     cp.id,
+                     cp.geofence_id,
+                     p.latitude::float8 AS lat,
+                     p.longitude::float8 AS lon
+                 FROM public.charging_processes cp
+                 JOIN public.positions p ON p.id = cp.position_id
+                 WHERE ($1::int4 IS NULL OR cp.id > $1)
+             ),
+             resolved AS (
+                 SELECT
+                     cpp.id,
+                     ng.id AS new_gid
+                 FROM cp_pos cpp
+                 LEFT JOIN LATERAL (
+                     SELECT g.id
+                     FROM gf g
+                     CROSS JOIN LATERAL (
+                         SELECT public.ll_to_earth(cpp.lat, cpp.lon) AS pt
+                     ) pt
+                     CROSS JOIN LATERAL (
+                         SELECT public.earth_distance(g.center, pt.pt) AS dist
+                     ) dd
+                     WHERE cpp.lat IS NOT NULL
+                       AND cpp.lon IS NOT NULL
+                       AND cpp.lat BETWEEN g.min_lat AND g.max_lat
+                       AND (g.min_lon <= -180.0 OR g.max_lon >= 180.0 OR cpp.lon BETWEEN g.min_lon AND g.max_lon)
+                       AND g.box @> pt.pt
+                       AND dd.dist < g.r
+                     ORDER BY dd.dist ASC
+                     LIMIT 1
+                 ) ng ON true
+                 WHERE cpp.geofence_id IS DISTINCT FROM ng.id
+             )
+             UPDATE public.charging_processes cp
+             SET geofence_id = r.new_gid,
+                 cost = {cp_cost_expr}
+             FROM resolved r
+             WHERE cp.id = r.id"
+        );
+        let r_cp = sqlx::query(&cp_sync_sql)
+            .bind(min_exclusive_cp_id)
+            .execute(pool)
+            .await?
+            .rows_affected();
+        total_mutated += r_cp;
+    }
 
     let mut update_sql = String::from(
         "UPDATE public.charging_processes cp
@@ -690,6 +906,7 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
            AND car.id = cp.car_id
            AND cp.end_date IS NOT NULL
            AND cp.cost IS NULL
+           AND ($1::int4 IS NULL OR cp.id > $1)
            AND (g.cost_per_unit IS NOT NULL OR g.session_fee IS NOT NULL)",
     );
     if has_manual_costs {
@@ -708,9 +925,14 @@ pub async fn sync_all_geofence_relations(pool: &PgPool) -> Result<()> {
            )",
         );
     }
-    sqlx::query(&update_sql).execute(pool).await?;
+    let r_cost = sqlx::query(&update_sql)
+        .bind(min_exclusive_cp_id)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    total_mutated += r_cost;
 
-    Ok(())
+    Ok(total_mutated > 0)
 }
 
 pub async fn create_geofence(pool: &PgPool, input: &GeofenceInput) -> Result<GeofenceRow> {

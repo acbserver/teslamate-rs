@@ -55,10 +55,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cfg = AppConfig::parse().normalized();
 
-    // Explicit ultra-lean 2-worker Tokio runtime (avoids 8~16 OS thread stack bloat)
+    // Explicit ultra-lean 2-worker Tokio runtime (avoids 8~16 OS thread stack & per-thread malloc arena bloat)
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(12)
+        .max_blocking_threads(4)
+        .thread_keep_alive(Duration::from_secs(5))
         .thread_stack_size(512 * 1024)
         .enable_all()
         .build()?;
@@ -261,8 +262,12 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         let bg_state = Arc::clone(&state);
         tokio::spawn(async move {
             let mut changed = false;
-            match tm_db::queries::sync_all_geofence_relations(&bg_state.pool).await {
-                Ok(()) => changed = true,
+            match tm_db::queries::sync_geofence_relations_on_startup(&bg_state.pool).await {
+                Ok(did_change) => {
+                    if did_change {
+                        changed = true;
+                    }
+                }
                 Err(e) => warn!(error = %e, "background geofence relation sync failed"),
             }
             match tm_db::tariffs::backfill_unpriced_geofence_costs_in_tz(
@@ -301,6 +306,7 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
                 _ = tokio::time::sleep(Duration::from_secs(60)) => {
                     ticks = ticks.wrapping_add(1);
                     hk_state.grafana.evict_expired().await;
+                    grafana_store::flush_housekeeping_memory(&hk_state.pool, &hk_state.analytics_pool).await;
                     // Once every 24h (1440 min), prune expired pairing codes & >90d push dedup logs
                     if ticks % 1440 == 60 {
                         let _ = tm_db::extensions::prune_stale_ephemeral_rows(&hk_state.pool).await;

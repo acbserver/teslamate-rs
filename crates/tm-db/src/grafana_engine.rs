@@ -632,20 +632,40 @@ pub fn sanitize_iana_tz_syntax(raw: &str) -> Option<&str> {
 }
 
 async fn resolve_verified_timezone(pool: &PgPool, tz_name: Option<&str>, tz_mins: i32) -> String {
-    static PG_TZ_NAMES: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    static VERIFIED_TZS: std::sync::OnceLock<std::sync::Mutex<Vec<(String, bool)>>> =
+        std::sync::OnceLock::new();
     if let Some(candidate) = tz_name.and_then(sanitize_iana_tz_syntax) {
-        if let Some(known) = PG_TZ_NAMES.get() {
-            if known.contains(candidate) {
+        if matches!(candidate, "UTC" | "GMT") {
+            return candidate.to_owned();
+        }
+        let cache = VERIFIED_TZS.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)));
+        if let Some(valid) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find_map(|(k, v)| (k == candidate).then_some(*v))
+        {
+            if valid {
                 return candidate.to_owned();
             }
-        } else if let Ok(rows) = sqlx::query_scalar::<_, String>("SELECT name FROM pg_timezone_names")
-            .fetch_all(pool)
-            .await
+            return format_tz_offset(tz_mins);
+        }
+        if let Ok(exists) = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_timezone_names WHERE name = $1)",
+        )
+        .bind(candidate)
+        .persistent(false)
+        .fetch_one(pool)
+        .await
         {
-            let set: HashSet<String> = rows.into_iter().collect();
-            let matched = set.contains(candidate);
-            let _ = PG_TZ_NAMES.set(set);
-            if matched {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.iter().any(|(k, _)| k == candidate) {
+                if guard.len() >= 8 {
+                    guard.remove(0);
+                }
+                guard.push((candidate.to_owned(), exists));
+            }
+            if exists {
                 return candidate.to_owned();
             }
         }
@@ -2063,6 +2083,12 @@ async fn execute_on_conn(
         return Err(e);
     }
 
+    for col in &mut cols {
+        if col.capacity() > col.len().saturating_add(128) {
+            col.shrink_to_fit();
+        }
+    }
+
     Ok(ColumnarDataFrame {
         ref_id: ref_id.to_owned(),
         columns: col_defs,
@@ -2452,20 +2478,20 @@ async fn execute_drive_details_all_fast(
                 (1, 3600.0, 59)
             };
             let q = "WITH d_win AS ( \
-                    SELECT id, start_position_id, end_position_id, \
+                    SELECT id, start_date, end_date, \
                            GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
                            SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur, \
                            COUNT(*) OVER () AS total_cnt \
                     FROM drives \
                     WHERE car_id = $1 AND end_date IS NOT NULL \
-                      AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
                       AND start_date >= $2 AND start_date <= $3 \
                 ), pts AS ( \
-                    SELECT d.id AS d_id, d.end_position_id, \
-                           LEAST(d.end_position_id::bigint, GREATEST(d.start_position_id::bigint, \
-                               CASE WHEN n_max = 0 THEN (d.start_position_id::bigint + d.end_position_id::bigint) / 2 \
-                                    ELSE d.start_position_id::bigint + ((d.end_position_id::bigint - d.start_position_id::bigint) * gs.i / n_max) END \
-                           ))::int AS tid \
+                    SELECT d.id AS d_id, d.end_date, \
+                           CASE \
+                               WHEN cnt.n_max <= 0 THEN d.start_date + make_interval(secs => d.dur * 0.5) \
+                               WHEN gs.i = 0 THEN d.start_date - INTERVAL '1 minute' \
+                               ELSE d.start_date + make_interval(secs => (d.dur * gs.i * 0.998) / cnt.n_max) \
+                           END AS t_probe \
                     FROM d_win d \
                     CROSS JOIN LATERAL ( \
                         SELECT GREATEST(CASE WHEN d.total_cnt > 400 THEN $4 ELSE 1 END, LEAST($5, CEIL($6 * d.dur / NULLIF(d.total_dur, 0))::int)) AS n_max \
@@ -2479,8 +2505,10 @@ async fn execute_drive_details_all_fast(
                 CROSS JOIN LATERAL ( \
                     SELECT id, date, latitude, longitude, elevation, speed, power \
                     FROM positions \
-                    WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
-                    ORDER BY id ASC LIMIT 1 \
+                    WHERE drive_id = pts.d_id AND drive_id IS NOT NULL \
+                      AND date >= pts.t_probe AND date <= pts.end_date + INTERVAL '5 minutes' \
+                      AND latitude IS NOT NULL AND longitude IS NOT NULL \
+                    ORDER BY date ASC, id ASC LIMIT 1 \
                 ) p ORDER BY p.id ASC";
             let rows = sqlx::query_as::<_, (i64, i32, f64, f64, Option<f64>, Option<f64>, Option<f64>)>(q)
                 .bind(cid)
@@ -2584,25 +2612,27 @@ async fn execute_drive_details_all_fast(
         if est_pos_span > 350_000 {
             let t0 = Instant::now();
             let q = "WITH d_win AS ( \
-                    SELECT id, start_position_id, end_position_id, \
+                    SELECT id, start_date, end_date, \
                            GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0) AS dur, \
                            SUM(GREATEST(EXTRACT(EPOCH FROM (end_date - start_date)), 1.0)) OVER () AS total_dur \
                     FROM drives \
-                    WHERE car_id = $1 AND end_date IS NOT NULL AND start_position_id IS NOT NULL AND end_position_id IS NOT NULL \
+                    WHERE car_id = $1 AND end_date IS NOT NULL \
                       AND start_date >= $2 AND start_date <= $3 \
                 ), pts AS ( \
-                    SELECT d.id AS d_id, d.end_position_id, \
-                           LEAST(d.end_position_id::bigint, GREATEST(d.start_position_id::bigint, \
-                               d.start_position_id::bigint + FLOOR((d.end_position_id::bigint - d.start_position_id::bigint)::double precision * (gs.i + 0.5) / GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::bigint \
-                           ))::int AS tid, \
-                           (d.dur / GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)))::float8 AS weight_s \
+                    SELECT d.id AS d_id, d.end_date, \
+                           d.start_date + make_interval(secs => d.dur * (gs.i + 0.5) / cnt.n_probes) AS t_probe, \
+                           (d.dur / cnt.n_probes)::float8 AS weight_s \
                     FROM d_win d \
-                    CROSS JOIN LATERAL generate_series(0, GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)) - 1) AS gs(i) \
+                    CROSS JOIN LATERAL ( \
+                        SELECT GREATEST(1, LEAST(80, CEIL(4200.0 * d.dur / NULLIF(d.total_dur, 0))::int)) AS n_probes \
+                    ) cnt \
+                    CROSS JOIN LATERAL generate_series(0, cnt.n_probes - 1) AS gs(i) \
                 ) SELECT p.speed::float8, p.power::float8, pts.weight_s \
                 FROM pts CROSS JOIN LATERAL ( \
                     SELECT speed, power FROM positions \
-                    WHERE id >= pts.tid AND id <= pts.end_position_id AND drive_id = pts.d_id \
-                    ORDER BY id ASC LIMIT 1 \
+                    WHERE drive_id = pts.d_id AND drive_id IS NOT NULL \
+                      AND date >= pts.t_probe AND date <= pts.end_date + INTERVAL '5 minutes' \
+                    ORDER BY date ASC, id ASC LIMIT 1 \
                 ) p";
             let res = async {
                 let _permit = global_sql_worker_semaphore(&p4).acquire_owned().await.ok();

@@ -93,6 +93,7 @@ fn compact_vec<T>(v: &mut Vec<T>, chosen: &[usize]) {
         }
     }
     v.truncate(new_len);
+    v.shrink_to_fit();
 }
 
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -2247,71 +2248,77 @@ pub async fn get_footprint(
              ORDER BY d.start_date ASC, d.id ASC, p.date ASC, p.id ASC"
         } else {
             "WITH cand_drives AS (
-                SELECT d.id, d.car_id, d.start_date, d.end_date, d.start_position_id, d.end_position_id
+                SELECT d.id,
+                       d.start_date,
+                       d.end_date,
+                       GREATEST(EXTRACT(EPOCH FROM (d.end_date - d.start_date)), 1.0) AS dur_s,
+                       GREATEST(
+                           1,
+                           LEAST(
+                               400,
+                               CASE
+                                   WHEN d.start_position_id IS NOT NULL
+                                    AND d.end_position_id IS NOT NULL
+                                    AND d.end_position_id > d.start_position_id
+                                   THEN ((d.end_position_id::bigint - d.start_position_id::bigint) / GREATEST($4::bigint, 1))::int
+                                   ELSE CEIL(EXTRACT(EPOCH FROM (d.end_date - d.start_date)) / GREATEST($4::double precision, 5.0))::int
+                               END
+                           )
+                       ) AS n_steps
                 FROM public.drives d
                 WHERE d.car_id = $1
                   AND d.start_date >= $2
                   AND d.start_date < $3
                   AND d.end_date IS NOT NULL
             ),
-            fast_probes AS (
-                SELECT DISTINCT ON (d.id, p.id)
-                    d.id AS drive_id,
-                    d.start_date,
-                    p.date,
-                    p.id,
-                    p.latitude::float8 AS lat,
-                    p.longitude::float8 AS lon
+            sampled AS (
+                SELECT d.id AS drive_id,
+                       d.start_date,
+                       p.date,
+                       p.id,
+                       p.latitude::float8 AS lat,
+                       p.longitude::float8 AS lon
                 FROM cand_drives d
-                CROSS JOIN LATERAL (
-                    SELECT gs AS tid
-                    FROM generate_series(
-                        d.start_position_id::bigint,
-                        d.end_position_id::bigint,
-                        GREATEST($4::bigint, 1)
-                    ) gs
-                    UNION
-                    SELECT d.end_position_id::bigint AS tid
-                ) targets
+                CROSS JOIN LATERAL generate_series(0, d.n_steps - 1) AS gs(i)
                 CROSS JOIN LATERAL (
                     SELECT p.id, p.date, p.latitude, p.longitude
                     FROM public.positions p
-                    WHERE p.id >= targets.tid
-                      AND p.id <= d.end_position_id
-                      AND p.drive_id = d.id
+                    WHERE p.drive_id = d.id
+                      AND p.drive_id IS NOT NULL
+                      AND p.date >= CASE
+                          WHEN gs.i = 0 THEN d.start_date - INTERVAL '1 hour'
+                          ELSE d.start_date + make_interval(secs => (d.dur_s * gs.i) / d.n_steps)
+                      END
+                      AND p.date <= d.end_date + INTERVAL '1 hour'
                       AND p.latitude IS NOT NULL
                       AND p.longitude IS NOT NULL
-                    ORDER BY p.id ASC
+                    ORDER BY p.date ASC, p.id ASC
                     LIMIT 1
                 ) p
-                WHERE d.start_position_id IS NOT NULL
-                  AND d.end_position_id IS NOT NULL
-                  AND d.end_position_id >= d.start_position_id
-                ORDER BY d.id, p.id
-            ),
-            legacy_fallback AS (
-                SELECT
-                    d.id AS drive_id,
-                    d.start_date,
-                    p.date,
-                    p.id,
-                    p.latitude::float8 AS lat,
-                    p.longitude::float8 AS lon
+                UNION ALL
+                SELECT d.id AS drive_id,
+                       d.start_date,
+                       p.date,
+                       p.id,
+                       p.latitude::float8 AS lat,
+                       p.longitude::float8 AS lon
                 FROM cand_drives d
-                JOIN public.positions p
-                  ON p.drive_id = d.id
-                 AND p.car_id = d.car_id
-                 AND p.date >= d.start_date - INTERVAL '1 day'
-                 AND p.date <= d.end_date + INTERVAL '1 hour'
-                WHERE (d.start_position_id IS NULL OR d.end_position_id IS NULL OR d.end_position_id < d.start_position_id)
-                  AND p.latitude IS NOT NULL
-                  AND p.longitude IS NOT NULL
+                CROSS JOIN LATERAL (
+                    SELECT p.id, p.date, p.latitude, p.longitude
+                    FROM public.positions p
+                    WHERE p.drive_id = d.id
+                      AND p.drive_id IS NOT NULL
+                      AND p.latitude IS NOT NULL
+                      AND p.longitude IS NOT NULL
+                    ORDER BY p.date DESC, p.id DESC
+                    LIMIT 1
+                ) p
             )
             SELECT drive_id, lat, lon
             FROM (
-                SELECT drive_id, start_date, date, id, lat, lon FROM fast_probes
-                UNION ALL
-                SELECT drive_id, start_date, date, id, lat, lon FROM legacy_fallback
+                SELECT DISTINCT ON (drive_id, id) drive_id, start_date, date, id, lat, lon
+                FROM sampled
+                ORDER BY drive_id, id
             ) u
             ORDER BY start_date ASC, drive_id ASC, date ASC, id ASC"
         };

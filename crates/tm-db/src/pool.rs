@@ -58,6 +58,13 @@ pub struct DbPools {
 }
 
 pub fn build_connect_options(cfg: &DbConfig) -> Result<PgConnectOptions> {
+    build_connect_options_with_cache(cfg, 32)
+}
+
+fn build_connect_options_with_cache(
+    cfg: &DbConfig,
+    stmt_cache_capacity: usize,
+) -> Result<PgConnectOptions> {
     let mut opts = if let Some(ref url) = cfg.database_url {
         PgConnectOptions::from_str(url).map_err(|e| DbError::Config(e.to_string()))?
     } else {
@@ -89,15 +96,15 @@ pub fn build_connect_options(cfg: &DbConfig) -> Result<PgConnectOptions> {
             .ssl_root_cert(ca_cert_file),
     };
 
-    Ok(opts.statement_cache_capacity(96))
+    Ok(opts.statement_cache_capacity(stmt_cache_capacity))
 }
 
 /// Creates a scale-to-zero PostgreSQL connection pool:
 /// - `min_connections(0)` allows dropping to 0 active connections during vehicle sleep (0 idle I/O)
 /// - `max_connections(pool_size)` defaults to 6
-/// - `idle_timeout(180s)` releases idle connections promptly
+/// - `idle_timeout` releases idle connections promptly
 pub async fn create_pool(cfg: &DbConfig) -> Result<PgPool> {
-    let opts = build_connect_options(cfg)?;
+    let opts = build_connect_options_with_cache(cfg, 32)?;
     let pool = PgPoolOptions::new()
         .min_connections(0)
         .max_connections(cfg.pool_size.max(1))
@@ -111,13 +118,16 @@ pub async fn create_pool(cfg: &DbConfig) -> Result<PgPool> {
 
 /// Creates a dedicated scale-to-zero analytics pool (`max_connections` bounded to `2..=4`)
 /// so concurrent Grafana panels or footprint scans never block real-time vehicle telemetry writes.
+/// Uses a small statement cache (Grafana queries execute with `.persistent(false)`) and a 30s
+/// idle timeout so multi-MB connection buffers return to the OS quickly after dashboard bursts.
 pub async fn create_analytics_pool(cfg: &DbConfig) -> Result<PgPool> {
-    let opts = build_connect_options(cfg)?;
+    let opts = build_connect_options_with_cache(cfg, 16)?;
     let analytics_max = (cfg.pool_size / 2).clamp(2, 4);
+    let analytics_idle = cfg.idle_timeout_secs.clamp(1, 30);
     let pool = PgPoolOptions::new()
         .min_connections(0)
         .max_connections(analytics_max)
-        .idle_timeout(Some(Duration::from_secs(120)))
+        .idle_timeout(Some(Duration::from_secs(analytics_idle)))
         .acquire_timeout(Duration::from_millis(cfg.timeout_ms.min(25_000)))
         .test_before_acquire(false)
         .connect_with(opts)

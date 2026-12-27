@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.13
+
+- **Steady-State Memory Footprint Recovery & Trailing-Edge Allocator Reclamation (`tm-bin`, `tm-db`)**:
+  - Replaced leading-edge-only `30s` cooldown drops in `trim_allocator_memory_async` with a unified `NEEDS_ALLOC_TRIM` dirty flag (`mark_allocator_dirty`) + `15s` cooldown + trailing-edge `flush_housekeeping_memory` sweep that triggers `malloc_zone_pressure_relief` / `malloc_trim` both after request bursts and whenever `write` or `analytics` `PgPool` connections scale back down to `0` (`idle_timeout` tightened to `30s` on `analytics_pool`; statement cache lowered `96 -> 32` write / `16` analytics), without waking idle database pools.
+  - Lowered Tokio `.max_blocking_threads(12 -> 4)` with `.thread_keep_alive(5s)` and performed `1..16 KiB` API JSON Gzip inline (`compress_api_json` spawns blocking threads only for `>= 16 KiB`), preventing concurrent API bursts from spawning 12 OS blocking threads with separate `libmalloc` magazines; replaced permanent ~1,200-entry `PG_TZ_NAMES` `HashSet<String>` with a zero-query `"UTC"|"GMT"` fast path + bounded 8-entry cache (`SELECT EXISTS (...)`); tightened `DashCache` (`6` entries / `512 KiB`) & `norm_cache` (`2` entries / `60s` TTL) with `.shrink_to_fit()`; shrunk over-allocated `execute_on_conn`, `compact_vec`, and `get_journey_route` vectors; and marked heavy non-Grafana analytics endpoints (`drive_detail`, `charge_curve`, `home_summary`, `monthly_report`, `monthly_footprint`, `year_review`, `battery_health`, `journeys_route`) dirty for trailing-edge reclamation.
+- **PostgreSQL 19 Elimination of Remaining `1.15s – 2.98s` Slow Queries (`tm-db`)**:
+  - Added `public.tm_geofence_sync_state` watermark tracking (`sync_geofence_relations_on_startup`) so normal daemon restarts with unchanged geofence definitions skip rescanning all historical drives/positions (`1.51s – 1.93s` -> `< 2 ms`, tail-only `id > watermark` incremental sync) and added degree bounding-box pre-filters before `ll_to_earth`.
+  - Rewrote `Trip` (`FkUpJpQZk`) Panel 6 (`>= 90d`, `2.41s – 2.98s`), `Visited` (`RG_DxSmgk`) Panel 10 (`>= 90d`, `1.67s – 1.71s`), `Drive Details (All)` (`zm7wN6Zgz`) `d_win` Geo & Speed/Regen (`1.15s – 2.88s`), `get_footprint` (`1.43s – 1.99s`), and `get_journey_route` from `positions_pkey` / full-window scans onto bounded `generate_series` + `CROSS JOIN LATERAL (... LIMIT 1)` partial B-tree index probes (`positions_drive_id_date_btree_idx` / `positions_parked_car_date_idx`).
+
 ## 0.9.12
 
 - **Unified Dynamic Chunk Loader, Version-Skew Auto-Recovery & Shell Cache Hardening (`web`, `tm-bin`)**:

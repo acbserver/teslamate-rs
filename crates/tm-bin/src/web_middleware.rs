@@ -360,11 +360,12 @@ pub(crate) async fn compress_api_json(req: Request, next: Next) -> Response {
     }
 
     const MAX_COMPRESS_BYTES: usize = 4 * 1024 * 1024;
-    if let Some(cl) = res
+    let cl_hint = res
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    if let Some(cl) = cl_hint
         && cl > MAX_COMPRESS_BYTES
     {
         return res;
@@ -372,7 +373,7 @@ pub(crate) async fn compress_api_json(req: Request, next: Next) -> Response {
 
     let body = std::mem::replace(res.body_mut(), Body::empty());
     let mut body_stream = body.into_data_stream();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(cl_hint.unwrap_or(0).min(64 * 1024));
     while let Some(chunk_res) = futures_util::StreamExt::next(&mut body_stream).await {
         let chunk = match chunk_res {
             Ok(c) => c,
@@ -397,6 +398,7 @@ pub(crate) async fn compress_api_json(req: Request, next: Next) -> Response {
         }
         buf.extend_from_slice(&chunk);
     }
+    buf.shrink_to_fit();
     let raw = Bytes::from(buf);
     if raw.len() < 1024 {
         *res.body_mut() = Body::from(raw);
@@ -405,17 +407,26 @@ pub(crate) async fn compress_api_json(req: Request, next: Next) -> Response {
     res.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     let raw_len = raw.len();
-    let (raw, gz_opt) = match tokio::task::spawn_blocking(move || {
+    let (raw, gz_opt) = if raw_len >= 16 * 1024 {
+        match tokio::task::spawn_blocking(move || {
+            let gz = crate::grafana_store::gzip_bytes_fast(&raw).ok();
+            (raw, gz)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "compression task failed")
+                    .into_response();
+            }
+        }
+    } else {
         let gz = crate::grafana_store::gzip_bytes_fast(&raw).ok();
         (raw, gz)
-    })
-    .await
-    {
-        Ok(pair) => pair,
-        Err(_) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "compression task failed").into_response();
-        }
     };
+    if raw_len >= 16 * 1024 {
+        crate::grafana_store::mark_allocator_dirty();
+    }
     if let Some(gz) = gz_opt
         && gz.len() < raw_len
     {

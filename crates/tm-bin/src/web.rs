@@ -677,6 +677,9 @@ async fn drives_list(
     Query(q): Query<DrivesQuery>,
 ) -> ApiRes<Vec<tm_db::analytics::DriveListRow>> {
     let rows = fetch_drives_rows(&state, q).await?;
+    if rows.len() >= 128 {
+        crate::grafana_store::mark_allocator_dirty();
+    }
     Ok(Json(rows))
 }
 
@@ -685,6 +688,7 @@ async fn drive_detail(
     Path(id): Path<i32>,
 ) -> ApiRes<tm_db::analytics::ColumnarDriveTelemetry> {
     let data = get_drive_telemetry(&state.analytics_pool, id).await.map_err(db_err)?;
+    crate::grafana_store::mark_allocator_dirty();
     Ok(Json(data))
 }
 
@@ -779,6 +783,9 @@ async fn charges_list(
             .map_err(db_err)?,
         &q,
     );
+    if items.len() >= 128 {
+        crate::grafana_store::mark_allocator_dirty();
+    }
     let summary = summarize_charge_rows(&items);
     Ok(Json(serde_json::json!({ "items": items, "summary": summary })))
 }
@@ -788,6 +795,7 @@ async fn charge_curve(
     Path(id): Path<i32>,
 ) -> ApiRes<tm_db::analytics::ColumnarChargeTelemetry> {
     let data = get_charge_telemetry(&state.analytics_pool, id).await.map_err(db_err)?;
+    crate::grafana_store::mark_allocator_dirty();
     Ok(Json(data))
 }
 
@@ -829,6 +837,7 @@ async fn battery_health(
     let report = get_battery_health_v2(&state.analytics_pool, q.car_id)
         .await
         .map_err(db_err)?;
+    crate::grafana_store::mark_allocator_dirty();
     Ok(Json(report))
 }
 
@@ -850,6 +859,7 @@ async fn home_summary(
     )
     .await
     .map_err(db_err)?;
+    crate::grafana_store::mark_allocator_dirty();
     Ok(Json(summary))
 }
 
@@ -906,6 +916,7 @@ async fn monthly_report(
     )
     .await
     .map_err(db_err)?;
+    crate::grafana_store::mark_allocator_dirty();
     Ok(Json(res))
 }
 
@@ -918,6 +929,7 @@ async fn monthly_footprint(
     let res = get_footprint(&state.analytics_pool, q.car_id, from_utc, to_utc)
         .await
         .map_err(db_err)?;
+    crate::grafana_store::mark_allocator_dirty();
     Ok(Json(res))
 }
 
@@ -1068,6 +1080,7 @@ async fn year_review(
     )
     .await
     .map_err(db_err)?;
+    crate::grafana_store::mark_allocator_dirty();
     Ok(Json(rep))
 }
 
@@ -1171,6 +1184,7 @@ async fn journeys_route(
     Path(id): Path<i32>,
 ) -> ApiRes<tm_db::extensions::JourneyRoute> {
     let route = get_journey_route(&state.analytics_pool, id).await.map_err(db_err)?;
+    crate::grafana_store::mark_allocator_dirty();
     Ok(Json(route))
 }
 
