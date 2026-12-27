@@ -367,6 +367,39 @@ pub fn optimize_panel_raw_sql<'a>(
         }
     }
 
+    // Drive Stats (`_7WkNSyWk`) Panel 32 (Extrapolated monthly mileage):
+    // Fix upstream `extract(days from ...)` integer day truncation and `(365/12)` integer division (=30).
+    if uid == "_7WkNSyWk"
+        && panel_id == 32
+        && ref_id == "A"
+        && (raw_sql.contains("(365/12)") || raw_sql.contains("extract(days from"))
+    {
+        return Cow::Owned(
+            raw_sql
+                .replace("extract(days from (", "extract(epoch from (")
+                .replace(")))), 1)", ")))) / 86400.0, 1.0)")
+                .replace("(365/12)", "(365.0/12.0)"),
+        );
+    }
+
+    // Drive Details (`zm7wN6Zgz`) Panel 40 (Energy recovered):
+    // Fix upstream `extract(second from ...)` 60-second modulo wraparound on synced JSON.
+    if uid == "zm7wN6Zgz" && panel_id == 40 && ref_id == "A" && raw_sql.contains("second from") {
+        return Cow::Owned(
+            replace_ws_flexible(
+                raw_sql,
+                "extract (second from p.date",
+                "extract(epoch from p.date",
+            )
+            .replace("extract(second from p.date", "extract(epoch from p.date")
+            .replace("seconds / 3600)", "seconds / 3600.0)")
+            .replace(
+                "seconds is not null and seconds < 1.5",
+                "seconds is not null and seconds > 0 and seconds < 1.5",
+            ),
+        );
+    }
+
     // Drive Details (`zm7wN6Zgz`, single-drive path; `drive_id=all` uses `execute_drive_details_all_fast`):
     // Inject `AND drive_id = $drive_id` so panels P4, P6, P8, P20, P32, P39 hit
     // `positions_drive_id_date_btree_idx (drive_id, date, id)` directly instead of BRIN heap scans.
@@ -503,5 +536,33 @@ mod tests {
             &HashSet::new(),
         );
         validate_read_only_sql(&compiled).expect("Drive Stats P36 SQL must pass read-only validator");
+    }
+
+    #[test]
+    fn rewrites_drive_details_p40_epoch_and_drive_stats_p32_fractional_days() {
+        let mut vars = HashMap::new();
+        vars.insert("car_id".to_owned(), "1".to_owned());
+        vars.insert("drive_id".to_owned(), "42".to_owned());
+        vars.insert("length_unit".to_owned(), "km".to_owned());
+
+        let upstream_p40 = "with data as (\nselect\n\tp.power,\n\textract (second from p.date - lag(p.date) over (order by p.date)) as seconds\nfrom positions p\n\twhere drive_id = ${drive_id} and power < 0\n)\n\nselect sum(power * (seconds / 3600)) * -1 from data where seconds is not null and seconds < 1.5";
+        let rw_p40 = optimize_panel_raw_sql("zm7wN6Zgz", 40, "A", 3_600_000, upstream_p40);
+        assert!(rw_p40.contains("extract(epoch from p.date"));
+        assert!(rw_p40.contains("seconds > 0 and seconds < 1.5"));
+        let compiled_p40 = compile_grafana_sql(&rw_p40, 1_700_000_000_000, 1_700_003_600_000, 0, &vars, &HashSet::new());
+        validate_read_only_sql(&compiled_p40).expect("Drive Details P40 must pass read-only validator");
+
+        let upstream_p32 = "WITH since as (SELECT timezone('UTC', min(start_date)) as date FROM drives WHERE car_id = $car_id GROUP BY car_id) select convert_km(((max(end_km) - min(start_km)) / greatest(extract(days from (timestamp with time zone $__timeTo() - greatest(timestamp with time zone $__timeFrom(), (select date from since)))), 1) * (365/12))::numeric, '$length_unit') as \"mileage_$length_unit\" from drives where car_id = $car_id and $__timeFilter(start_date) and end_date is not null group by car_id";
+        let rw_p32 = optimize_panel_raw_sql("_7WkNSyWk", 32, "A", 30 * DAY_MS, upstream_p32);
+        assert!(rw_p32.contains("extract(epoch from ("));
+        assert!(rw_p32.contains(") / 86400.0, 1.0)"));
+        assert!(rw_p32.contains("(365.0/12.0)"));
+        assert_eq!(
+            rw_p32.chars().filter(|&c| c == '(').count(),
+            rw_p32.chars().filter(|&c| c == ')').count(),
+            "parentheses must be balanced in rewritten P32 SQL: {rw_p32}"
+        );
+        let compiled_p32 = compile_grafana_sql(&rw_p32, 1_700_000_000_000, 1_702_592_000_000, 0, &vars, &HashSet::new());
+        validate_read_only_sql(&compiled_p32).expect("Drive Stats P32 must pass read-only validator");
     }
 }

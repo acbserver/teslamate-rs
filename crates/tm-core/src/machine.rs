@@ -671,7 +671,11 @@ fn process_vehicle_data(
     if let Some(ts) = data.timestamp_ms.or(data.drive.timestamp_ms) {
         state.last_payload_ts_ms = Some(state.last_payload_ts_ms.map_or(ts, |prev| prev.max(ts)));
     }
-    if let Some(r) = data.charge.ideal_battery_range_km {
+    if let Some(r) = data
+        .charge
+        .ideal_battery_range_km
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
         state.last_ideal_range_km = Some(r);
     }
     if let Some(o) = sanitize_odometer_km(state.last_odometer_km, data.odometer_km) {
@@ -684,9 +688,9 @@ fn process_vehicle_data(
         let offline_min = (now_ms.saturating_sub(offline_since.max(0) as u64)) as f64 / 60_000.0;
         let last_snap = state.last_driving_snapshot.take();
         let has_gained_range = match (&last_snap, data.charge.ideal_battery_range_km) {
-            (Some(last), Some(n)) => match last.charge.ideal_battery_range_km {
-                Some(l) => (n - l) > 8.04672,
-                None => false,
+            (Some(last), Some(n)) if n.is_finite() => match last.charge.ideal_battery_range_km {
+                Some(l) if l.is_finite() => (n - l) > 8.04672,
+                _ => false,
             },
             _ => false,
         };
@@ -1609,5 +1613,32 @@ mod proptests {
         assert_eq!(asleep_st.phase, VehiclePhase::Asleep);
         assert!(!asleep_st.suppress_stream_charge_detect);
         assert!(asleep_st.last_stream_fetch_trigger_ms.is_none());
+    }
+
+    #[test]
+    fn process_vehicle_data_rejects_non_finite_or_negative_ideal_range() {
+        let settings = CarSettings::default();
+        let mut st = VehicleState::new(0);
+        st.phase = VehiclePhase::Online;
+        st.last_ideal_range_km = Some(320.5);
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -10.0] {
+            let snap = VehicleDataSnapshot {
+                timestamp_ms: Some(2_000),
+                charge: ChargeSnapshot {
+                    timestamp_ms: Some(2_000),
+                    ideal_battery_range_km: Some(bad),
+                    ..ChargeSnapshot::default()
+                },
+                ..VehicleDataSnapshot::default()
+            };
+            let (next, _) = transition(
+                st.clone(),
+                InputEvent::VehicleData(Box::new(snap)),
+                2_000,
+                &settings,
+            );
+            assert_eq!(next.last_ideal_range_km, Some(320.5));
+        }
     }
 }

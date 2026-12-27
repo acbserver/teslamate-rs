@@ -3,6 +3,7 @@ import { safeGetItem } from '../lib/storage';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../lib/coords';
+import { Lang, normalizeLang, t } from '../lib/i18n';
 import { addBaseTileLayer } from '../lib/tiles';
 import { useThemeColors } from '../lib/themeStore';
 import { escHtml } from './grafana/utils';
@@ -29,6 +30,7 @@ export interface OsmMapProps {
   clickable?: boolean;
   gcj02?: boolean;
   showGcjToggle?: boolean;
+  lang?: Lang;
   onClickCoord?: (lat: number, lon: number) => void;
 }
 
@@ -46,8 +48,14 @@ export default function OsmMapImpl({
   clickable = false,
   gcj02: initialGcj02 = false,
   showGcjToggle = false,
+  lang,
   onClickCoord,
 }: OsmMapProps) {
+  const effectiveLang: Lang =
+    lang ||
+    normalizeLang(
+      safeGetItem('tm-lang') || (typeof document !== 'undefined' ? document.documentElement.lang : 'en')
+    );
   const hostRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
   const tileRef = useRef<L.TileLayer | null>(null);
@@ -437,7 +445,7 @@ export default function OsmMapImpl({
             class={`button is-small ${gcj02 ? 'is-link' : 'map-fullscreen-button'}`}
             style={{ position: 'static', width: 'auto' }}
             onClick={() => setGcj02((v) => !v)}
-            title={gcj02 ? '高德火星坐标系 (GCJ-02)' : 'WGS-84 原始坐标 (OSM)'}
+            title={t(effectiveLang, gcj02 ? 'map.gcj_title' : 'map.osm_title')}
           >
             {gcj02 ? 'GCJ-02' : 'OSM'}
           </button>
@@ -447,8 +455,8 @@ export default function OsmMapImpl({
           class="button is-small map-fullscreen-button"
           style={{ position: 'static', width: '26px' }}
           onClick={() => setExpanded((e) => !e)}
-          aria-label={expanded ? '退出全屏' : '全屏查看'}
-          title={expanded ? '退出全屏' : '全屏查看'}
+          aria-label={t(effectiveLang, expanded ? 'map.exit_fullscreen' : 'map.fullscreen')}
+          title={t(effectiveLang, expanded ? 'map.exit_fullscreen' : 'map.fullscreen')}
         >
           {expanded ? (
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

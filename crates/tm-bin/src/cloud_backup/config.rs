@@ -322,6 +322,10 @@ pub fn save_config(dir: &Path, vault: Option<&Vault>, cfg: &CloudBackupConfig) -
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed to persist cloud config: {e}"));
     }
+    #[cfg(unix)]
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 

@@ -238,16 +238,20 @@ else
       chmod 600 "$TMP_PGPASS"
       SAFE_URI=$(PG_DUMP_URI="$ENV_DATABASE_URL" PGPASS_OUT="$TMP_PGPASS" python3 - <<'PY'
 import os, urllib.parse
+def esc_pgpass(val: str) -> str:
+    return val.replace("\\", "\\\\").replace(":", "\\:")
 u = urllib.parse.urlsplit(os.environ["PG_DUMP_URI"])
 if u.password is not None:
-    host = u.hostname or "*"
+    host = esc_pgpass(u.hostname) if u.hostname else "*"
     port = str(u.port) if u.port else "*"
-    db = u.path.lstrip("/") or "*"
-    user = urllib.parse.unquote(u.username or "*")
-    pw = urllib.parse.unquote(u.password).replace("\\", "\\\\").replace(":", "\\:")
+    raw_db = urllib.parse.unquote(u.path.lstrip("/"))
+    db = esc_pgpass(raw_db) if raw_db else "*"
+    raw_user = urllib.parse.unquote(u.username) if u.username else ""
+    user = esc_pgpass(raw_user) if raw_user else "*"
+    pw = esc_pgpass(urllib.parse.unquote(u.password))
     with open(os.environ["PGPASS_OUT"], "w") as f:
         f.write(f"{host}:{port}:{db}:{user}:{pw}\n")
-    netloc = f"{urllib.parse.quote(user, safe='')}@" if u.username else ""
+    netloc = f"{urllib.parse.quote(raw_user, safe='')}@" if u.username else ""
     if u.hostname:
         h_fmt = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
         netloc += h_fmt + (f":{u.port}" if u.port else "")

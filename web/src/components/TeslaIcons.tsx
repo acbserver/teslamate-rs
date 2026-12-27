@@ -243,7 +243,7 @@ function pressureHealth(bar: number | null | undefined): {
   color: string;
   stroke: string;
 } {
-  if (bar == null || Number.isNaN(bar)) {
+  if (bar == null || !Number.isFinite(bar)) {
     return { color: 'var(--tm-muted, #64748b)', stroke: 'var(--tm-muted, #64748b)' };
   }
   if (bar < 2.3) {

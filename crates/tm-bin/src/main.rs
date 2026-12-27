@@ -482,9 +482,12 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
             brotli_kb = format_args!("{:.1}", assets::TOTAL_BROTLI_BYTES as f64 / 1024.0),
             "teslamate-rs listening"
         );
-        axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown_fut)
-            .await?;
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_fut)
+        .await?;
     }
 
     // Ensure all dynamically spawned vehicle actors finish flushing PositionBatcher to PostgreSQL

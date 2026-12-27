@@ -465,9 +465,10 @@ fn sanitize_pg_interval(raw: &str) -> String {
     if let Some((num, unit)) = split_compact_interval(trimmed) {
         return format!("'{num} {unit}'");
     }
-    if trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-')
+    if trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b' ')
     {
         return format!("'{trimmed}'");
     }
@@ -4142,5 +4143,8 @@ mod tests {
         assert!(compiled.contains("IN ( 1,2,3 )"), "spaced IN ( $car_id ) should preserve multi-car list: {compiled}");
         assert_eq!(PgColKind::from_pg_name("NUMERIC").column_kind_str(), "number");
         assert_eq!(PgColKind::from_pg_name("TIMESTAMPTZ").column_kind_str(), "time");
+        assert_eq!(sanitize_pg_interval("-1 hour"), "'1 hour'");
+        assert_eq!(sanitize_pg_interval("---" ), "'1 hour'");
+        assert_eq!(sanitize_pg_interval("15 minutes"), "'15 minutes'");
     }
 }

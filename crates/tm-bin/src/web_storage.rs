@@ -97,9 +97,9 @@ pub(crate) async fn build_import_status(state: &AppState) -> ImportStatusResp {
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    let latest_run = get_latest_import_run(&state.pool).await.ok().flatten();
+    let latest_run = get_latest_import_run(&state.analytics_pool).await.ok().flatten();
     let completed_set: HashSet<(String, String)> = if let Some(ref r) = latest_run {
-        list_completed_import_files(&state.pool, r.id)
+        list_completed_import_files(&state.analytics_pool, r.id)
             .await
             .unwrap_or_default()
             .into_iter()

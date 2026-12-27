@@ -898,6 +898,280 @@ async fn apply_tou_cost_for_charge_with_ctx(
     Ok((None, false))
 }
 
+#[derive(Clone, Debug)]
+struct BatchChargeMeta {
+    id: i32,
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+    duration_min: Option<i16>,
+    energy_used: Option<f64>,
+    energy_added: Option<f64>,
+    free_supercharging: bool,
+    is_supercharger: bool,
+    cost_per_unit: Option<f64>,
+    session_fee: Option<f64>,
+    billing_type: Option<BillingType>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ChargeSamplePt {
+    utc_dt: DateTime<Utc>,
+    pwr_kw: Option<f64>,
+    added_kwh: Option<f64>,
+}
+
+#[allow(clippy::type_complexity)]
+fn prepare_session_tou_spans(
+    meta: &BatchChargeMeta,
+    samples: &[ChargeSamplePt],
+) -> Option<(Vec<(DateTime<Utc>, DateTime<Utc>, f64)>, DateTime<Utc>, DateTime<Utc>, f64)> {
+    if meta.billing_type == Some(BillingType::PerMinute) {
+        return None;
+    }
+    let mut spans: Vec<(DateTime<Utc>, DateTime<Utc>, f64)> =
+        Vec::with_capacity(samples.len().max(1));
+    let mut prev_dt: Option<DateTime<Utc>> = None;
+    let mut prev_pwr: Option<f64> = None;
+    let mut prev_added: Option<f64> = None;
+    let mut first_dt: Option<DateTime<Utc>> = None;
+    let mut last_dt: Option<DateTime<Utc>> = None;
+    let mut raw_sum = 0.0f64;
+
+    for s in samples {
+        let dt = s.utc_dt;
+        first_dt.get_or_insert(dt);
+        last_dt = Some(dt);
+        if let Some(t0) = prev_dt {
+            let dt_h = (dt - t0).num_milliseconds() as f64 / 3_600_000.0;
+            let avg_pwr = match (prev_pwr, s.pwr_kw) {
+                (Some(p0), Some(p1)) if p0 >= 0.0 && p1 >= 0.0 && (p0 > 0.0 || p1 > 0.0) => {
+                    Some(0.5 * (p0 + p1))
+                }
+                (_, Some(p1)) if p1 > 0.0 => Some(p1),
+                (Some(p0), _) if p0 > 0.0 => Some(p0),
+                _ => None,
+            };
+            let kwh = if let Some(p) = avg_pwr.filter(|_| dt_h > 0.0 && dt_h < 1.0) {
+                p * dt_h
+            } else if let (Some(a0), Some(a1)) = (prev_added, s.added_kwh) {
+                (a1 - a0).max(0.0)
+            } else {
+                0.0
+            };
+            if kwh > 0.0 {
+                spans.push((t0, dt, kwh));
+                raw_sum += kwh;
+            }
+        }
+        prev_dt = Some(dt);
+        prev_pwr = s.pwr_kw;
+        if s.added_kwh.is_some() {
+            prev_added = s.added_kwh;
+        }
+    }
+
+    let target_kwh = meta
+        .energy_used
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| meta.energy_added.filter(|v| v.is_finite() && *v > 0.0))
+        .unwrap_or(raw_sum);
+
+    if raw_sum <= 0.0 && target_kwh > 0.0 {
+        let end_dt = last_dt.unwrap_or(meta.end_utc).max(meta.start_utc);
+        first_dt = Some(meta.start_utc);
+        last_dt = Some(end_dt);
+        spans.push((meta.start_utc, end_dt, target_kwh));
+    } else if raw_sum <= 0.0 && first_dt.is_none() {
+        let duration_min = meta.duration_min.unwrap_or(0);
+        if target_kwh <= 0.0 && raw_sum <= 0.0 && duration_min <= 0 {
+            return None;
+        }
+        let end_dt = meta.end_utc.max(meta.start_utc);
+        first_dt = Some(meta.start_utc);
+        last_dt = Some(end_dt);
+    } else if raw_sum > 0.0 && target_kwh > 0.0 {
+        let scale = target_kwh / raw_sum;
+        for (_, _, kwh) in &mut spans {
+            *kwh *= scale;
+        }
+    }
+
+    let (min_utc, max_utc) = match (first_dt, last_dt) {
+        (Some(a), Some(b)) => (a, b.max(a)),
+        _ => return None,
+    };
+    let effective_fee = if target_kwh > 0.0 || raw_sum > 0.0 || meta.duration_min.unwrap_or(0) > 0
+    {
+        meta.session_fee.unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    Some((spans, min_utc, max_utc, effective_fee))
+}
+
+/// Prices a batch of charging processes for a single geofence inside one transaction
+/// (2 batch reads + 1 `UNNEST` `UPDATE`, replacing N+1 sequential transactions).
+async fn apply_tou_costs_batch(
+    pool: &PgPool,
+    geofence_id: i32,
+    candidate_ids: &[i32],
+    only_null_cost: bool,
+    tz: &ResolvedTz,
+    ctx: &TouBatchCtx<'_>,
+) -> Result<u64> {
+    if candidate_ids.is_empty() || ctx.rules.is_empty() {
+        return Ok(0);
+    }
+    let mut sorted_ids = candidate_ids.to_vec();
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
+
+    let mut tx = pool.begin().await?;
+    let null_clause = if only_null_cost { " AND cp.cost IS NULL" } else { "" };
+    let manual_clause = if ctx.has_manual {
+        " AND NOT EXISTS (SELECT 1 FROM public.tm_manual_charge_costs m WHERE m.charging_process_id = cp.id)"
+    } else {
+        ""
+    };
+    let meta_sql = format!(
+        "SELECT
+            cp.id,
+            (cp.start_date AT TIME ZONE 'UTC') AS start_utc,
+            (cp.end_date AT TIME ZONE 'UTC') AS end_utc,
+            cp.duration_min,
+            cp.charge_energy_used::float8 AS energy_used,
+            cp.charge_energy_added::float8 AS energy_added,
+            cs.free_supercharging,
+            CASE
+                WHEN cs.free_supercharging THEN EXISTS (
+                    SELECT 1 FROM public.charges ch
+                    WHERE ch.charging_process_id = cp.id
+                      AND ch.charger_power > 0
+                      AND (ch.fast_charger_brand = 'Tesla' OR ch.fast_charger_type LIKE 'Tesla%')
+                )
+                ELSE false
+            END AS is_supercharger,
+            g.cost_per_unit::float8 AS cost_per_unit,
+            g.session_fee::float8 AS session_fee,
+            g.billing_type
+         FROM public.charging_processes cp
+         JOIN public.cars c ON c.id = cp.car_id
+         JOIN public.car_settings cs ON cs.id = c.settings_id
+         LEFT JOIN public.geofences g ON g.id = cp.geofence_id
+         WHERE cp.id = ANY($1)
+           AND cp.geofence_id = $2
+           AND cp.end_date IS NOT NULL{null_clause}{manual_clause}
+         ORDER BY cp.id ASC
+         FOR NO KEY UPDATE OF cp"
+    );
+    let meta_rows = sqlx::query(&meta_sql)
+        .bind(&sorted_ids)
+        .bind(geofence_id)
+        .fetch_all(&mut *tx)
+        .await?;
+    if meta_rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut metas = Vec::with_capacity(meta_rows.len());
+    let mut need_samples_ids = Vec::with_capacity(meta_rows.len());
+    for r in meta_rows {
+        let meta = BatchChargeMeta {
+            id: r.try_get("id")?,
+            start_utc: r.try_get("start_utc")?,
+            end_utc: r.try_get("end_utc")?,
+            duration_min: r.try_get("duration_min")?,
+            energy_used: r.try_get("energy_used")?,
+            energy_added: r.try_get("energy_added")?,
+            free_supercharging: r.try_get("free_supercharging")?,
+            is_supercharger: r.try_get("is_supercharger")?,
+            cost_per_unit: r.try_get("cost_per_unit")?,
+            session_fee: r.try_get("session_fee")?,
+            billing_type: r.try_get("billing_type")?,
+        };
+        if !(meta.free_supercharging && meta.is_supercharger)
+            && meta.billing_type != Some(BillingType::PerMinute)
+        {
+            need_samples_ids.push(meta.id);
+        }
+        metas.push(meta);
+    }
+
+    let mut samples_by_cp: std::collections::HashMap<i32, Vec<ChargeSamplePt>> =
+        std::collections::HashMap::with_capacity(need_samples_ids.len());
+    if !need_samples_ids.is_empty() {
+        let sample_rows = sqlx::query(
+            "SELECT
+                charging_process_id,
+                (date AT TIME ZONE 'UTC') AS utc_dt,
+                charger_power::float8 AS pwr_kw,
+                charge_energy_added::float8 AS added_kwh
+             FROM public.charges
+             WHERE charging_process_id = ANY($1)
+             ORDER BY charging_process_id ASC, date ASC, id ASC",
+        )
+        .bind(&need_samples_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        for sr in sample_rows {
+            let cid: i32 = sr.try_get("charging_process_id")?;
+            samples_by_cp.entry(cid).or_default().push(ChargeSamplePt {
+                utc_dt: sr.try_get("utc_dt")?,
+                pwr_kw: sr.try_get("pwr_kw")?,
+                added_kwh: sr.try_get("added_kwh")?,
+            });
+        }
+    }
+
+    let mut upd_ids: Vec<i32> = Vec::with_capacity(metas.len());
+    let mut upd_costs: Vec<Decimal> = Vec::with_capacity(metas.len());
+    for meta in &metas {
+        if meta.free_supercharging && meta.is_supercharger {
+            upd_ids.push(meta.id);
+            upd_costs.push(Decimal::ZERO);
+            continue;
+        }
+        let samples = samples_by_cp.get(&meta.id).map(Vec::as_slice).unwrap_or(&[]);
+        let Some((spans, min_utc, max_utc, effective_fee)) =
+            prepare_session_tou_spans(meta, samples)
+        else {
+            continue;
+        };
+        let owned_offsets;
+        let offset_changes: &[(DateTime<Utc>, i32)] = match ctx.offset_window {
+            Some((pre, w_min, w_max)) if min_utc >= w_min && max_utc <= w_max => pre,
+            _ => {
+                owned_offsets = load_offset_changes(&mut *tx, tz, min_utc, max_utc).await?;
+                &owned_offsets
+            }
+        };
+        let raw_total =
+            compute_tou_cost_spans(&spans, ctx.rules, meta.cost_per_unit, offset_changes) + effective_fee;
+        if let Some(dec_val) = Decimal::from_f64(raw_total).map(|d| d.round_dp(2)) {
+            upd_ids.push(meta.id);
+            upd_costs.push(dec_val);
+        }
+    }
+
+    if upd_ids.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
+    let res = sqlx::query(
+        "UPDATE public.charging_processes cp
+         SET cost = u.new_cost
+         FROM UNNEST($1::int4[], $2::numeric[]) AS u(id, new_cost)
+         WHERE cp.id = u.id
+           AND cp.cost IS DISTINCT FROM u.new_cost",
+    )
+    .bind(&upd_ids)
+    .bind(&upd_costs)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected())
+}
+
 pub async fn recalculate_geofence_tou_costs(
     pool: &PgPool,
     geofence_id: i32,
@@ -965,14 +1239,14 @@ pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> 
                    SELECT 1 FROM public.tm_manual_charge_costs m
                    WHERE m.charging_process_id = cp.id
                )
-             ORDER BY cp.id DESC"
+             ORDER BY cp.id ASC"
         } else {
             "SELECT cp.id, (cp.start_date AT TIME ZONE 'UTC'), (cp.end_date AT TIME ZONE 'UTC')
              FROM public.charging_processes cp
              WHERE cp.geofence_id = $1
                AND cp.end_date IS NOT NULL
                AND cp.cost IS NULL
-             ORDER BY cp.id DESC"
+             ORDER BY cp.id ASC"
         };
         let rows: Vec<(i32, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(ids_sql)
             .bind(gid)
@@ -984,17 +1258,15 @@ pub async fn backfill_unpriced_geofence_costs_in_tz(pool: &PgPool, tz: &str) -> 
         let b_min = rows.iter().map(|r| r.1).min().unwrap() - Duration::hours(1);
         let b_max = rows.iter().map(|r| r.2).max().unwrap() + Duration::hours(1);
         let pre_off = load_offset_changes_batch(pool, &resolved, b_min, b_max).await?;
-        let ctx = TouBatchCtx {
+        let ids: Vec<i32> = rows.iter().map(|r| r.0).collect();
+        let ow = pre_off.as_ref().map(|(v, lo, hi)| (v.as_slice(), *lo, *hi));
+        let batch_ctx = TouBatchCtx {
             has_tariffs: true,
             has_manual,
             rules: &rules,
-            offset_window: pre_off.as_ref().map(|(v, lo, hi)| (v.as_slice(), *lo, *hi)),
+            offset_window: ow,
         };
-        for (id, _, _) in rows {
-            let (_, changed) =
-                apply_tou_cost_for_charge_with_ctx(pool, id, &resolved, Some(&ctx)).await?;
-            updated += u64::from(changed);
-        }
+        updated += apply_tou_costs_batch(pool, gid, &ids, true, &resolved, &batch_ctx).await?;
     }
     Ok(updated)
 }
@@ -1078,7 +1350,7 @@ async fn recalculate_geofence_tou_costs_with_tz(
          FROM public.charging_processes cp
          WHERE cp.geofence_id = $1
            AND cp.end_date IS NOT NULL{manual_clause}
-         ORDER BY cp.id DESC"
+         ORDER BY cp.id ASC"
     );
     let rows: Vec<(i32, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(&ids_sql)
         .bind(geofence_id)
@@ -1090,20 +1362,15 @@ async fn recalculate_geofence_tou_costs_with_tz(
     let b_min = rows.iter().map(|r| r.1).min().unwrap() - Duration::hours(1);
     let b_max = rows.iter().map(|r| r.2).max().unwrap() + Duration::hours(1);
     let pre_off = load_offset_changes_batch(pool, tz, b_min, b_max).await?;
-    let ctx = TouBatchCtx {
+    let ids: Vec<i32> = rows.iter().map(|r| r.0).collect();
+    let ow = pre_off.as_ref().map(|(v, lo, hi)| (v.as_slice(), *lo, *hi));
+    let batch_ctx = TouBatchCtx {
         has_tariffs: true,
         has_manual,
         rules: &rules,
-        offset_window: pre_off.as_ref().map(|(v, lo, hi)| (v.as_slice(), *lo, *hi)),
+        offset_window: ow,
     };
-
-    let mut updated = 0u64;
-    for (id, _, _) in rows {
-        let (_, changed) =
-            apply_tou_cost_for_charge_with_ctx(pool, id, tz, Some(&ctx)).await?;
-        updated += u64::from(changed);
-    }
-    Ok(updated)
+    apply_tou_costs_batch(pool, geofence_id, &ids, false, tz, &batch_ctx).await
 }
 
 #[cfg(test)]
@@ -1331,5 +1598,52 @@ mod tests {
         }];
         let total = compute_tou_cost_spans(&[(t0, t1, 10.0)], &rules, None, &[]);
         assert!(total.is_finite() && (total - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn prepare_session_tou_spans_scales_samples_and_handles_empty_or_per_minute() {
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 16, 1, 0, 0).unwrap();
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 16, 2, 0, 0).unwrap();
+        let mut meta = BatchChargeMeta {
+            id: 10,
+            start_utc: t0,
+            end_utc: t1,
+            duration_min: Some(60),
+            energy_used: Some(22.0),
+            energy_added: Some(20.0),
+            free_supercharging: false,
+            is_supercharger: false,
+            cost_per_unit: Some(0.5),
+            session_fee: Some(1.5),
+            billing_type: Some(BillingType::PerKwh),
+        };
+        let samples = [
+            ChargeSamplePt {
+                utc_dt: t0,
+                pwr_kw: Some(10.0),
+                added_kwh: Some(0.0),
+            },
+            ChargeSamplePt {
+                utc_dt: t0 + Duration::minutes(30),
+                pwr_kw: Some(10.0),
+                added_kwh: Some(5.0),
+            },
+            ChargeSamplePt {
+                utc_dt: t1,
+                pwr_kw: Some(10.0),
+                added_kwh: Some(10.0),
+            },
+        ];
+        let (spans, lo, hi, fee) = prepare_session_tou_spans(&meta, &samples).expect("valid spans");
+        assert_eq!(spans.len(), 2);
+        let kwh_sum: f64 = spans.iter().map(|s| s.2).sum();
+        assert!((kwh_sum - 22.0).abs() < 1e-6, "must scale to energy_used=22.0, got {kwh_sum}");
+        assert_eq!(lo, t0);
+        assert_eq!(hi, t1);
+        assert!((fee - 1.5).abs() < 1e-6);
+
+        // PerMinute billing skips ToU override
+        meta.billing_type = Some(BillingType::PerMinute);
+        assert!(prepare_session_tou_spans(&meta, &samples).is_none());
     }
 }

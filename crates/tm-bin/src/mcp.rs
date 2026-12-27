@@ -384,7 +384,7 @@ async fn dispatch_single_rpc(
         return Some(rpc_err_val(id, -32600, "Invalid Request: missing method"));
     };
     // JSON-RPC 2.0 notifications omit `id` and MUST NOT produce a JSON-RPC response object.
-    if !has_id || method.starts_with("notifications/") {
+    if !has_id {
         return None;
     }
     let params = obj.remove("params").unwrap_or(Value::Null);
@@ -404,11 +404,36 @@ async fn dispatch_single_rpc(
         "ping" => rpc_ok_val(id, json!({})),
         "tools/list" => rpc_ok_val(id, tool_definitions()),
         "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(params_obj) = params.as_object() else {
+                return Some(rpc_err_val(
+                    id,
+                    -32602,
+                    "Invalid params: expected JSON object",
+                ));
+            };
+            let Some(name) = params_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(rpc_err_val(
+                    id,
+                    -32602,
+                    "Invalid params: missing or empty tool name",
+                ));
+            };
+            let args = match params_obj.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v @ Value::Object(_)) => v.clone(),
+                Some(_) => {
+                    return Some(rpc_err_val(
+                        id,
+                        -32602,
+                        "Invalid params: arguments must be a JSON object",
+                    ));
+                }
+            };
             let timed = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
                 call_tool(state, prefs, name, &args),
@@ -447,20 +472,85 @@ async fn dispatch_single_rpc(
     Some(resp)
 }
 
+fn parse_required_car_id(args: &Value) -> Result<i16, String> {
+    args.get("car_id")
+        .and_then(Value::as_i64)
+        .and_then(|v| i16::try_from(v).ok())
+        .filter(|&id| id > 0)
+        .ok_or_else(|| "missing or invalid car_id".to_owned())
+}
+
+fn parse_optional_i64_in_range(
+    args: &Value,
+    key: &str,
+    default_val: i64,
+    min: i64,
+    max: i64,
+) -> Result<i64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default_val),
+        Some(v) => v
+            .as_i64()
+            .filter(|&n| (min..=max).contains(&n))
+            .ok_or_else(|| format!("invalid {key}: expected integer in {min}..={max}")),
+    }
+}
+
+fn parse_optional_limit(args: &Value, default_val: usize) -> Result<usize, String> {
+    match args.get("limit") {
+        None | Some(Value::Null) => Ok(clamp_limit(None, default_val)),
+        Some(v) => {
+            let n = v.as_i64().filter(|&n| (1..=MAX_LIST_LIMIT as i64).contains(&n)).ok_or_else(
+                || format!("invalid limit: expected integer in 1..={MAX_LIST_LIMIT}"),
+            )?;
+            Ok(clamp_limit(Some(n as u64), default_val))
+        }
+    }
+}
+
+fn parse_optional_month(args: &Value, default_month: String) -> Result<String, String> {
+    match args.get("month") {
+        None | Some(Value::Null) => Ok(default_month),
+        Some(v) => {
+            let s = v
+                .as_str()
+                .map(str::trim)
+                .ok_or_else(|| "invalid month: expected YYYY-MM string".to_owned())?;
+            if s.len() == 7
+                && s.as_bytes()[4] == b'-'
+                && let Ok(y) = s[0..4].parse::<i32>()
+                && let Ok(m) = s[5..7].parse::<u32>()
+                && (2008..=2100).contains(&y)
+                && (1..=12).contains(&m)
+            {
+                Ok(format!("{y:04}-{m:02}"))
+            } else {
+                Err("invalid month: expected YYYY-MM in 2008-01..=2100-12".to_owned())
+            }
+        }
+    }
+}
+
+fn parse_optional_year(args: &Value) -> Result<Option<i32>, String> {
+    match args.get("year") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let y = v
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|&y| (2008..=2100).contains(&y))
+                .ok_or_else(|| "invalid year: expected integer in 2008..=2100".to_owned())?;
+            Ok(Some(y))
+        }
+    }
+}
+
 async fn call_tool(
     state: &AppState,
     prefs: &tm_db::extensions::FeaturePrefs,
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
-    let require_car_id = || -> Result<i16, String> {
-        args.get("car_id")
-            .and_then(Value::as_i64)
-            .and_then(|v| i16::try_from(v).ok())
-            .filter(|&id| id > 0)
-            .ok_or_else(|| "missing or invalid car_id".to_owned())
-    };
-
     match name {
         "list_vehicles" => {
             let cars = list_cars_with_settings(&state.analytics_pool)
@@ -482,7 +572,7 @@ async fn call_tool(
             Ok(json!({ "vehicles": items }))
         }
         "get_vehicle_status" => {
-            let car_id = require_car_id()?;
+            let car_id = parse_required_car_id(args)?;
             let map = state.summaries.read().await;
             let sum = map
                 .get(&car_id)
@@ -491,9 +581,9 @@ async fn call_tool(
             Ok(serde_json::to_value(sum).map_err(|e| e.to_string())?)
         }
         "list_drives" => {
-            let car_id = require_car_id()?;
-            let days = args.get("days").and_then(Value::as_i64).unwrap_or(30).clamp(1, 365);
-            let limit = clamp_limit(args.get("limit").and_then(Value::as_u64), 20);
+            let car_id = parse_required_car_id(args)?;
+            let days = parse_optional_i64_in_range(args, "days", 30, 1, 365)?;
+            let limit = parse_optional_limit(args, 20)?;
             let settings = get_global_settings(&state.analytics_pool).await.map_err(|e| e.to_string())?;
             let to = Utc::now().naive_utc();
             let from = to - chrono::Duration::days(days);
@@ -530,9 +620,9 @@ async fn call_tool(
             }))
         }
         "list_charges" => {
-            let car_id = require_car_id()?;
-            let days = args.get("days").and_then(Value::as_i64).unwrap_or(30).clamp(1, 365);
-            let limit = clamp_limit(args.get("limit").and_then(Value::as_u64), 20);
+            let car_id = parse_required_car_id(args)?;
+            let days = parse_optional_i64_in_range(args, "days", 30, 1, 365)?;
+            let limit = parse_optional_limit(args, 20)?;
             let to = Utc::now().naive_utc();
             let from = to - chrono::Duration::days(days);
             let mut rows = list_charges(&state.analytics_pool, car_id, from, to)
@@ -542,7 +632,7 @@ async fn call_tool(
             Ok(json!({ "charges": rows }))
         }
         "get_battery_health" => {
-            let car_id = require_car_id()?;
+            let car_id = parse_required_car_id(args)?;
             let mut rep = get_battery_health_v2(&state.analytics_pool, car_id)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -553,14 +643,10 @@ async fn call_tool(
             Ok(serde_json::to_value(rep).map_err(|e| e.to_string())?)
         }
         "get_monthly_report" => {
-            let car_id = require_car_id()?;
-            let tz = (args.get("tz_offset").and_then(Value::as_i64).unwrap_or(0).clamp(-840, 840)) as i32;
+            let car_id = parse_required_car_id(args)?;
+            let tz = parse_optional_i64_in_range(args, "tz_offset", 0, -840, 840)? as i32;
             let now_local = (Utc::now().naive_utc() + chrono::Duration::minutes(i64::from(tz))).date();
-            let month = args
-                .get("month")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| now_local.format("%Y-%m").to_string());
+            let month = parse_optional_month(args, now_local.format("%Y-%m").to_string())?;
             let rep = get_monthly_report_ext(
                 &state.analytics_pool,
                 car_id,
@@ -574,9 +660,9 @@ async fn call_tool(
             Ok(serde_json::to_value(rep).map_err(|e| e.to_string())?)
         }
         "get_year_in_review" => {
-            let car_id = require_car_id()?;
-            let year = args.get("year").and_then(Value::as_i64).map(|y| y as i32);
-            let tz = (args.get("tz_offset").and_then(Value::as_i64).unwrap_or(0).clamp(-840, 840)) as i32;
+            let car_id = parse_required_car_id(args)?;
+            let year = parse_optional_year(args)?;
+            let tz = parse_optional_i64_in_range(args, "tz_offset", 0, -840, 840)? as i32;
             let rep = get_year_review(
                 &state.analytics_pool,
                 car_id,
@@ -590,9 +676,9 @@ async fn call_tool(
             Ok(serde_json::to_value(rep).map_err(|e| e.to_string())?)
         }
         "get_frequent_places" => {
-            let car_id = require_car_id()?;
-            let days = args.get("days").and_then(Value::as_i64).unwrap_or(90).clamp(1, 365);
-            let limit = clamp_limit(args.get("limit").and_then(Value::as_u64), 20);
+            let car_id = parse_required_car_id(args)?;
+            let days = parse_optional_i64_in_range(args, "days", 90, 1, 365)?;
+            let limit = parse_optional_limit(args, 20)?;
             let since = Utc::now().naive_utc() - chrono::Duration::days(days);
             let places = get_frequent_places_ext(
                 &state.analytics_pool,
@@ -702,5 +788,35 @@ mod tests {
         assert_eq!(clamp_limit(Some(u64::MAX), 20), 50);
         assert_eq!(clamp_limit(Some(0), 20), 1);
         assert_eq!(clamp_limit(None, 20), 20);
+    }
+
+    #[test]
+    fn strict_mcp_arg_parsers_reject_out_of_bounds_and_wrong_types() {
+        assert_eq!(parse_required_car_id(&json!({ "car_id": 1 })), Ok(1));
+        assert!(parse_required_car_id(&json!({ "car_id": 0 })).is_err());
+        assert!(parse_required_car_id(&json!({ "car_id": "1" })).is_err());
+
+        assert_eq!(parse_optional_limit(&json!({}), 20), Ok(20));
+        assert_eq!(parse_optional_limit(&json!({ "limit": 50 }), 20), Ok(50));
+        assert!(parse_optional_limit(&json!({ "limit": 0 }), 20).is_err());
+        assert!(parse_optional_limit(&json!({ "limit": -5 }), 20).is_err());
+        assert!(parse_optional_limit(&json!({ "limit": 51 }), 20).is_err());
+        assert!(parse_optional_limit(&json!({ "limit": "10" }), 20).is_err());
+
+        assert_eq!(
+            parse_optional_i64_in_range(&json!({ "days": 30 }), "days", 30, 1, 365),
+            Ok(30)
+        );
+        assert!(parse_optional_i64_in_range(&json!({ "days": 0 }), "days", 30, 1, 365).is_err());
+        assert!(parse_optional_i64_in_range(&json!({ "days": 400 }), "days", 30, 1, 365).is_err());
+
+        assert_eq!(
+            parse_optional_month(&json!({ "month": "2026-12" }), "2026-01".into()),
+            Ok("2026-12".into())
+        );
+        assert!(parse_optional_month(&json!({ "month": "2026-13" }), "2026-01".into()).is_err());
+        assert!(parse_optional_month(&json!({ "month": "2026/12" }), "2026-01".into()).is_err());
+        assert_eq!(parse_optional_year(&json!({ "year": 2026 })), Ok(Some(2026)));
+        assert!(parse_optional_year(&json!({ "year": 1999 })).is_err());
     }
 }

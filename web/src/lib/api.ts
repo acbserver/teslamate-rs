@@ -926,19 +926,19 @@ export const dataApi = {
 };
 
 export function fmtLen(km: number | null | undefined, unit: 'km' | 'mi', dec = 1): string {
-  if (km == null || Number.isNaN(km)) return '—';
-  const v = unit === 'mi' ? km / 1.60934 : km;
+  if (km == null || !Number.isFinite(km)) return '—';
+  const v = unit === 'mi' ? km / 1.609344 : km;
   return `${v.toLocaleString('en-US', { minimumFractionDigits: dec, maximumFractionDigits: dec })} ${unit}`;
 }
 
 export function fmtTemp(c: number | null | undefined, unit: 'C' | 'F'): string {
-  if (c == null || Number.isNaN(c)) return '—';
+  if (c == null || !Number.isFinite(c)) return '—';
   const v = unit === 'F' ? (c * 9) / 5 + 32 : c;
   return `${v.toFixed(1)} °${unit}`;
 }
 
 export function fmtPress(bar: number | null | undefined, unit: 'bar' | 'psi'): string {
-  if (bar == null || Number.isNaN(bar)) return '—';
+  if (bar == null || !Number.isFinite(bar)) return '—';
   const v = unit === 'psi' ? bar * 14.50377 : bar;
   return `${v.toFixed(unit === 'psi' ? 1 : 2)} ${unit}`;
 }

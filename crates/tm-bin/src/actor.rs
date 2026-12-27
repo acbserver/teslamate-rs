@@ -1335,7 +1335,7 @@ async fn run_vehicle_actor(
                                                     || !machine_state.is_stream_reliable()
                                                     || summary.elevation.is_none()
                                                 {
-                                                    summary.elevation = app.srtm.elevation(lat, lon);
+                                                    summary.elevation = app.srtm.elevation_async(lat, lon).await;
                                                 }
                                             }
                                             last_data = Some(snap.clone());
@@ -1471,7 +1471,7 @@ async fn run_vehicle_actor(
                                         warn!(car_id = car.id, drive_id = did, error = %e, "failed to enqueue initial stream drive position");
                                     }
                                 } else if let Some(pos) =
-                                    build_position(car.id, Some(did), last_data.as_ref(), &app.srtm, use_srtm)
+                                    build_position(car.id, Some(did), last_data.as_ref(), &app.srtm, use_srtm).await
                                 {
                                     if let Err(e) = batcher.enqueue(pos).await {
                                         warn!(car_id = car.id, drive_id = did, error = %e, "failed to enqueue initial drive position");
@@ -1493,7 +1493,7 @@ async fn run_vehicle_actor(
                         let use_srtm = drive_id.is_none()
                             || should_use_srtm(settings.use_streaming_api, &machine_state);
                         if let Some(pos) =
-                            build_position(car.id, drive_id, last_data.as_ref(), &app.srtm, use_srtm)
+                            build_position(car.id, drive_id, last_data.as_ref(), &app.srtm, use_srtm).await
                         {
                             if let Err(e) = batcher.enqueue(pos).await {
                                 warn!(car_id = car.id, ?drive_id, error = %e, "failed to enqueue position");
@@ -1596,7 +1596,7 @@ async fn run_vehicle_actor(
                         }
                         let use_srtm = should_use_srtm(settings.use_streaming_api, &machine_state);
                         if let Some(pos) =
-                            build_position(car.id, None, last_data.as_ref(), &app.srtm, use_srtm)
+                            build_position(car.id, None, last_data.as_ref(), &app.srtm, use_srtm).await
                         {
                             let pos_lat = pos.latitude;
                             let pos_lon = pos.longitude;
@@ -1692,7 +1692,9 @@ async fn run_vehicle_actor(
                             Some(&start_snapshot),
                             &app.srtm,
                             true,
-                        ) {
+                        )
+                        .await
+                        {
                             batcher.insert_immediate(pos).await.ok()
                         } else {
                             None
@@ -1717,7 +1719,9 @@ async fn run_vehicle_actor(
                                 start_dt,
                                 &start_snapshot,
                                 Some(&app.srtm),
-                            ) {
+                            )
+                            .await
+                            {
                                 batcher
                                     .insert_immediate(pos)
                                     .await

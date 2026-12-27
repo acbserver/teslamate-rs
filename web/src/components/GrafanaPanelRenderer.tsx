@@ -5,6 +5,7 @@ import {
   applyValueMappings,
   formatGrafanaValue,
   resolveFieldConfig,
+  toFiniteNumber,
 } from '../lib/grafanaTransforms';
 import {
   t,
@@ -121,15 +122,22 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
     let pieData: { name: string; value: number; itemStyle?: { color: string } }[] = [];
     if (table.rows.length === 1 && table.columns.filter((c) => c.kind === 'number').length > 1) {
       pieData = table.columns
-        .map((c, ci) => ({
-          name: resolveColLabel(colConfigs[ci], c.name, lang),
-          value: Number(table.rows[0][ci] ?? 0),
-          ...(colConfigs[ci]?.color ? { itemStyle: { color: colConfigs[ci].color! } } : {}),
-        }))
-        .filter((x) => Number.isFinite(x.value));
+        .map((c, ci) => {
+          if (c.kind !== 'number' || colConfigs[ci]?.hidden) return null;
+          const num = toFiniteNumber(table.rows[0][ci]);
+          if (num === null) return null;
+          return {
+            name: resolveColLabel(colConfigs[ci], c.name, lang),
+            value: num,
+            ...(colConfigs[ci]?.color ? { itemStyle: { color: colConfigs[ci].color! } } : {}),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
     } else {
       pieData = table.rows
         .map((r, i) => {
+          const num = toFiniteNumber(r[numIdx >= 0 ? numIdx : 0]);
+          if (num === null) return null;
           const rawSlice = strIdx >= 0 ? String(r[strIdx] ?? `#${i + 1}`) : `#${i + 1}`;
           const sliceFc = resolveFieldConfig(
             panel,
@@ -141,11 +149,11 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
           );
           return {
             name: trimTrailingComma(translateGrafanaLabel(lang, rawSlice)),
-            value: Number(r[numIdx >= 0 ? numIdx : 0] ?? 0),
+            value: num,
             ...(sliceFc.color ? { itemStyle: { color: sliceFc.color } } : {}),
           };
         })
-        .filter((x) => Number.isFinite(x.value));
+        .filter((x): x is NonNullable<typeof x> => x !== null);
     }
     const pieFc = numIdx >= 0 ? colConfigs[numIdx] : colConfigs[0];
     const pieTotal = pieData.reduce((s, d) => s + (d.value > 0 ? d.value : 0), 0);
@@ -349,27 +357,32 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
     const mappings = stFc?.mappings?.length ? stFc.mappings : defaults.mappings;
     const tCol = timeIdx >= 0 ? timeIdx : 0;
     const sCol = stIdx >= 0 ? stIdx : 1;
-    const spans = [];
+    const timedRows: { t0: number; rawSt: any }[] = [];
+    let isOrdered = true;
     for (let i = 0; i < table.rows.length; i++) {
-      const rawT0 = table.rows[i][tCol];
-      if (rawT0 == null || rawT0 === '') continue;
-      const t0 = Number(rawT0);
-      if (!Number.isFinite(t0)) continue;
-      const rawT1 = i + 1 < table.rows.length ? table.rows[i + 1][tCol] : undefined;
-      const nextT = rawT1 != null && rawT1 !== '' ? Number(rawT1) : NaN;
-      const t1 = Number.isFinite(nextT) ? nextT : t0 + 60_000;
-      const rawSt = table.rows[i][sCol];
-      const mapped = applyValueMappings(rawSt, mappings);
+      const t0 = toFiniteNumber(table.rows[i][tCol]);
+      if (t0 === null) continue;
+      if (timedRows.length > 0 && t0 < timedRows[timedRows.length - 1].t0) {
+        isOrdered = false;
+      }
+      timedRows.push({ t0, rawSt: table.rows[i][sCol] });
+    }
+    if (!isOrdered) {
+      timedRows.sort((a, b) => a.t0 - b.t0);
+    }
+    const spans = [];
+    for (let i = 0; i < timedRows.length; i++) {
+      const { t0, rawSt } = timedRows[i];
+      const t1 = i + 1 < timedRows.length ? timedRows[i + 1].t0 : t0 + 60_000;
+      const mapped = applyValueMappings(rawSt, mappings, isLight);
       const rawKey = rawSt == null ? 'online' : String(rawSt).trim().toLowerCase();
       const st = (mapped?.text || NUMERIC_STATE_FALLBACK[rawKey] || rawKey || 'online').toLowerCase();
-      if (t1 >= t0) {
-        spans.push({
-          state: st,
-          start_ms: t0,
-          end_ms: Math.max(t0 + 1000, t1),
-          ...(mapped?.color ? { color: mapped.color } : {}),
-        });
-      }
+      spans.push({
+        state: st,
+        start_ms: t0,
+        end_ms: Math.max(t0 + 1000, t1),
+        ...(mapped?.color ? { color: mapped.color } : {}),
+      });
     }
     return (
       <div class="gf-mob-full" style={gridStyle}>
@@ -500,12 +513,9 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
       yLabels = [...xLabels];
       const heat = new Map<string, number>();
       for (const r of table.rows) {
-        const rawS = r[startIdx];
-        const rawE = r[endIdx];
-        if (rawS == null || rawS === '' || rawE == null || rawE === '') continue;
-        const s = Number(rawS);
-        const e = Number(rawE);
-        if (!Number.isFinite(s) || !Number.isFinite(e)) continue;
+        const s = toFiniteNumber(r[startIdx]);
+        const e = toFiniteNumber(r[endIdx]);
+        if (s === null || e === null) continue;
         const bx = Math.min(9, Math.max(0, Math.floor(s / 10)));
         const by = Math.min(9, Math.max(0, Math.floor(e / 10)));
         const k = `${bx}:${by}`;
@@ -525,17 +535,14 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
       const timeIdx = table.columns.findIndex((c) => c.kind === 'time');
       const valIdx = table.columns.findIndex((c) => c.kind === 'number');
       for (const r of table.rows) {
-        const rawTs = r[timeIdx >= 0 ? timeIdx : 0];
-        if (rawTs == null || rawTs === '') continue;
-        const ts = Number(rawTs);
-        if (!Number.isFinite(ts)) continue;
+        const ts = toFiniteNumber(r[timeIdx >= 0 ? timeIdx : 0]);
+        if (ts === null) continue;
         const d = new Date(ts);
         const key = `${d.getHours()}:${d.getDay()}`;
         let weight = 1;
         if (valIdx >= 0) {
-          const rawV = r[valIdx];
-          const numV = rawV != null && rawV !== '' ? Number(rawV) : NaN;
-          weight = Number.isFinite(numV) ? Math.abs(numV) : 0;
+          const numV = toFiniteNumber(r[valIdx]);
+          weight = numV !== null ? Math.abs(numV) : 0;
         }
         heat.set(key, (heat.get(key) || 0) + weight);
       }
@@ -566,7 +573,7 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
               position: 'top',
               formatter: (p: any) => {
                 const [xi, yi, val] = p.value || [0, 0, 0];
-                return `${xLabels[xi] || xi} → ${yLabels[yi] || yi}: <strong>${val}</strong>`;
+                return `${escHtml(xLabels[xi] ?? xi)} → ${escHtml(yLabels[yi] ?? yi)}: <strong>${escHtml(val)}</strong>`;
               },
             },
             grid: { left: 56, right: 16, top: 18, bottom: 32 },
@@ -634,11 +641,7 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
         ? new Date(v).toLocaleDateString()
         : String(v ?? '');
     });
-    const toOptNum = (v: unknown) => {
-      if (v == null || v === '') return NaN;
-      const n = Number(v);
-      return Number.isFinite(n) ? n : NaN;
-    };
+    const toOptNum = (v: unknown) => toFiniteNumber(v) ?? NaN;
     const seriesData = table.rows.map((r) => [
       toOptNum(r[openIdx]),
       toOptNum(r[closeIdx]),

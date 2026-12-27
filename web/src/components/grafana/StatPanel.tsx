@@ -7,6 +7,7 @@ import {
   resolveFieldConfig,
   resolveGrafanaThresholdColor,
   resolveSemanticThresholdColor,
+  toFiniteNumber,
 } from '../../lib/grafanaTransforms';
 import { t, translateGrafanaLabel, translatePanelDescription } from '../../lib/i18n';
 import { LazyEChart } from '../LazyEChart';
@@ -160,8 +161,9 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
       const semanticThreshold = fc.thresholds
         ? resolveSemanticThresholdColor(rawVal, fc.thresholds, isLight)
         : resolveSemanticThresholdColor(rawVal, panel.field_config, isLight);
+      const numRawVal = toFiniteNumber(rawVal);
       const isNegativeDelta =
-        rawVal != null && Number(rawVal) < 0 && /diff|lost|loss|变化|衰减/i.test(`${label} ${col.name}`);
+        numRawVal !== null && numRawVal < 0 && /diff|lost|loss|变化|衰减/i.test(`${label} ${col.name}`);
       const colColor =
         mapped?.color ||
         semanticThreshold ||
@@ -169,9 +171,9 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
       const sparkPoints: [number, number][] = showArea
         ? table.rows
             .map((r, rIdx) => {
-              const xv = r[timeIdx] != null ? Number(r[timeIdx]) : rIdx;
-              const yv = r[idx] != null ? Number(r[idx]) : NaN;
-              return Number.isFinite(xv) && Number.isFinite(yv) ? ([xv, yv] as [number, number]) : null;
+              const xv = timeIdx >= 0 ? toFiniteNumber(r[timeIdx]) : rIdx;
+              const yv = toFiniteNumber(r[idx]);
+              return xv !== null && yv !== null ? ([xv, yv] as [number, number]) : null;
             })
             .filter((pt): pt is [number, number] => pt !== null)
             .sort((a, b) => a[0] - b[0])
@@ -282,17 +284,19 @@ export function GaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
   const calc = panel.options?.reduceOptions?.calcs?.[0] || 'lastNotNull';
   const reduceFieldsPat: string | undefined = panel.options?.reduceOptions?.fields;
   const colIndices = selectTargetColumns(table.columns, colConfigs, reduceFieldsPat);
+  const isLight = !theme.isDark;
   const valCol = colIndices[0] ?? 0;
   const fc =
-    colConfigs[valCol] || resolveFieldConfig(panel, { name: 'val', kind: 'number' }, vars, dynamicConfig);
+    colConfigs[valCol] ||
+    resolveFieldConfig(panel, { name: 'val', kind: 'number' }, vars, dynamicConfig, ctx.varTexts, isLight);
   const rawVal = table.rows.length > 0 ? reduceColumnValues(table.rows, valCol, calc) : null;
-  const num = rawVal == null ? null : Number(rawVal);
-  const hasVal = num != null && Number.isFinite(num);
+  const num = toFiniteNumber(rawVal);
+  const hasVal = num !== null;
   const min = fc.min ?? 0;
   const max = fc.max ?? 100;
   const color =
-    resolveGrafanaThresholdColor(num, fc.thresholds) ||
-    resolveGrafanaThresholdColor(num, panel.field_config) ||
+    resolveGrafanaThresholdColor(num, fc.thresholds, isLight) ||
+    resolveGrafanaThresholdColor(num, panel.field_config, isLight) ||
     chartPalette[0];
 
   return (
@@ -371,21 +375,22 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
   const calc = panel.options?.reduceOptions?.calcs?.[0] || 'lastNotNull';
   const reduceFieldsPat: string | undefined = panel.options?.reduceOptions?.fields;
   const labelIdx = table.columns.findIndex((c) => c.kind === 'string');
+  const isLight = !ctx.theme.isDark;
   const totalColIdx = table.columns.findIndex((c) => /^(total|usable_new|capacity|max)$/i.test(c.name));
   const fallbackRowMax =
-    totalColIdx >= 0 ? Number(reduceColumnValues(table.rows, totalColIdx, calc) ?? NaN) : NaN;
-  let items: { label: string; val: number; fc: ResolvedFieldConfig }[] = [];
+    totalColIdx >= 0 ? (toFiniteNumber(reduceColumnValues(table.rows, totalColIdx, calc)) ?? NaN) : NaN;
+  let items: { label: string; val: number | null; fc: ResolvedFieldConfig }[] = [];
 
   if (labelIdx >= 0 && table.rows.length >= 1) {
     items = table.rows.slice(0, 30).map((r, idx) => {
-      const valIdx = table.columns.findIndex((c, ci) => c.kind === 'number' && r[ci] != null);
+      const valIdx = table.columns.findIndex((c, ci) => c.kind === 'number' && toFiniteNumber(r[ci]) !== null);
       const safeIdx = valIdx >= 0 ? valIdx : table.columns.findIndex((c) => c.kind === 'number');
       const fc = colConfigs[safeIdx >= 0 ? safeIdx : 0];
       return {
         label: trimTrailingComma(
           interpolateCellName(fc.displayName, r, String(r[labelIdx] ?? `#${idx + 1}`), lang)
         ),
-        val: Number(r[safeIdx >= 0 ? safeIdx : 0] ?? 0),
+        val: toFiniteNumber(r[safeIdx >= 0 ? safeIdx : 0]),
         fc:
           fc.max == null && Number.isFinite(fallbackRowMax) && fallbackRowMax > 0
             ? { ...fc, max: fallbackRowMax }
@@ -399,7 +404,7 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
       const rawVal = reduceColumnValues(table.rows, ci, calc);
       return {
         label: stripTrailingColon(resolveColLabel(fc, table.columns[ci].name, lang)),
-        val: rawVal == null ? 0 : Number(rawVal),
+        val: toFiniteNumber(rawVal),
         fc:
           fc.max == null && Number.isFinite(fallbackRowMax) && fallbackRowMax > 0
             ? { ...fc, max: fallbackRowMax }
@@ -412,22 +417,22 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
     1e-6,
     ...items.map((x) => {
       const candidate = x.fc.max ?? x.val;
-      return Number.isFinite(candidate) ? candidate : 0;
+      return candidate != null && Number.isFinite(candidate) ? candidate : 0;
     })
   );
   const isInlineCompact = items.length === 1 && (panel.grid_pos?.h ?? 6) <= 3;
 
   if (isInlineCompact) {
     const it = items[0];
-    const finiteVal = Number.isFinite(it.val) ? it.val : null;
+    const finiteVal = it.val;
     const barMin = it.fc.min ?? 0;
     const barMax = Math.max(barMin + 1e-6, it.fc.max ?? maxVal);
     const pct =
       finiteVal == null ? 0 : Math.max(0, Math.min(100, ((finiteVal - barMin) / (barMax - barMin)) * 100));
     const barColor =
       it.fc.color ||
-      (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, it.fc.thresholds) : null) ||
-      (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, panel.field_config) : null) ||
+      (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, it.fc.thresholds, isLight) : null) ||
+      (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, panel.field_config, isLight) : null) ||
       chartPalette[0];
     const valText =
       finiteVal == null
@@ -507,7 +512,7 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           <div class="has-text-grey has-text-centered py-4">{t(lang, 'common.no_data')}</div>
         )}
         {items.map((it, idx) => {
-          const finiteVal = Number.isFinite(it.val) ? it.val : null;
+          const finiteVal = it.val;
           const barMin = it.fc.min ?? 0;
           const barMax = Math.max(barMin + 1e-6, it.fc.max ?? maxVal);
           const pct =
@@ -516,8 +521,8 @@ export function BarGaugePanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
               : Math.max(0, Math.min(100, ((finiteVal - barMin) / (barMax - barMin)) * 100));
           const barColor =
             it.fc.color ||
-            (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, it.fc.thresholds) : null) ||
-            (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, panel.field_config) : null) ||
+            (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, it.fc.thresholds, isLight) : null) ||
+            (finiteVal != null ? resolveGrafanaThresholdColor(finiteVal, panel.field_config, isLight) : null) ||
             chartPalette[0];
           return (
             <div key={idx}>

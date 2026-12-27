@@ -1709,6 +1709,33 @@ pub struct MonthlyReport {
     pub records: MonthlyRecords,
 }
 
+pub fn normalize_charge_split(split_rows: Vec<MonthlySplitBucket>) -> Vec<MonthlySplitBucket> {
+    let mut split_map: HashMap<String, MonthlySplitBucket> = split_rows
+        .into_iter()
+        .map(|b| {
+            (
+                b.kind.clone(),
+                MonthlySplitBucket {
+                    kind: b.kind,
+                    count: b.count,
+                    energy_kwh: round2(b.energy_kwh),
+                    cost: round2(b.cost),
+                },
+            )
+        })
+        .collect();
+    let mut split = Vec::with_capacity(3);
+    for kind in ["home", "supercharger", "other"] {
+        split.push(split_map.remove(kind).unwrap_or(MonthlySplitBucket {
+            kind: kind.to_owned(),
+            count: 0,
+            energy_kwh: 0.0,
+            cost: 0.0,
+        }));
+    }
+    split
+}
+
 fn parse_year_month(month: &str) -> Result<NaiveDate> {
     let parts: Vec<&str> = month.split('-').collect();
     if parts.len() != 2 {
@@ -2044,29 +2071,7 @@ pub async fn get_monthly_report_ext(
         Some(prev_overview)
     };
 
-    let mut split_map: HashMap<String, MonthlySplitBucket> = split_rows
-        .into_iter()
-        .map(|b| {
-            (
-                b.kind.clone(),
-                MonthlySplitBucket {
-                    kind: b.kind,
-                    count: b.count,
-                    energy_kwh: round2(b.energy_kwh),
-                    cost: round2(b.cost),
-                },
-            )
-        })
-        .collect();
-    let mut split = Vec::with_capacity(3);
-    for kind in ["home", "supercharger", "other"] {
-        split.push(split_map.remove(kind).unwrap_or(MonthlySplitBucket {
-            kind: kind.to_owned(),
-            count: 0,
-            energy_kwh: 0.0,
-            cost: 0.0,
-        }));
-    }
+    let split = normalize_charge_split(split_rows);
 
     let daily_dist_map: HashMap<String, f64> = daily_drives.into_iter().collect();
     let daily_chg_map: HashMap<String, f64> = daily_charges.into_iter().collect();
@@ -2553,10 +2558,10 @@ pub async fn get_home_summary_ext(
                 COALESCE(sum(public.convert_km(d.distance::numeric, $4::unit_of_length::text))::float8, 0.0) AS total_distance,
                 COALESCE(sum(d.duration_min)::bigint, 0) AS total_duration_min,
                 COALESCE(sum(
-                    (CASE $5::preferred_range
+                    GREATEST(CASE $5::preferred_range
                         WHEN 'ideal' THEN d.start_ideal_range_km - d.end_ideal_range_km
                         WHEN 'rated' THEN d.start_rated_range_km - d.end_rated_range_km
-                     END) * COALESCE(c.efficiency, 0.15)
+                     END, 0) * COALESCE(c.efficiency, 0.15)
                 )::float8, 0.0) AS total_consumption_kwh
              FROM public.drives d
              JOIN public.cars c ON c.id = d.car_id
@@ -2597,10 +2602,10 @@ pub async fn get_home_summary_ext(
                 d.duration_min,
                 COALESCE(public.convert_km(d.distance::numeric, $4::unit_of_length::text)::float8, 0.0) AS distance,
                 COALESCE(d.distance::float8, 0.0) AS distance_km,
-                ((CASE $5::preferred_range
+                (GREATEST(CASE $5::preferred_range
                     WHEN 'ideal' THEN d.start_ideal_range_km - d.end_ideal_range_km
                     WHEN 'rated' THEN d.start_rated_range_km - d.end_rated_range_km
-                  END) * COALESCE(c.efficiency, 0.15))::float8 AS consumption_kwh,
+                  END, 0) * COALESCE(c.efficiency, 0.15))::float8 AS consumption_kwh,
                 COALESCE(sg.name, CONCAT_WS(', ', COALESCE(sa.name, nullif(CONCAT_WS(' ', sa.road, sa.house_number), '')), COALESCE(sa.city, sa.neighbourhood))) AS start_address,
                 COALESCE(eg.name, CONCAT_WS(', ', COALESCE(ea.name, nullif(CONCAT_WS(' ', ea.road, ea.house_number), '')), COALESCE(ea.city, ea.neighbourhood))) AS end_address
              FROM public.drives d

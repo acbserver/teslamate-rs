@@ -10,13 +10,14 @@ COMPOSE_FILE=""
 URL=""
 NO_DB=0
 TMP_CURL_CFG=""
+TMP_PGPASS=""
 
 PASS_CNT=0
 WARN_CNT=0
 FAIL_CNT=0
 
 cleanup() {
-  rm -f "${TMP_CURL_CFG:-}"
+  rm -f "${TMP_CURL_CFG:-}" "${TMP_PGPASS:-}"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -481,20 +482,24 @@ run_diag_psql() {
     (cd "$COMPOSE_ABS" && docker compose -f "$COMPOSE_BASE" exec -T database psql -v ON_ERROR_STOP=1 -U "$DB_Q_USER" -d "$DB_Q_NAME" -tAc "$sql" 2>/dev/null)
   elif [ -n "$ENV_DATABASE_URL" ]; then
     if command -v python3 >/dev/null 2>&1; then
-      _pgpass=$(mktemp)
-      chmod 600 "$_pgpass"
-      _safe_uri=$(PG_DIAG_URI="$ENV_DATABASE_URL" PGPASS_OUT="$_pgpass" python3 - <<'PY'
+      TMP_PGPASS=$(mktemp)
+      chmod 600 "$TMP_PGPASS"
+      _safe_uri=$(PG_DIAG_URI="$ENV_DATABASE_URL" PGPASS_OUT="$TMP_PGPASS" python3 - <<'PY'
 import os, urllib.parse
+def esc_pgpass(val: str) -> str:
+    return val.replace("\\", "\\\\").replace(":", "\\:")
 u = urllib.parse.urlsplit(os.environ["PG_DIAG_URI"])
 if u.password is not None:
-    host = u.hostname or "*"
+    host = esc_pgpass(u.hostname) if u.hostname else "*"
     port = str(u.port) if u.port else "*"
-    db = u.path.lstrip("/") or "*"
-    user = urllib.parse.unquote(u.username or "*")
-    pw = urllib.parse.unquote(u.password).replace("\\", "\\\\").replace(":", "\\:")
+    raw_db = urllib.parse.unquote(u.path.lstrip("/"))
+    db = esc_pgpass(raw_db) if raw_db else "*"
+    raw_user = urllib.parse.unquote(u.username) if u.username else ""
+    user = esc_pgpass(raw_user) if raw_user else "*"
+    pw = esc_pgpass(urllib.parse.unquote(u.password))
     with open(os.environ["PGPASS_OUT"], "w") as f:
         f.write(f"{host}:{port}:{db}:{user}:{pw}\n")
-    netloc = f"{urllib.parse.quote(user, safe='')}@" if u.username else ""
+    netloc = f"{urllib.parse.quote(raw_user, safe='')}@" if u.username else ""
     if u.hostname:
         h_fmt = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
         netloc += h_fmt + (f":{u.port}" if u.port else "")
@@ -503,13 +508,14 @@ else:
     print(os.environ["PG_DIAG_URI"])
 PY
 )
-      if [ -s "$_pgpass" ]; then
-        PGPASSFILE="$_pgpass" "$PSQL_BIN" -v ON_ERROR_STOP=1 "$_safe_uri" -tAc "$sql" 2>/dev/null
+      _rc=0
+      if [ -s "$TMP_PGPASS" ]; then
+        PGPASSFILE="$TMP_PGPASS" "$PSQL_BIN" -v ON_ERROR_STOP=1 "$_safe_uri" -tAc "$sql" 2>/dev/null || _rc=$?
       else
-        "$PSQL_BIN" -v ON_ERROR_STOP=1 "$_safe_uri" -tAc "$sql" 2>/dev/null
+        "$PSQL_BIN" -v ON_ERROR_STOP=1 "$_safe_uri" -tAc "$sql" 2>/dev/null || _rc=$?
       fi
-      _rc=$?
-      rm -f "$_pgpass"
+      rm -f "$TMP_PGPASS"
+      TMP_PGPASS=""
       return $_rc
     fi
     "$PSQL_BIN" -v ON_ERROR_STOP=1 "$ENV_DATABASE_URL" -tAc "$sql" 2>/dev/null

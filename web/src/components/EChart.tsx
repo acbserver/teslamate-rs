@@ -133,16 +133,7 @@ export function EChart({ option, height = 240, onHoverTimeMs, onResizeWidth }: P
     lastSizeRef.current = { w: initW, h: initH };
     if (initW > 0) resizeWidthCbRef.current?.(initW);
 
-    chart.on('updateAxisPointer', (ev: any) => {
-      if (!hoverRef.current) return;
-      const val = ev?.axesInfo?.[0]?.value;
-      if (typeof val === 'number' && val > 1_000_000_000_000) {
-        hoverRef.current(val);
-      }
-    });
-    chart.on('globalout', () => {
-      hoverRef.current?.(null);
-    });
+    bindChartEvents(chart);
 
     const ro = new ResizeObserver(() => {
       scheduleResize();
@@ -161,6 +152,19 @@ export function EChart({ option, height = 240, onHoverTimeMs, onResizeWidth }: P
       lastSizeRef.current = { w: 0, h: 0 };
     };
   }, []);
+
+  const bindChartEvents = (target: echarts.ECharts) => {
+    target.on('updateAxisPointer', (ev: any) => {
+      if (!hoverRef.current) return;
+      const val = ev?.axesInfo?.[0]?.value;
+      if (typeof val === 'number' && val > 1_000_000_000_000) {
+        hoverRef.current(val);
+      }
+    });
+    target.on('globalout', () => {
+      hoverRef.current?.(null);
+    });
+  };
 
   useEffect(() => {
     const chart = chartRef.current;
@@ -185,16 +189,7 @@ export function EChart({ option, height = 240, onHoverTimeMs, onResizeWidth }: P
           w: Math.round(el.clientWidth),
           h: Math.round(el.clientHeight),
         };
-        rebuilt.on('updateAxisPointer', (ev: any) => {
-          if (!hoverRef.current) return;
-          const val = ev?.axesInfo?.[0]?.value;
-          if (typeof val === 'number' && val > 1_000_000_000_000) {
-            hoverRef.current(val);
-          }
-        });
-        rebuilt.on('globalout', () => {
-          hoverRef.current?.(null);
-        });
+        bindChartEvents(rebuilt);
         rebuilt.setOption(nextOpt, { notMerge: true, lazyUpdate: true });
         prevTopologyRef.current = nextSig;
       } catch (retryErr) {

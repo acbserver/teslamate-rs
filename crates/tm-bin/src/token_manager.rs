@@ -71,6 +71,50 @@ pub fn should_rotate_token(
     }
 }
 
+fn write_encrypted_journal_file(path: &Path, enc: &[u8]) -> Result<PathBuf, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    static JOURNAL_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = JOURNAL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(".rotated_token.enc");
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = f.write_all(enc).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    if let Err(e) = fs::write(&tmp, enc) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir_f) = fs::File::open(parent)
+    {
+        let _ = dir_f.sync_all();
+    }
+    Ok(path.to_path_buf())
+}
+
 impl AppState {
     fn emergency_journal_dir(&self) -> Option<&Path> {
         self.config
@@ -94,34 +138,9 @@ impl AppState {
             .ok_or_else(|| "neither BACKUP_DIR nor IMPORT_DIR configured for emergency journal".to_owned())?;
         let json = serde_json::to_string(entry).map_err(|e| e.to_string())?;
         let enc = vault.encrypt(&json).map_err(|e| e.to_string())?;
-        tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let tmp = path.with_extension("enc.tmp");
-            #[cfg(unix)]
-            {
-                use std::io::Write;
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut f = fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&tmp)
-                    .map_err(|e| e.to_string())?;
-                f.write_all(&enc).map_err(|e| e.to_string())?;
-                f.sync_all().map_err(|e| e.to_string())?;
-            }
-            #[cfg(not(unix))]
-            {
-                fs::write(&tmp, &enc).map_err(|e| e.to_string())?;
-            }
-            fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-            Ok(path)
-        })
-        .await
-        .map_err(|e| format!("emergency journal task join error: {e}"))?
+        tokio::task::spawn_blocking(move || write_encrypted_journal_file(&path, &enc))
+            .await
+            .map_err(|e| format!("emergency journal task join error: {e}"))?
     }
 
     pub(crate) fn remove_emergency_journal(&self, account_id: i32) {
@@ -552,5 +571,19 @@ mod tests {
         assert_eq!(decoded.region, "cn");
         assert_eq!(decoded.access, "acc_secret_token");
         assert_eq!(decoded.refresh, "ref_secret_token");
+
+        let dir = std::env::temp_dir().join(format!("tm_tok_journal_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let jpath = dir.join(".rotated_token_acct_7.enc");
+        let written = write_encrypted_journal_file(&jpath, &ct).unwrap();
+        assert_eq!(written, jpath);
+        assert_eq!(fs::read(&jpath).unwrap(), ct);
+        let leftover_tmps = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftover_tmps, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

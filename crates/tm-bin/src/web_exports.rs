@@ -15,7 +15,7 @@ use tm_db::analytics::{fetch_drive_gpx_page, get_drive_gpx_meta, list_charges};
 use crate::actor::AppState;
 use crate::web::{
     ChargesQuery, DrivesQuery, db_err, fetch_drives_rows, filter_charge_rows,
-    parse_list_bounds_with_default,
+    parse_list_bounds,
 };
 
 fn is_csv_formula_trigger(s: &str) -> bool {
@@ -54,14 +54,8 @@ fn fmt_opt_f64(v: Option<f64>, decimals: usize) -> String {
 
 pub(crate) async fn drives_export_csv(
     State(state): State<Arc<AppState>>,
-    Query(mut q): Query<DrivesQuery>,
+    Query(q): Query<DrivesQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    if q.from.as_deref().is_none_or(|s| s.trim().is_empty())
-        && q.to.as_deref().is_none_or(|s| s.trim().is_empty())
-        && q.range.as_deref().is_none_or(|s| s.trim().is_empty())
-    {
-        q.range = Some("90d".to_owned());
-    }
     let rows = Arc::new(fetch_drives_rows(&state, q).await?);
     const CHUNK_ROWS: usize = 64;
     let body_stream = stream::unfold((rows, 0usize, false), |(rows, idx, sent_hdr)| async move {
@@ -122,8 +116,7 @@ pub(crate) async fn charges_export_csv(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ChargesQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let (from, to) =
-        parse_list_bounds_with_default(q.from.as_deref(), q.to.as_deref(), q.range.as_deref(), "90d");
+    let (from, to) = parse_list_bounds(q.from.as_deref(), q.to.as_deref(), q.range.as_deref());
     let rows = Arc::new(filter_charge_rows(
         list_charges(&state.analytics_pool, q.car_id, from, to)
             .await

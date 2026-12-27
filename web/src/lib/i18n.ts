@@ -470,6 +470,14 @@ const ZH_UI: Record<string, string> = {
   'feat.year_review': '年度出行回顾',
   'feat.places_custom': '常去地点置顶 / 隐藏 / 别名合并',
   'feat.share_cards': '竖版 PNG 战报分享卡',
+  'set.car_saved': '车辆设置已保存。',
+  'cloud.cfg_saved': '云盘备份配置已加密保存。',
+  'gf.synced_msg': '已从 GitHub 同步 {n} 套官方 Grafana JSON 仪表盘。',
+  'gf.imported_msg': '已导入自定义 Grafana 仪表盘「{title}」({uid})。',
+  'map.gcj_title': '高德火星坐标系 (GCJ-02)',
+  'map.osm_title': 'WGS-84 原始坐标 (OSM)',
+  'map.fullscreen': '全屏查看',
+  'map.exit_fullscreen': '退出全屏',
 };
 
 const EN_UI: Record<string, string> = {
@@ -928,7 +936,19 @@ const EN_UI: Record<string, string> = {
   'feat.year_review': 'Year in Review',
   'feat.places_custom': 'Frequent Places Pin / Hide / Merge',
   'feat.share_cards': 'Portrait PNG Share Cards',
+  'set.car_saved': 'Vehicle settings updated.',
+  'cloud.cfg_saved': 'Cloud backup configuration encrypted & saved.',
+  'gf.synced_msg': 'Synced {n} official Grafana JSON dashboards from GitHub.',
+  'gf.imported_msg': 'Imported custom Grafana dashboard "{title}" ({uid}).',
+  'map.gcj_title': 'AutoNavi Offset (GCJ-02)',
+  'map.osm_title': 'WGS-84 Raw Coordinates (OSM)',
+  'map.fullscreen': 'Fullscreen',
+  'map.exit_fullscreen': 'Exit Fullscreen',
 };
+
+export function getUiDictionaries(): { zh: Record<string, string>; en: Record<string, string> } {
+  return { zh: ZH_UI, en: EN_UI };
+}
 
 export function t(lang: Lang, key: string, params?: Record<string, string | number>): string {
   const dict = lang === 'zh' ? ZH_UI : EN_UI;

@@ -91,6 +91,32 @@ export function mergeRowTables(frames: ColumnarDataFrame[]): TableRowFrame {
   return { columns: cols, rows };
 }
 
+export function toFiniteNumber(v: unknown): number | null {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  if (typeof v === 'string') {
+    const trimmed = v.trim();
+    if (!trimmed) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function createJoinKeyNormalizer(): (v: any) => string {
+  let nullSeq = 0;
+  return (v: any): string => {
+    if (v === null || v === undefined) return `\u0000null_${nullSeq++}`;
+    if (typeof v === 'number') return Number.isFinite(v) ? `n:${v}` : `s:${String(v)}`;
+    const s = String(v);
+    const trimmed = s.trim();
+    if (trimmed !== '' && /^[-+]?\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n)) return `n:${n}`;
+    }
+    return `s:${s}`;
+  };
+}
+
 export function compareGrafanaCellValues(va: any, vb: any): number {
   if (va == null && vb == null) return 0;
   if (va == null) return 1;
@@ -101,11 +127,9 @@ export function compareGrafanaCellValues(va: any, vb: any): number {
     if (Number.isNaN(vb)) return -1;
     return va - vb;
   }
-  const sa = typeof va === 'string' ? va.trim() : '';
-  const sb = typeof vb === 'string' ? vb.trim() : '';
-  const na = typeof va === 'number' ? va : sa !== '' ? Number(sa) : NaN;
-  const nb = typeof vb === 'number' ? vb : sb !== '' ? Number(sb) : NaN;
-  if (Number.isFinite(na) && Number.isFinite(nb)) {
+  const na = toFiniteNumber(va);
+  const nb = toFiniteNumber(vb);
+  if (na !== null && nb !== null) {
     return na - nb;
   }
   return String(va).localeCompare(String(vb), undefined, { numeric: true });
@@ -140,17 +164,7 @@ export function joinFramesByField(frames: ColumnarDataFrame[], byField?: string)
     framePlans.push({ f, kIdx, dstIdxForCol });
   }
 
-  let nullSeq = 0;
-  const makeJoinKey = (v: any): string => {
-    if (v === null || v === undefined) return `\u0000null_${nullSeq++}`;
-    if (typeof v === 'number') return `n:${v}`;
-    const s = String(v);
-    if (s !== '' && /^[-+]?\d+(?:\.\d+)?$/.test(s)) {
-      const n = Number(s);
-      if (Number.isFinite(n)) return `n:${n}`;
-    }
-    return `s:${s}`;
-  };
+  const makeJoinKey = createJoinKeyNormalizer();
 
   const totalWidth = cols.length;
   const byKey = new Map<string, any[]>();
@@ -221,7 +235,9 @@ function compileGrafanaPattern(pat?: string): RegExp | null {
 }
 
 export function reduceValuesList(vals: any[], calc: string): any {
-  const clean = vals.filter((v) => v !== null && v !== undefined && v !== '');
+  const clean = vals.filter(
+    (v) => v !== null && v !== undefined && !(typeof v === 'string' && v.trim() === '')
+  );
   if (!clean.length) return null;
   switch (calc) {
     case 'firstNotNull':
@@ -240,8 +256,8 @@ export function reduceValuesList(vals: any[], calc: string): any {
       let total = 0;
       let any = false;
       for (const v of clean) {
-        const n = Number(v);
-        if (!Number.isNaN(n)) {
+        const n = toFiniteNumber(v);
+        if (n !== null) {
           total += n;
           any = true;
         }
@@ -252,8 +268,8 @@ export function reduceValuesList(vals: any[], calc: string): any {
       let total = 0;
       let cnt = 0;
       for (const v of clean) {
-        const n = Number(v);
-        if (!Number.isNaN(n)) {
+        const n = toFiniteNumber(v);
+        if (n !== null) {
           total += n;
           cnt++;
         }
@@ -265,10 +281,14 @@ export function reduceValuesList(vals: any[], calc: string): any {
       for (const v of clean) {
         if (best == null) {
           best = v;
-        } else if (typeof v === 'number' && typeof best === 'number') {
-          if (v < best) best = v;
-        } else if (Number(v) < Number(best)) {
-          best = v;
+        } else {
+          const vn = toFiniteNumber(v);
+          const bn = toFiniteNumber(best);
+          if (vn !== null && bn !== null) {
+            if (vn < bn) best = v;
+          } else if (compareGrafanaCellValues(v, best) < 0) {
+            best = v;
+          }
         }
       }
       return best;
@@ -278,10 +298,14 @@ export function reduceValuesList(vals: any[], calc: string): any {
       for (const v of clean) {
         if (best == null) {
           best = v;
-        } else if (typeof v === 'number' && typeof best === 'number') {
-          if (v > best) best = v;
-        } else if (Number(v) > Number(best)) {
-          best = v;
+        } else {
+          const vn = toFiniteNumber(v);
+          const bn = toFiniteNumber(best);
+          if (vn !== null && bn !== null) {
+            if (vn > bn) best = v;
+          } else if (compareGrafanaCellValues(v, best) > 0) {
+            best = v;
+          }
         }
       }
       return best;
@@ -319,8 +343,8 @@ function extractDynamicConfig(
       const fIdx = srcFrame.columns.findIndex((c) => c.name === m.fieldName);
       if (fIdx < 0) continue;
       const rawVal = srcFrame.cols[fIdx]?.[0];
-      const numVal = rawVal == null ? null : Number(rawVal);
-      if (numVal == null || Number.isNaN(numVal)) continue;
+      const numVal = toFiniteNumber(rawVal);
+      if (numVal === null) continue;
       if (m.handlerKey === 'min') {
         dynamicConfig.min = numVal;
       } else if (m.handlerKey === 'max') {
@@ -408,11 +432,11 @@ export function applyGrafanaTransformations(
         const keyField = opt.byField || table.columns[0]?.name;
         const kIdx = keyField ? table.columns.findIndex((c) => c.name === keyField) : -1;
         if (kIdx >= 0) {
-          let nullSeq = 0;
+          const makeJoinKey = createJoinKeyNormalizer();
           const byK = new Map<string, any[]>();
           for (const r of table.rows) {
             const rawK = r[kIdx];
-            const k = rawK == null ? `\u0000null_${nullSeq++}` : `${typeof rawK}:${String(rawK)}`;
+            const k = makeJoinKey(rawK);
             let target = byK.get(k);
             if (!target) {
               target = [...r];
@@ -885,10 +909,10 @@ export function applyValueMappings(
         return resolveResult(hit, String(val));
       }
     } else if (m.type === 'range' && m.options && val != null && val !== '') {
-      const num = typeof val === 'number' ? val : Number(val);
-      if (!Number.isNaN(num)) {
-        const from = m.options.from != null ? Number(m.options.from) : -Infinity;
-        const to = m.options.to != null ? Number(m.options.to) : Infinity;
+      const num = toFiniteNumber(val);
+      if (num !== null) {
+        const from = m.options.from != null ? (toFiniteNumber(m.options.from) ?? -Infinity) : -Infinity;
+        const to = m.options.to != null ? (toFiniteNumber(m.options.to) ?? Infinity) : Infinity;
         if (num >= from && num <= to) {
           return resolveResult(m.options.result, String(val));
         }
@@ -1108,14 +1132,15 @@ export function resolveSemanticThresholdColor(
   fieldConfigOrObj: any,
   isLight?: boolean
 ): string | undefined {
-  const num = Number(val);
-  if (val == null || Number.isNaN(num)) return undefined;
+  const num = toFiniteNumber(val);
+  if (num === null) return undefined;
   const rawSteps = fieldConfigOrObj?.steps || fieldConfigOrObj?.defaults?.thresholds?.steps;
   if (!Array.isArray(rawSteps) || rawSteps.length <= 1) return undefined;
   const steps = normalizeThresholdSteps(rawSteps);
   let matchedRawColor: string | undefined;
   for (const st of steps) {
-    if (st?.value == null || num >= Number(st.value)) {
+    const stVal = st?.value == null ? null : toFiniteNumber(st.value);
+    if (stVal === null || num >= stVal) {
       matchedRawColor = st?.color;
     }
   }
@@ -1130,14 +1155,15 @@ export function resolveGrafanaThresholdColor(
   fieldConfigOrObj: any,
   isLight?: boolean
 ): string | undefined {
-  const num = Number(val);
-  if (val == null || Number.isNaN(num)) return undefined;
+  const num = toFiniteNumber(val);
+  if (num === null) return undefined;
   const rawSteps = fieldConfigOrObj?.steps || fieldConfigOrObj?.defaults?.thresholds?.steps;
   if (!Array.isArray(rawSteps) || rawSteps.length === 0) return undefined;
   const steps = normalizeThresholdSteps(rawSteps);
   let picked: string | undefined;
   for (const st of steps) {
-    if (st?.value == null || num >= Number(st.value)) {
+    const stVal = st?.value == null ? null : toFiniteNumber(st.value);
+    if (stVal === null || num >= stVal) {
       picked = mapGrafanaColorName(st?.color, isLight);
     }
   }

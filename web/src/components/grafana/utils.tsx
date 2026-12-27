@@ -117,9 +117,11 @@ export function replaceTitleVars(
   vars: Record<string, string>,
   varTexts: Record<string, string> = {}
 ): string {
-  return title.replace(/\$\{?([a-zA-Z0-9_]+)(?::([^}]+))?\}?/g, (full, k, fmt) =>
-    fmt === 'text' ? (varTexts[k] ?? vars[k] ?? full) : (vars[k] ?? full)
-  );
+  return title
+    .replace(/\$\{([a-zA-Z0-9_]+)(?::([^}]+))?\}/g, (full, k, fmt) =>
+      fmt === 'text' ? (varTexts[k] ?? vars[k] ?? full) : (vars[k] ?? full)
+    )
+    .replace(/\$([a-zA-Z0-9_]+)/g, (full, k) => vars[k] ?? full);
 }
 
 export function interpolateRdYlGr(ratio: number, isDark = false): string {
@@ -318,7 +320,8 @@ export function selectTargetColumns(
   if (reduceFieldsPat && reduceFieldsPat !== '' && reduceFieldsPat !== '/.*/') {
     const m = /^\/(.*)\/([a-z]*)$/i.exec(reduceFieldsPat);
     try {
-      const re = m ? new RegExp(m[1], m[2]) : new RegExp(reduceFieldsPat);
+      const safeFlags = m ? m[2].replace(/[gy]/gi, '') : '';
+      const re = m ? new RegExp(m[1], safeFlags) : new RegExp(reduceFieldsPat);
       const matched = visible.filter(({ c }) => re.test(c.name));
       if (matched.length > 0) return matched.map((x) => x.idx);
     } catch {

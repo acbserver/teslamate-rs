@@ -1,12 +1,17 @@
 //! Weather lookup, device tokens, pairing codes, and Web Push HTTP handlers
 //! extracted from `web.rs`.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Json;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::Utc;
+use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
+use ring::rand::SystemRandom;
 use serde::Deserialize;
 use tm_db::extensions::{
     create_device_token, create_pairing_code, delete_pairing_code, delete_push_sub,
@@ -45,8 +50,12 @@ pub(crate) async fn weather_lookup(
 pub(crate) async fn device_tokens_list(
     State(state): State<Arc<AppState>>,
 ) -> ApiRes<serde_json::Value> {
-    let tokens = list_device_tokens(&state.pool).await.map_err(db_err)?;
-    let pairing_codes = list_pairing_codes(&state.pool).await.map_err(db_err)?;
+    let tokens = list_device_tokens(&state.analytics_pool)
+        .await
+        .map_err(db_err)?;
+    let pairing_codes = list_pairing_codes(&state.analytics_pool)
+        .await
+        .map_err(db_err)?;
     Ok(Json(serde_json::json!({
         "tokens": tokens,
         "pairing_codes": pairing_codes,
@@ -157,19 +166,13 @@ pub(crate) struct RedeemPairingBody {
     code: String,
 }
 
-pub(crate) async fn pairing_redeem(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(body): Json<RedeemPairingBody>,
-) -> ApiRes<serde_json::Value> {
-    if !state.feature_prefs.read().await.device_tokens_enabled {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "Device pairing is disabled".to_owned(),
-        ));
-    }
-    let client_key = if state.config.trust_proxy_headers {
-        headers
+pub(crate) fn extract_pairing_client_key(
+    headers: &HeaderMap,
+    trust_proxy: bool,
+    peer_addr: Option<SocketAddr>,
+) -> String {
+    if trust_proxy
+        && let Some(ip) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
@@ -184,16 +187,40 @@ pub(crate) async fn pairing_redeem(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or("direct")
-    } else {
-        "direct"
-    };
-    if !state.pair_limiter.lock().await.allow_for_client(client_key) {
+    {
+        return ip.to_owned();
+    }
+    peer_addr
+        .map(|sa| sa.ip().to_string())
+        .unwrap_or_else(|| "direct".to_owned())
+}
+
+pub(crate) async fn pairing_redeem(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+) -> ApiRes<serde_json::Value> {
+    if !state.feature_prefs.read().await.device_tokens_enabled {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Device pairing is disabled".to_owned(),
+        ));
+    }
+    let trust_proxy =
+        state.config.trust_proxy_headers || state.config.http_unix_socket().is_some();
+    let peer_addr = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0);
+    let client_key = extract_pairing_client_key(req.headers(), trust_proxy, peer_addr);
+    if !state.pair_limiter.lock().await.allow_for_client(&client_key) {
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             "Too many pairing attempts".to_owned(),
         ));
     }
+    let Json(body) = Json::<RedeemPairingBody>::from_request(req, &state)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.body_text()))?;
     let norm = crate::device_auth::normalize_pairing_code(&body.code);
     if norm.len() != 8 {
         return Err((
@@ -224,7 +251,7 @@ pub(crate) async fn push_config_get(
     let pub_key = crate::web_push::ensure_vapid_public_key(&state)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let subs = list_push_subs(&state.pool).await.map_err(db_err)?;
+    let subs = list_push_subs(&state.analytics_pool).await.map_err(db_err)?;
     let safe_subs: Vec<serde_json::Value> = subs
         .into_iter()
         .map(|s| {
@@ -260,17 +287,63 @@ pub(crate) struct PushSubscribeBody {
     car_id: Option<i16>,
 }
 
+fn decode_flexible_b64(raw: &str, field_name: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim().trim_end_matches('=');
+    if trimmed.is_empty() {
+        return Err(format!("missing {field_name}"));
+    }
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            other => other,
+        })
+        .collect();
+    URL_SAFE_NO_PAD
+        .decode(normalized.as_bytes())
+        .map_err(|_| format!("invalid base64 encoding for {field_name}"))
+}
+
+pub(crate) fn normalize_and_validate_push_keys(
+    raw_p256dh: &str,
+    raw_auth: &str,
+) -> Result<(String, String), String> {
+    let p256dh_bytes = decode_flexible_b64(raw_p256dh, "p256dh")?;
+    if p256dh_bytes.len() != 65 || p256dh_bytes[0] != 0x04 {
+        return Err("p256dh must be a 65-byte uncompressed P-256 public key".to_owned());
+    }
+    let rng = SystemRandom::new();
+    let probe_priv = EphemeralPrivateKey::generate(&ECDH_P256, &rng)
+        .map_err(|_| "failed to initialize ECDH validator".to_owned())?;
+    let peer_pub = UnparsedPublicKey::new(&ECDH_P256, &p256dh_bytes);
+    agree_ephemeral(probe_priv, &peer_pub, |_| ())
+        .map_err(|_| "p256dh is not a valid P-256 curve point".to_owned())?;
+
+    let auth_bytes = decode_flexible_b64(raw_auth, "auth")?;
+    if auth_bytes.len() != 16 {
+        return Err("auth secret must decode to 16 bytes".to_owned());
+    }
+
+    Ok((
+        URL_SAFE_NO_PAD.encode(&p256dh_bytes),
+        URL_SAFE_NO_PAD.encode(&auth_bytes),
+    ))
+}
+
 pub(crate) async fn push_subscribe(
     State(state): State<Arc<AppState>>,
     Json(body): Json<PushSubscribeBody>,
 ) -> ApiRes<serde_json::Value> {
     crate::web_push::validate_push_endpoint(&body.endpoint)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let (p256dh_norm, auth_norm) = normalize_and_validate_push_keys(&body.p256dh, &body.auth)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let row = upsert_push_sub(
         &state.pool,
-        &body.endpoint,
-        &body.p256dh,
-        &body.auth,
+        body.endpoint.trim(),
+        &p256dh_norm,
+        &auth_norm,
         &body.label,
         body.car_id,
     )
@@ -298,4 +371,65 @@ pub(crate) async fn push_send_test(
     };
     let results = crate::web_push::send_push_to_all(&state, None, &payload, true).await;
     Ok(Json(serde_json::json!({ "results": results })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use ring::rand::SecureRandom;
+
+    #[test]
+    fn extract_pairing_client_key_prioritizes_trusted_proxy_then_connect_info() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "198.51.100.9, 203.0.113.42".parse().unwrap());
+        let peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+
+        // Untrusted proxy ignores spoofed X-Forwarded-For and uses TCP peer IP
+        assert_eq!(
+            extract_pairing_client_key(&headers, false, Some(peer)),
+            "127.0.0.1"
+        );
+        // Untrusted proxy without TCP peer (should only happen in unit tests) falls back to direct
+        assert_eq!(extract_pairing_client_key(&headers, false, None), "direct");
+        // Trusted proxy (or Unix socket mode) uses rightmost X-Forwarded-For
+        assert_eq!(
+            extract_pairing_client_key(&headers, true, Some(peer)),
+            "203.0.113.42"
+        );
+        headers.insert("x-real-ip", "192.0.2.77".parse().unwrap());
+        assert_eq!(
+            extract_pairing_client_key(&headers, true, Some(peer)),
+            "192.0.2.77"
+        );
+    }
+
+    #[test]
+    fn normalize_and_validate_push_keys_accepts_padded_std_b64_and_rejects_bad_points() {
+        let rng = SystemRandom::new();
+        let priv_key = EphemeralPrivateKey::generate(&ECDH_P256, &rng).unwrap();
+        let pub_key = priv_key.compute_public_key().unwrap();
+        let mut auth = [0u8; 16];
+        rng.fill(&mut auth).unwrap();
+
+        // Standard base64 with '+'/'/' and '=' padding is canonicalized to URL_SAFE_NO_PAD
+        let p256dh_std = STANDARD.encode(pub_key.as_ref());
+        let auth_std = STANDARD.encode(auth);
+        let (p_norm, a_norm) =
+            normalize_and_validate_push_keys(&p256dh_std, &auth_std).expect("valid keys");
+        assert!(!p_norm.contains('=') && !p_norm.contains('+') && !p_norm.contains('/'));
+        assert!(!a_norm.contains('=') && !a_norm.contains('+') && !a_norm.contains('/'));
+        assert_eq!(URL_SAFE_NO_PAD.decode(&p_norm).unwrap(), pub_key.as_ref());
+        assert_eq!(URL_SAFE_NO_PAD.decode(&a_norm).unwrap(), auth);
+
+        // Off-curve 65-byte point starting with 0x04 must be rejected
+        let mut off_curve = [0u8; 65];
+        off_curve[0] = 0x04;
+        let bad_p256dh = URL_SAFE_NO_PAD.encode(off_curve);
+        assert!(normalize_and_validate_push_keys(&bad_p256dh, &a_norm).is_err());
+
+        // Wrong auth secret length must be rejected
+        let short_auth = URL_SAFE_NO_PAD.encode([1u8; 12]);
+        assert!(normalize_and_validate_push_keys(&p_norm, &short_auth).is_err());
+    }
 }

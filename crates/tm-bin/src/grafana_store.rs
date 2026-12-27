@@ -454,7 +454,9 @@ impl GrafanaStore {
         let now = Instant::now();
         {
             let ncache = self.norm_cache.read().await;
-            if let Some(hit) = ncache.get(uid) {
+            if let Some(hit) = ncache.get(uid)
+                && hit.idle_duration(now) < NORM_TTL
+            {
                 hit.touch(now);
                 return Ok(Arc::clone(&hit.norm));
             }
@@ -478,7 +480,9 @@ impl GrafanaStore {
         if let Some(mut rx) = waiter {
             let _ = tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|done| *done)).await;
             let now2 = Instant::now();
-            if let Some(hit) = self.norm_cache.read().await.get(uid) {
+            if let Some(hit) = self.norm_cache.read().await.get(uid)
+                && hit.idle_duration(now2) < NORM_TTL
+            {
                 hit.touch(now2);
                 return Ok(Arc::clone(&hit.norm));
             }
@@ -1109,5 +1113,25 @@ mod tests {
         assert!(cache.get(&k_home).await.is_some(), "Home cache must survive charge update");
         assert!(cache.get(&k_charges).await.is_none());
         assert!(cache.get(&k_overview).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn load_norm_reloads_entry_once_idle_duration_exceeds_ttl() {
+        let store = GrafanaStore::load(None);
+        let first = store.load_norm("kOuP_Fggz").await.expect("builtin overview");
+        let second = store.load_norm("kOuP_Fggz").await.expect("cached overview");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // Backdate `created_epoch` past NORM_TTL so read-path TTL check forces a fresh decode.
+        if let Some(stale_epoch) = Instant::now().checked_sub(NORM_TTL + Duration::from_secs(5)) {
+            let mut ncache = store.norm_cache.write().await;
+            if let Some(entry) = ncache.get_mut("kOuP_Fggz") {
+                entry.created_epoch = stale_epoch;
+                entry.last_used_offset_ms.store(0, Ordering::Relaxed);
+            }
+            drop(ncache);
+            let third = store.load_norm("kOuP_Fggz").await.expect("reloaded overview");
+            assert!(!Arc::ptr_eq(&first, &third));
+        }
     }
 }

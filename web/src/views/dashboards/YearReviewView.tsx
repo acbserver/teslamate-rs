@@ -27,7 +27,12 @@ interface Props {
 }
 
 export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDrive }: Props) {
-  const [year, setYear] = useState<number | undefined>(() => resolveSavedReviewYear(carId));
+  const [carYearState, setCarYearState] = useState<{ carId: number; year: number | undefined }>(() => ({
+    carId,
+    year: resolveSavedReviewYear(carId),
+  }));
+  const effectiveYear =
+    carYearState.carId === carId ? carYearState.year : resolveSavedReviewYear(carId);
   const [rep, setRep] = useState<YearReviewReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
@@ -41,12 +46,10 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
 
   useEffect(() => {
     const carChanged = prevCarIdRef.current !== carId;
-    const savedYear = carChanged ? resolveSavedReviewYear(carId) : undefined;
-    const effectiveYear = carChanged ? savedYear : year;
     if (carChanged) {
       prevCarIdRef.current = carId;
       loadedKeyRef.current = null;
-      setYear(savedYear);
+      setCarYearState({ carId, year: effectiveYear });
       setRep(null);
       setShareOpen(false);
     } else if (effectiveYear != null && loadedKeyRef.current === `${carId}:${effectiveYear}`) {
@@ -62,7 +65,7 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
           loadedKeyRef.current = `${carId}:${res.year}`;
           setRep(res);
           if (effectiveYear == null || res.year !== effectiveYear) {
-            setYear(res.year);
+            setCarYearState({ carId, year: res.year });
           }
         }
       })
@@ -75,7 +78,7 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
         if (!ac.signal.aborted) setLoading(false);
       });
     return () => ac.abort();
-  }, [carId, year]);
+  }, [carId, effectiveYear]);
 
   const monthChartOption = useMemo(() => {
     if (!rep) return {};
@@ -176,7 +179,7 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
                 onChange={(e) => {
                   const y = Number((e.target as HTMLSelectElement).value);
                   persistReviewYear(carId, y);
-                  setYear(y);
+                  setCarYearState({ carId, year: y });
                 }}
               >
                 {rep.available_years.map((y) => (

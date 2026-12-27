@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'preact/hooks';
+import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import {
   DEFAULT_FEATURE_PREFS,
   deviceTokensApi,
@@ -97,16 +97,30 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
   const [pushSubs, setPushSubs] = useState<PushSubSummary[]>([]);
   const [pushLabel, setPushLabel] = useState('');
 
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
   async function refreshSecurityLists() {
+    if (!prefs.device_tokens_enabled && !prefs.web_push_enabled) return;
     try {
       const [tokRes, pushRes] = await Promise.all([
-        deviceTokensApi.list(),
-        pushApi.getConfig(),
+        prefs.device_tokens_enabled ? deviceTokensApi.list().catch(() => null) : Promise.resolve(null),
+        prefs.web_push_enabled ? pushApi.getConfig().catch(() => null) : Promise.resolve(null),
       ]);
-      setTokens(tokRes.tokens);
-      setPairCodes(tokRes.pairing_codes);
-      setVapidPub(pushRes.vapid_public_key);
-      setPushSubs(pushRes.subscriptions);
+      if (!aliveRef.current) return;
+      if (tokRes) {
+        setTokens(tokRes.tokens);
+        setPairCodes(tokRes.pairing_codes);
+      }
+      if (pushRes) {
+        setVapidPub(pushRes.vapid_public_key);
+        setPushSubs(pushRes.subscriptions);
+      }
     } catch {
       // Ignored for readonly views
     }
@@ -114,19 +128,32 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
   useEffect(() => {
     refreshSecurityLists();
-  }, []);
+  }, [prefs.device_tokens_enabled, prefs.web_push_enabled]);
 
   async function patch(p: Partial<FeaturePrefs>) {
     setBusy(true);
     setMsg(null);
     try {
       const next = await featureApi.patchPrefs(p);
-      onPrefsChanged(next);
+      if (aliveRef.current) onPrefsChanged(next);
     } catch (e: any) {
-      setMsg(e?.message || String(e));
+      if (aliveRef.current) setMsg(e?.message || String(e));
     } finally {
-      setBusy(false);
+      if (aliveRef.current) setBusy(false);
     }
+  }
+
+  function patchBoundedNumber(
+    raw: string,
+    min: number,
+    max: number,
+    build: (val: number) => Partial<FeaturePrefs>
+  ) {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n < min || n > max) return;
+    patch(build(n));
   }
 
   function moveCard(idx: number, delta: number) {
@@ -207,7 +234,11 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                 max={60}
                 class="input is-small is-tabular"
                 value={prefs.repark_max_gap_min}
-                onChange={(e) => patch({ repark_max_gap_min: Number((e.target as HTMLInputElement).value) })}
+                onChange={(e) =>
+                  patchBoundedNumber((e.target as HTMLInputElement).value, 1, 60, (v) => ({
+                    repark_max_gap_min: Math.round(v),
+                  }))
+                }
               />
             </div>
             <div class="column is-6">
@@ -219,7 +250,11 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                 step={0.05}
                 class="input is-small is-tabular"
                 value={prefs.repark_max_distance_km}
-                onChange={(e) => patch({ repark_max_distance_km: Number((e.target as HTMLInputElement).value) })}
+                onChange={(e) =>
+                  patchBoundedNumber((e.target as HTMLInputElement).value, 0.05, 5, (v) => ({
+                    repark_max_distance_km: v,
+                  }))
+                }
               />
             </div>
           </div>
@@ -252,7 +287,11 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
               step={0.05}
               class="input is-small is-tabular"
               value={prefs.home_tpms_low_bar}
-              onChange={(e) => patch({ home_tpms_low_bar: Number((e.target as HTMLInputElement).value) })}
+              onChange={(e) =>
+                patchBoundedNumber((e.target as HTMLInputElement).value, 1.5, 3.5, (v) => ({
+                  home_tpms_low_bar: v,
+                }))
+              }
             />
           </div>
         )}
@@ -369,7 +408,11 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                   step={0.5}
                   class="input is-small is-tabular"
                   value={prefs.push_parking_drain_pct}
-                  onChange={(e) => patch({ push_parking_drain_pct: Number((e.target as HTMLInputElement).value) })}
+                  onChange={(e) =>
+                    patchBoundedNumber((e.target as HTMLInputElement).value, 1, 20, (v) => ({
+                      push_parking_drain_pct: v,
+                    }))
+                  }
                 />
               </div>
             )}
@@ -570,7 +613,10 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                   min={1}
                   max={1440}
                   value={pairTtl}
-                  onInput={(e) => setPairTtl(Number((e.target as HTMLInputElement).value))}
+                  onInput={(e) => {
+                    const n = Number((e.target as HTMLInputElement).value);
+                    if (Number.isFinite(n)) setPairTtl(Math.max(1, Math.min(1440, Math.round(n))));
+                  }}
                 />
                 <button
                   type="button"
@@ -580,10 +626,11 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                     setBusy(true);
                     setMsg(null);
                     try {
+                      const safeTtl = Number.isFinite(pairTtl) ? Math.max(1, Math.min(1440, pairTtl)) : 15;
                       const res = await deviceTokensApi.createPairingCode({
                         label: pairLabel.trim() || 'Paired Device',
                         scope: pairScope,
-                        ttl_minutes: pairTtl,
+                        ttl_minutes: safeTtl,
                       });
                       setNewPairCode(res.code);
                       setPairLabel('');

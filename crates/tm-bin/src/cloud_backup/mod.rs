@@ -34,7 +34,7 @@ use config::{CloudProvider, snapshot_rel_path};
 #[cfg(test)]
 use runner::upload_snapshot_from_rx;
 #[cfg(test)]
-use storage::sign_s3_v4_headers;
+use storage::{encode_webdav_rel_path, sign_s3_v4_headers};
 
 #[cfg(test)]
 mod tests {
@@ -174,6 +174,10 @@ mod tests {
         assert_eq!(
             chunk_rel_path_for_ref("", &h).unwrap(),
             format!("chunks/{}/{h}.bin", &h[..2])
+        );
+        assert_eq!(
+            encode_webdav_rel_path("nas/tm+bak%1/特斯拉/snapshots/snap-1.json"),
+            "nas/tm%2Bbak%251/%E7%89%B9%E6%96%AF%E6%8B%89/snapshots/snap-1.json"
         );
 
         // Reject missing chunks when total_chunks == 1 / total_raw_bytes == 11

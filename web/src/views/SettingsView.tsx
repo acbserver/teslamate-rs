@@ -254,7 +254,7 @@ export function SettingsView({
     try {
       await api.updateSettings(patch);
       await onUpdated();
-      if (aliveRef.current) setMsg('Settings updated.');
+      if (aliveRef.current) setMsg(t(lang, 'set.saved'));
     } catch (e: any) {
       if (aliveRef.current) {
         setGs((cur) => ({ ...cur, ...prev }));
@@ -272,10 +272,12 @@ export function SettingsView({
     try {
       await api.updateCarSettings(targetCarId, patch);
       await onUpdated();
-      setMsg('Vehicle settings updated.');
+      if (aliveRef.current) setMsg(t(lang, 'set.car_saved'));
     } catch (e: any) {
-      setCs((cur) => (cur && cur.id === prev.id ? prev : cur));
-      setMsg(e?.message || String(e));
+      if (aliveRef.current) {
+        setCs((cur) => (cur && cur.id === prev.id ? prev : cur));
+        setMsg(e?.message || String(e));
+      }
     }
   }
 
@@ -291,17 +293,19 @@ export function SettingsView({
         refresh_token: newAccRefresh.trim(),
         is_primary: newAccPrimary,
       });
-      setNewAccLabel('');
-      setNewAccRegion('auto');
-      setNewAccAccess('');
-      setNewAccRefresh('');
-      setShowAddAcc(false);
+      if (aliveRef.current) {
+        setNewAccLabel('');
+        setNewAccRegion('auto');
+        setNewAccAccess('');
+        setNewAccRefresh('');
+        setShowAddAcc(false);
+      }
       await onUpdated();
-      setMsg(t(lang, 'acc.added'));
+      if (aliveRef.current) setMsg(t(lang, 'acc.added'));
     } catch (er: any) {
-      setMsg(er?.message || String(er));
+      if (aliveRef.current) setMsg(er?.message || String(er));
     } finally {
-      setBusy(false);
+      if (aliveRef.current) setBusy(false);
     }
   }
 
@@ -314,15 +318,17 @@ export function SettingsView({
         access_token: editAccAccess.trim() || undefined,
         refresh_token: editAccRefresh.trim(),
       });
-      setEditingAccId(null);
-      setEditAccAccess('');
-      setEditAccRefresh('');
+      if (aliveRef.current) {
+        setEditingAccId(null);
+        setEditAccAccess('');
+        setEditAccRefresh('');
+      }
       await onUpdated();
-      setMsg(t(lang, 'acc.tokens_updated'));
+      if (aliveRef.current) setMsg(t(lang, 'acc.tokens_updated'));
     } catch (er: any) {
-      setMsg(er?.message || String(er));
+      if (aliveRef.current) setMsg(er?.message || String(er));
     } finally {
-      setBusy(false);
+      if (aliveRef.current) setBusy(false);
     }
   }
 
@@ -332,20 +338,22 @@ export function SettingsView({
     setMsg(null);
     try {
       const updated = await cloudBackupApi.putConfig(cloudForm);
-      setCloudCfg(updated);
-      setCloudForm((f) => ({
-        ...f,
-        gcs_service_account_json: '',
-        gdrive_client_secret: '',
-        gdrive_refresh_token: '',
-        s3_secret_access_key: '',
-        webdav_password: '',
-      }));
-      setMsg('Cloud backup configuration encrypted & saved.');
+      if (aliveRef.current) {
+        setCloudCfg(updated);
+        setCloudForm((f) => ({
+          ...f,
+          gcs_service_account_json: '',
+          gdrive_client_secret: '',
+          gdrive_refresh_token: '',
+          s3_secret_access_key: '',
+          webdav_password: '',
+        }));
+        setMsg(t(lang, 'cloud.cfg_saved'));
+      }
     } catch (er: any) {
-      setMsg(er?.message || String(er));
+      if (aliveRef.current) setMsg(er?.message || String(er));
     } finally {
-      setBusy(false);
+      if (aliveRef.current) setBusy(false);
     }
   }
 
@@ -1672,11 +1680,11 @@ export function SettingsView({
                     const res = await grafanaApi.syncUpstream();
                     await refreshAdvanced();
                     await onUpdated();
-                    setMsg(`Synced ${res.synced} official Grafana JSON dashboards from GitHub.`);
+                    if (aliveRef.current) setMsg(t(lang, 'gf.synced_msg', { n: res.synced }));
                   } catch (e: any) {
-                    setMsg(e?.message || String(e));
+                    if (aliveRef.current) setMsg(e?.message || String(e));
                   } finally {
-                    setBusy(false);
+                    if (aliveRef.current) setBusy(false);
                   }
                 }}
               >
@@ -1704,14 +1712,16 @@ export function SettingsView({
                     try {
                       const raw = JSON.parse(customJson);
                       const added = await grafanaApi.importJson(raw);
-                      setCustomJson('');
+                      if (aliveRef.current) setCustomJson('');
                       await refreshAdvanced();
                       await onUpdated();
-                      setMsg(`Imported custom Grafana dashboard "${added.title}" (${added.uid}).`);
+                      if (aliveRef.current) {
+                        setMsg(t(lang, 'gf.imported_msg', { title: added.title, uid: added.uid }));
+                      }
                     } catch (e: any) {
-                      setMsg(e?.message || String(e));
+                      if (aliveRef.current) setMsg(e?.message || String(e));
                     } finally {
-                      setBusy(false);
+                      if (aliveRef.current) setBusy(false);
                     }
                   }}
                 >

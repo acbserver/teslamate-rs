@@ -102,7 +102,7 @@ pub(crate) fn assemble_account_summaries(
 }
 
 pub(crate) async fn build_account_summaries(state: &AppState) -> Vec<AccountSummary> {
-    let (accounts, bindings, cars) = match state.pool.acquire().await {
+    let (accounts, bindings, cars) = match state.analytics_pool.acquire().await {
         Ok(mut conn) => (
             list_accounts_conn(&mut conn).await.unwrap_or_default(),
             list_car_account_bindings_conn(&mut conn)

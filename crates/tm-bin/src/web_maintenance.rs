@@ -23,7 +23,7 @@ pub(crate) async fn maintenance_report(
     Query(q): Query<CarIdQuery>,
 ) -> ApiRes<MaintenanceReport> {
     let (act_d, act_c) = state.active_record_ids().await;
-    let rep = get_maintenance_report_excluding(&state.pool, q.car_id, &act_d, &act_c)
+    let rep = get_maintenance_report_excluding(&state.analytics_pool, q.car_id, &act_d, &act_c)
         .await
         .map_err(db_err)?;
     Ok(Json(rep))

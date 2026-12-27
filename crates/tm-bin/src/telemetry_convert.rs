@@ -61,14 +61,14 @@ pub(crate) fn is_valid_coord(lat: f64, lon: f64) -> bool {
         && !(lat.abs() < 1e-6 && lon.abs() < 1e-6)
 }
 
-pub(crate) fn build_position_at(
+pub(crate) fn build_position_with_elevation(
     car_id: i16,
     drive_id: Option<i32>,
     lat: Option<f64>,
     lon: Option<f64>,
     date: NaiveDateTime,
     d: &VehicleDataSnapshot,
-    srtm: Option<&SrtmReader>,
+    elevation: Option<i16>,
 ) -> Option<NewPosition> {
     let lat = lat?;
     let lon = lon?;
@@ -85,7 +85,7 @@ pub(crate) fn build_position_at(
         ideal_battery_range_km: to_dec(d.charge.ideal_battery_range_km, 2),
         battery_level: d.charge.battery_level,
         outside_temp: to_dec(d.outside_temp, 1),
-        elevation: srtm.and_then(|s| s.elevation(lat, lon)),
+        elevation,
         fan_status: d.fan_status,
         driver_temp_setting: to_dec(d.driver_temp_setting, 1),
         passenger_temp_setting: to_dec(d.passenger_temp_setting, 1),
@@ -108,6 +108,27 @@ pub(crate) fn build_position_at(
     })
 }
 
+pub(crate) async fn build_position_at(
+    car_id: i16,
+    drive_id: Option<i32>,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    date: NaiveDateTime,
+    d: &VehicleDataSnapshot,
+    srtm: Option<&SrtmReader>,
+) -> Option<NewPosition> {
+    let lat_v = lat?;
+    let lon_v = lon?;
+    if !is_valid_coord(lat_v, lon_v) {
+        return None;
+    }
+    let elevation = match srtm {
+        Some(s) => s.elevation_async(lat_v, lon_v).await,
+        None => None,
+    };
+    build_position_with_elevation(car_id, drive_id, Some(lat_v), Some(lon_v), date, d, elevation)
+}
+
 pub(crate) fn should_use_srtm(use_streaming_api: bool, state: &VehicleState) -> bool {
     if !use_streaming_api || !state.is_stream_reliable() {
         return true;
@@ -118,7 +139,7 @@ pub(crate) fn should_use_srtm(use_streaming_api: bool, state: &VehicleState) -> 
         .is_some_and(|ts| now_ms.saturating_sub(ts) < 60_000)
 }
 
-pub(crate) fn build_position(
+pub(crate) async fn build_position(
     car_id: i16,
     drive_id: Option<i32>,
     snap_opt: Option<&VehicleDataSnapshot>,
@@ -136,6 +157,7 @@ pub(crate) fn build_position(
         d,
         use_srtm.then_some(srtm),
     )
+    .await
 }
 
 pub(crate) fn build_stream_position(

@@ -9,19 +9,39 @@ interface Props {
   onClose: () => void;
 }
 
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) return null;
+  try {
+    const raw = atob(dataUrl.slice(comma + 1));
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return new Blob([bytes], { type: 'image/png' });
+  } catch {
+    return null;
+  }
+}
+
 export function ShareCardModal({ data, filename, lang, onClose }: Props) {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [blob, setBlob] = useState<Blob | null>(null);
   const [canShare, setCanShare] = useState(false);
+  const [renderFailed, setRenderFailed] = useState(false);
 
-  const dataKey = JSON.stringify(data);
   useEffect(() => {
     let alive = true;
     let url: string | null = null;
-    const canvas = renderShareCardCanvas(data);
-    canvas.toBlob((b) => {
-      if (!b) return;
+    setPreviewUrl(null);
+    setBlob(null);
+    setCanShare(false);
+    setRenderFailed(false);
+
+    const applyBlob = (b: Blob | null) => {
       if (!alive) return;
+      if (!b) {
+        setRenderFailed(true);
+        return;
+      }
       setBlob(b);
       url = URL.createObjectURL(b);
       setPreviewUrl(url);
@@ -35,7 +55,21 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
       } catch {
         setCanShare(false);
       }
-    }, 'image/png');
+    };
+
+    try {
+      const canvas = renderShareCardCanvas(data);
+      canvas.toBlob((b) => {
+        if (b) {
+          applyBlob(b);
+        } else {
+          applyBlob(dataUrlToBlob(canvas.toDataURL('image/png')));
+        }
+      }, 'image/png');
+    } catch {
+      if (alive) setRenderFailed(true);
+    }
+
     return () => {
       alive = false;
       if (url) {
@@ -43,7 +77,7 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
         url = null;
       }
     };
-  }, [dataKey, filename]);
+  }, [data, filename]);
 
   function doDownload() {
     if (!previewUrl) return;
@@ -85,7 +119,9 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
               }}
             />
           ) : (
-            <p class="is-size-7 has-text-grey py-6">{t(lang, 'common.loading')}</p>
+            <p class="is-size-7 has-text-grey py-6">
+              {t(lang, renderFailed ? 'common.load_failed' : 'common.loading')}
+            </p>
           )}
         </section>
         <footer class="modal-card-foot py-2 is-justify-content-flex-end" style={{ gap: '0.5rem' }}>

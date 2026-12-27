@@ -77,8 +77,7 @@ def load_npm_components(lock_path: pathlib.Path) -> list[dict]:
             continue
         if name.startswith("@"):
             scope, pkg_name = name.split("/", 1)
-            purl = f"pkg:npm/{quote(scope, safe='@')}//{quote(pkg_name, safe='-._')}@{quote(version, safe='+-._')}"
-            purl = purl.replace("//", "/")
+            purl = f"pkg:npm/{quote(scope, safe='@')}/{quote(pkg_name, safe='-._')}@{quote(version, safe='+-._')}"
         else:
             purl = f"pkg:npm/{quote(name, safe='-._')}@{quote(version, safe='+-._')}"
         comp: dict = {
@@ -96,20 +95,22 @@ def load_npm_components(lock_path: pathlib.Path) -> list[dict]:
     return out
 
 
-def read_workspace_license() -> dict[str, str]:
+def read_workspace_metadata() -> tuple[str, dict[str, str]]:
     cargo_toml = REPO_ROOT / "Cargo.toml"
     if not cargo_toml.is_file():
-        return {"id": "AGPL-3.0-or-later"}
+        return "0.0.0", {"id": "AGPL-3.0-or-later"}
     data = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
-    lic = data.get("workspace", {}).get("package", {}).get("license", "AGPL-3.0-or-later")
-    if lic.startswith("LicenseRef-"):
-        return {"name": lic}
-    return {"id": lic}
+    pkg = data.get("workspace", {}).get("package", {})
+    ver = pkg.get("version", "0.0.0")
+    lic = pkg.get("license", "AGPL-3.0-or-later")
+    lic_obj = {"name": lic} if lic.startswith("LicenseRef-") else {"id": lic}
+    return ver, lic_obj
 
 
 def main() -> int:
+    default_ver, ws_license = read_workspace_metadata()
     parser = argparse.ArgumentParser(description="Generate CycloneDX 1.5 JSON SBOM")
-    parser.add_argument("--version", default="0.9.3", help="Application version string")
+    parser.add_argument("--version", default=default_ver, help="Application version string")
     parser.add_argument("--output", required=True, help="Output JSON file path")
     args = parser.parse_args()
 
@@ -146,7 +147,7 @@ def main() -> int:
                 "type": "application",
                 "name": "teslamate-rs",
                 "version": args.version,
-                "licenses": [{"license": read_workspace_license()}],
+                "licenses": [{"license": ws_license}],
             },
         },
         "components": sorted_components,

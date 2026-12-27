@@ -5,6 +5,7 @@ import {
   compareGrafanaCellValues,
   formatGrafanaValue,
   resolveGrafanaThresholdColor,
+  toFiniteNumber,
 } from '../../lib/grafanaTransforms';
 import { t, translateGrafanaLabel } from '../../lib/i18n';
 import { parseTimeRangeFromSearchParams } from '../../lib/timeRangePrefs';
@@ -209,7 +210,8 @@ export function TablePanel({
                       (typeof cell === 'number' && c.name.endsWith('_ts') && cell > 1_000_000_000_000)
                         ? 'dateTimeAsLocal'
                         : undefined);
-                    const mapped = applyValueMappings(cell, fc.mappings);
+                    const isLight = !ctx.theme.isDark;
+                    const mapped = applyValueMappings(cell, fc.mappings, isLight);
                     const rawText =
                       mapped?.color === 'transparent' && mapped.text === ''
                         ? ''
@@ -219,7 +221,7 @@ export function TablePanel({
                       mapped?.color && mapped.color !== 'transparent'
                         ? mapped.color
                         : fc.cellColorText
-                        ? resolveGrafanaThresholdColor(cell, fc.thresholds)
+                        ? resolveGrafanaThresholdColor(cell, fc.thresholds, isLight)
                         : undefined;
                     const label = resolveColLabel(fc, c.name, lang);
                     const linkDef = fc.links?.[0];
@@ -236,11 +238,12 @@ export function TablePanel({
                       : null;
 
                     let gaugePct: number | null = null;
-                    if (fc.cellGaugeMode && typeof cell === 'number' && Number.isFinite(cell)) {
+                    const cellNum = fc.cellGaugeMode ? toFiniteNumber(cell) : null;
+                    if (cellNum !== null) {
                       const gmin = fc.min ?? 0;
                       const gmax = fc.max ?? 100;
                       if (gmax > gmin) {
-                        gaugePct = Math.max(0, Math.min(100, ((cell - gmin) / (gmax - gmin)) * 100));
+                        gaugePct = Math.max(0, Math.min(100, ((cellNum - gmin) / (gmax - gmin)) * 100));
                       }
                     }
 
@@ -263,7 +266,7 @@ export function TablePanel({
                                 style={{
                                   width: `${gaugePct.toFixed(1)}%`,
                                   backgroundColor:
-                                    resolveGrafanaThresholdColor(cell, fc.thresholds) || ctx.theme.accent,
+                                    resolveGrafanaThresholdColor(cellNum, fc.thresholds, isLight) || ctx.theme.accent,
                                 }}
                               />
                             </div>

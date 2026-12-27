@@ -82,6 +82,7 @@ pub(crate) async fn same_origin_csrf_guard(
     );
     let is_ws = req.uri().path() == "/ws/live";
     if is_state_changing || is_ws {
+        let mut sfs_same_origin = false;
         if let Some(sfs_val) = req.headers().get("sec-fetch-site") {
             let Ok(sfs) = sfs_val.to_str() else {
                 return (StatusCode::FORBIDDEN, "Invalid Sec-Fetch-Site header").into_response();
@@ -94,12 +95,10 @@ pub(crate) async fn same_origin_csrf_guard(
                     return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
                 }
                 "same-origin" => {
-                    if let Some(origin_val) = req.headers().get(header::ORIGIN)
-                        && origin_val.to_str().is_err()
-                    {
-                        return (StatusCode::FORBIDDEN, "Invalid Origin header").into_response();
+                    if req.headers().get(header::ORIGIN).is_none() {
+                        return next.run(req).await;
                     }
-                    return next.run(req).await;
+                    sfs_same_origin = true;
                 }
                 "none" => {}
                 _ => {
@@ -166,7 +165,11 @@ pub(crate) async fn same_origin_csrf_guard(
             } else {
                 None
             };
-            let authority_default_port = Some(fwd_port.unwrap_or(expected_default_port));
+            let authority_default_port = if sfs_same_origin && fwd_port.is_none() {
+                None
+            } else {
+                Some(fwd_port.unwrap_or(expected_default_port))
+            };
             let fwd_host_hdr = if trust_proxy_for_csrf {
                 req.headers()
                     .get_all("x-forwarded-host")
@@ -176,17 +179,18 @@ pub(crate) async fn same_origin_csrf_guard(
             } else {
                 None
             };
-            let fwd_auth = fwd_host_hdr
-                .and_then(|h| extract_header_authority(h, authority_default_port));
-            let host_auth = req
-                .headers()
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|h| extract_header_authority(h, authority_default_port));
-            let allowed = if fwd_host_hdr.is_some() {
-                fwd_auth.as_ref() == Some(&origin_auth)
+            let effective_auth = if fwd_host_hdr.is_some() {
+                fwd_host_hdr.and_then(|h| extract_header_authority(h, authority_default_port))
             } else {
-                host_auth.as_ref() == Some(&origin_auth)
+                req.headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|h| extract_header_authority(h, authority_default_port))
+            };
+            let allowed = match effective_auth {
+                Some((ref h, Some(p))) => h == &origin_auth.0 && Some(p) == origin_auth.1,
+                Some((ref h, None)) if sfs_same_origin => h == &origin_auth.0,
+                _ => false,
             };
             if !allowed {
                 return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
@@ -401,19 +405,16 @@ pub(crate) async fn compress_api_json(req: Request, next: Next) -> Response {
     res.headers_mut()
         .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     let raw_len = raw.len();
-    let (raw, gz_opt) = if raw_len >= 2048 {
-        match tokio::task::spawn_blocking(move || {
-            let gz = crate::grafana_store::gzip_bytes_fast(&raw).ok();
-            (raw, gz)
-        })
-        .await
-        {
-            Ok(pair) => pair,
-            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "compression task failed").into_response(),
-        }
-    } else {
+    let (raw, gz_opt) = match tokio::task::spawn_blocking(move || {
         let gz = crate::grafana_store::gzip_bytes_fast(&raw).ok();
         (raw, gz)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "compression task failed").into_response();
+        }
     };
     if let Some(gz) = gz_opt
         && gz.len() < raw_len

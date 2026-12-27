@@ -24,9 +24,11 @@ ENCRYPTION_KEY_EXPLICIT="false"
 PG_CONNECT_PORT=""
 TMP_HBA=""
 TMP_NEW_ENV=""
+TMP_UPSERT=""
+TMP_URL=""
 
 cleanup() {
-  rm -f "${TMP_HBA:-}" "${TMP_NEW_ENV:-}"
+  rm -f "${TMP_HBA:-}" "${TMP_NEW_ENV:-}" "${TMP_UPSERT:-}" "${TMP_URL:-}"
 }
 trap cleanup EXIT
 
@@ -586,9 +588,8 @@ fi
 
 upsert_env_in_place() {
   local file="$1" key="$2" val="$3"
-  local tmp_up
-  tmp_up="$(mktemp)"
-  chmod 600 "$tmp_up"
+  TMP_UPSERT="$(mktemp)"
+  chmod 600 "$TMP_UPSERT"
   TM_UPSERT_VAL="$val" awk -v k="$key" '
     BEGIN { found = 0; v = ENVIRON["TM_UPSERT_VAL"] }
     {
@@ -611,9 +612,10 @@ upsert_env_in_place() {
     END {
       if (!found) print k "=" v
     }
-  ' "$file" > "$tmp_up"
-  cat "$tmp_up" > "$file"
-  rm -f "$tmp_up"
+  ' "$file" > "$TMP_UPSERT"
+  cat "$TMP_UPSERT" > "$file"
+  rm -f "$TMP_UPSERT"
+  TMP_UPSERT=""
 }
 
 $NEED_ENV_SUDO mkdir -p "$ENV_DIR"
@@ -643,8 +645,8 @@ if $NEED_ENV_SUDO test -f "$ENV_FILE"; then
     upsert_env_in_place "$TMP_NEW_ENV" "ENCRYPTION_KEY" "$ENCRYPTION_KEY_ARG"
   fi
   if grep -Eq '^[[:space:]]*(export[[:space:]]+)?DATABASE_URL=' "$TMP_NEW_ENV"; then
-    tmp_url="$(mktemp)"
-    chmod 600 "$tmp_url"
+    TMP_URL="$(mktemp)"
+    chmod 600 "$TMP_URL"
     awk '
       /^[[:space:]]*(export[[:space:]]+)?DATABASE_URL=/ {
         print "# Commented out by setup-postgres.sh so updated DATABASE_* vars take effect:"
@@ -652,8 +654,9 @@ if $NEED_ENV_SUDO test -f "$ENV_FILE"; then
         next
       }
       { print }
-    ' "$TMP_NEW_ENV" > "$tmp_url"
-    mv "$tmp_url" "$TMP_NEW_ENV"
+    ' "$TMP_NEW_ENV" > "$TMP_URL"
+    mv "$TMP_URL" "$TMP_NEW_ENV"
+    TMP_URL=""
     chmod 600 "$TMP_NEW_ENV"
     log "Commented out stale DATABASE_URL in ${ENV_FILE} so updated DATABASE_* settings take effect"
   fi

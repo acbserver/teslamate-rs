@@ -4,6 +4,7 @@ import {
   formatGrafanaValue,
   ResolvedFieldConfig,
   resolveFieldConfig,
+  toFiniteNumber,
 } from '../../lib/grafanaTransforms';
 import { t, translateGrafanaLabel } from '../../lib/i18n';
 import { LazyEChart } from '../LazyEChart';
@@ -161,8 +162,16 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           const yi = frameMatch.columns.findIndex((c) => c.name === yName);
           if (xi < 0 || yi < 0) return;
           const ci = colorName ? frameMatch.columns.findIndex((c) => c.name === colorName) : -1;
+          const isLight = !theme.isDark;
           const colConfigsInFrame = frameMatch.columns.map((col) =>
-            resolveFieldConfig(panel, { ...col, refId: frameMatch.ref_id }, vars, dynamicConfig, varTexts)
+            resolveFieldConfig(
+              panel,
+              { ...col, refId: frameMatch.ref_id },
+              vars,
+              dynamicConfig,
+              varTexts,
+              isLight
+            )
           );
           xFc = colConfigsInFrame[xi];
           yFc = colConfigsInFrame[yi];
@@ -183,15 +192,10 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           };
 
           for (let r = 0; r < frameMatch.row_count; r++) {
-            const xvRaw = frameMatch.cols[xi]?.[r];
-            const yvRaw = frameMatch.cols[yi]?.[r];
-            if (xvRaw == null || xvRaw === '' || yvRaw == null || yvRaw === '') continue;
-            const xv = Number(xvRaw);
-            const yv = Number(yvRaw);
-            if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
-            const rawC = ci >= 0 ? frameMatch.cols[ci]?.[r] : undefined;
-            const cvNum = rawC != null && rawC !== '' ? Number(rawC) : undefined;
-            const cv = cvNum != null && Number.isFinite(cvNum) ? cvNum : undefined;
+            const xv = toFiniteNumber(frameMatch.cols[xi]?.[r]);
+            const yv = toFiniteNumber(frameMatch.cols[yi]?.[r]);
+            if (xv === null || yv === null) continue;
+            const cv = ci >= 0 ? (toFiniteNumber(frameMatch.cols[ci]?.[r]) ?? undefined) : undefined;
             rawRows.push({ xv, yv, cv, metaRef: { desc: metaDesc, rowIdx: r } });
           }
         } else {
@@ -216,13 +220,10 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
             configs: colConfigs,
           };
           for (const r of table.rows) {
-            if (r[xi] == null || r[xi] === '' || r[yi] == null || r[yi] === '') continue;
-            const xv = Number(r[xi]);
-            const yv = Number(r[yi]);
-            if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
-            const rawC = ci >= 0 ? r[ci] : undefined;
-            const cvNum = rawC != null && rawC !== '' ? Number(rawC) : undefined;
-            const cv = cvNum != null && Number.isFinite(cvNum) ? cvNum : undefined;
+            const xv = toFiniteNumber(r[xi]);
+            const yv = toFiniteNumber(r[yi]);
+            if (xv === null || yv === null) continue;
+            const cv = ci >= 0 ? (toFiniteNumber(r[ci]) ?? undefined) : undefined;
             rawRows.push({ xv, yv, cv, metaRef: { desc: metaDesc, rowRef: r } });
           }
         }
@@ -310,7 +311,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
     if (builtSeries.length === 0) {
       dataFrames.forEach((f, fi) => {
         const frameConfigs = f.columns.map((c) =>
-          resolveFieldConfig(panel, { ...c, refId: f.ref_id }, vars, dynamicConfig, varTexts)
+          resolveFieldConfig(panel, { ...c, refId: f.ref_id }, vars, dynamicConfig, varTexts, !theme.isDark)
         );
         const frameLabels = f.columns.map(
           (c, idx) => resolveColLabel(frameConfigs[idx], c.name, lang) || c.name
@@ -334,12 +335,9 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           configs: frameConfigs,
         };
         for (let r = 0; r < f.row_count; r++) {
-          const xvRaw = f.cols[xCol.idx]?.[r];
-          const yvRaw = f.cols[yc.idx]?.[r];
-          if (xvRaw == null || xvRaw === '' || yvRaw == null || yvRaw === '') continue;
-          const xv = Number(xvRaw);
-          const yv = Number(yvRaw);
-          if (Number.isFinite(xv) && Number.isFinite(yv)) {
+          const xv = toFiniteNumber(f.cols[xCol.idx]?.[r]);
+          const yv = toFiniteNumber(f.cols[yc.idx]?.[r]);
+          if (xv !== null && yv !== null) {
             pts.push(buildPointItem(xv, yv, { desc: metaDesc, rowIdx: r }));
           }
         }

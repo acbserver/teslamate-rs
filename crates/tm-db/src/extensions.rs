@@ -6,8 +6,11 @@ use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
+use tm_core::units::{round_1 as round1, round_2 as round2};
+
 use crate::analytics::{
     BatteryHealthReport, DriveListRow, FrequentPlace, MonthlySplitBucket, get_battery_health_v2,
+    normalize_charge_split,
 };
 use crate::error::{DbError, Result};
 use crate::types::{LengthUnit, PreferredRange};
@@ -1752,12 +1755,13 @@ pub async fn get_year_review(
          WHERE cp.car_id = $1 AND cp.start_date >= $2 AND cp.start_date < $3
          GROUP BY 1"
     };
-    let charge_split: Vec<MonthlySplitBucket> = sqlx::query_as(split_sql)
+    let charge_split_rows: Vec<MonthlySplitBucket> = sqlx::query_as(split_sql)
         .bind(car_id)
         .bind(utc_start)
         .bind(utc_end)
         .fetch_all(pool)
         .await?;
+    let charge_split = normalize_charge_split(charge_split_rows);
 
     let longest_drive: Option<(i32, f64)> = sqlx::query_as(
         "SELECT id, COALESCE(distance, 0.0)::float8
@@ -2344,13 +2348,7 @@ pub async fn claim_push_dedup(pool: &PgPool, dedup_key: &str) -> Result<bool> {
     Ok(row.is_some())
 }
 
-fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
-}
 
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
 
 /// Low-frequency housekeeping pruner (run once per 24h) to keep ephemeral dedup and
 /// expired pairing tables compact without unnecessary autovacuum churn.

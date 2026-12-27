@@ -4,6 +4,7 @@ import {
   mapGrafanaColorName,
   ResolvedFieldConfig,
   resolveFieldConfig,
+  toFiniteNumber,
 } from '../../lib/grafanaTransforms';
 import {
   MAX_FRONTEND_SERIES_ROWS,
@@ -43,16 +44,10 @@ function measureTextPx(text: string, fontSize: number): number {
   return w;
 }
 
-function toFiniteOrNull(v: unknown): number | null {
-  if (v == null || v === '') return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-}
-
 function seriesHasNegative(pts: any[]): boolean {
   for (const p of pts) {
-    const y = Array.isArray(p) ? Number(p[1]) : Number(p);
-    if (Number.isFinite(y) && y < 0) return true;
+    const y = toFiniteNumber(Array.isArray(p) ? p[1] : p);
+    if (y !== null && y < 0) return true;
   }
   return false;
 }
@@ -135,7 +130,7 @@ export function TimeSeriesPanel({
         isTimeX && table.rows.length > pixelCap
           ? selectSeriesIndices(
               table.rows.length,
-              (ci, ri) => toFiniteOrNull(table.rows[ri][valCols[ci].idx]),
+              (ci, ri) => toFiniteNumber(table.rows[ri][valCols[ci].idx]),
               valCols.length,
               pixelCap
             )
@@ -182,7 +177,14 @@ export function TimeSeriesPanel({
           if (ci === xIdx) continue;
           const col = f.columns[ci];
           if (col.kind !== 'number') continue;
-          const fc = resolveFieldConfig(panel, { ...col, refId: f.ref_id }, vars, dynamicConfig, varTexts);
+          const fc = resolveFieldConfig(
+            panel,
+            { ...col, refId: f.ref_id },
+            vars,
+            dynamicConfig,
+            varTexts,
+            !theme.isDark
+          );
           if (fc.hidden) continue;
           visibleCols.push({ ci, col, fc });
         }
@@ -192,7 +194,7 @@ export function TimeSeriesPanel({
           isTimeX && f.row_count > pixelCap
             ? selectSeriesIndices(
                 f.row_count,
-                (vi, ri) => toFiniteOrNull(f.cols[visibleCols[vi].ci]?.[ri]),
+                (vi, ri) => toFiniteNumber(f.cols[visibleCols[vi].ci]?.[ri]),
                 visibleCols.length,
                 pixelCap
               )
@@ -223,10 +225,7 @@ export function TimeSeriesPanel({
     }
 
     const hasNonNullPoint = candidates.some((c) =>
-      c.points.some((p) => {
-        const y = Array.isArray(p) ? p[1] : p;
-        return y != null && Number.isFinite(Number(y));
-      })
+      c.points.some((p) => toFiniteNumber(Array.isArray(p) ? p[1] : p) !== null)
     );
     if (candidates.length === 0 || !hasNonNullPoint) {
       return { option: null, hasTimeX: false, effectiveChartHeight: chartHeight };
@@ -380,17 +379,16 @@ export function TimeSeriesPanel({
     }
     const hiddenAxisIdx = new Map<string, number>();
 
-    const hideAlignedThresholdLabel = (val: unknown) =>
-      yAxes[0].show !== false &&
-      leftCand?.fc.unit === 'percent' &&
-      Number.isFinite(Number(val)) &&
-      Number(val) % 10 === 0;
+    const hideAlignedThresholdLabel = (val: unknown) => {
+      const n = toFiniteNumber(val);
+      return yAxes[0].show !== false && leftCand?.fc.unit === 'percent' && n !== null && n % 10 === 0;
+    };
 
     const markLineData = (dynamicConfig.thresholds?.steps || [])
       .filter((s) => s.value != null)
       .map((s) => ({
         yAxis: s.value,
-        lineStyle: { color: mapGrafanaColorName(s.color) || '#d97706', type: 'dashed', width: 1 },
+        lineStyle: { color: mapGrafanaColorName(s.color, !theme.isDark) || '#d97706', type: 'dashed', width: 1 },
         label: { show: !hideAlignedThresholdLabel(s.value) },
       }));
 

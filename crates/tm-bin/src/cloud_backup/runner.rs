@@ -42,22 +42,33 @@ pub(super) async fn upload_snapshot_from_rx(
     while let Some(item) = rx.recv().await {
         let (hash, raw_chunk) = item?;
         total_raw_bytes += raw_chunk.len() as u64;
-        stream_hasher.update(&raw_chunk);
         chunk_hashes.push(hash.clone());
 
         let cref = chunk_storage_ref(&hash, enc_key_opt);
         chunk_refs.push(cref.clone());
 
         if existing.contains(&cref) {
+            let mut hasher = stream_hasher;
+            stream_hasher = tokio::task::spawn_blocking(move || {
+                hasher.update(&raw_chunk);
+                hasher
+            })
+            .await
+            .map_err(|e| format!("chunk hash worker failed: {e}"))?;
             reused_chunks += 1;
         } else {
             let key_owned = enc_key_opt.map(str::to_owned);
             let chunk_for_enc = raw_chunk;
-            let encoded = tokio::task::spawn_blocking(move || {
-                encode_chunk(&chunk_for_enc, key_owned.as_deref())
+            let mut hasher = stream_hasher;
+            let (next_hasher, enc_res) = tokio::task::spawn_blocking(move || {
+                hasher.update(&chunk_for_enc);
+                let enc = encode_chunk(&chunk_for_enc, key_owned.as_deref());
+                (hasher, enc)
             })
             .await
-            .map_err(|e| format!("chunk encode worker failed: {e}"))??;
+            .map_err(|e| format!("chunk encode worker failed: {e}"))?;
+            stream_hasher = next_hasher;
+            let encoded = enc_res?;
             let rel = chunk_rel_path_for_ref(&storage.cfg.prefix, &cref)?;
             storage.put_object(&rel, &encoded).await?;
             uploaded_bytes += encoded.len() as u64;

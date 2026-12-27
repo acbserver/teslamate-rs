@@ -8,9 +8,11 @@ import {
   formatGrafanaValue,
   joinFramesByField,
   mapGrafanaColorName,
+  reduceValuesList,
   resolveFieldConfig,
   resolveGrafanaThresholdColor,
   resolveSemanticThresholdColor,
+  toFiniteNumber,
 } from '../src/lib/grafanaTransforms';
 import { selectSeriesIndices, simplifyTrackPolyline } from '../src/lib/downsample';
 import { gcj02ToWgs84, wgs84ToGcj02 } from '../src/lib/coords';
@@ -43,7 +45,10 @@ import {
   safeRemoveItem,
   safeSetItem,
 } from '../src/lib/storage';
-import type { ColumnarDataFrame } from '../src/lib/api';
+import { fmtLen, fmtPress, fmtTemp, type ColumnarDataFrame } from '../src/lib/api';
+import { getUiDictionaries } from '../src/lib/i18n';
+import { computeRouteProjection, truncateCodePoints } from '../src/lib/shareCard';
+import { replaceTitleVars, selectTargetColumns } from '../src/components/grafana/utils';
 
 function makeMemoryStorage(): StorageLike {
   const m = new Map<string, string>();
@@ -539,7 +544,7 @@ test('isMobileWidth classifies mobile breakpoint accurately and rejects non-fini
   assert.equal(isMobileWidth(Number.POSITIVE_INFINITY), false);
 });
 
-test('single-frame joinByField preserves distinct null-key rows while merging matching literal keys', () => {
+test('single-frame joinByField preserves distinct null-key rows while merging matching literal and numeric-string keys', () => {
   const single: ColumnarDataFrame = {
     ref_id: 'A',
     columns: [
@@ -548,18 +553,114 @@ test('single-frame joinByField preserves distinct null-key rows while merging ma
       { name: 'b', kind: 'number' },
     ],
     cols: [
-      [null, null, 'null', 'null'],
-      [1, 2, 10, null],
-      [null, 20, null, 30],
+      [null, null, 'null', 'null', 10, '10'],
+      [1, 2, 10, null, 7, null],
+      [null, 20, null, 30, null, 9],
     ],
-    row_count: 4,
+    row_count: 6,
     elapsed_ms: 1,
   };
   const { table } = applyGrafanaTransformations([single], [
     { id: 'joinByField', options: { byField: 'k' } },
   ]);
-  assert.equal(table.rows.length, 3);
+  assert.equal(table.rows.length, 4);
   assert.deepEqual(table.rows[0], [null, 1, null]);
   assert.deepEqual(table.rows[1], [null, 2, 20]);
   assert.deepEqual(table.rows[2], ['null', 10, 30]);
+  assert.deepEqual(table.rows[3], [10, 7, 9]);
+});
+
+test('toFiniteNumber, reduceValuesList, and threshold resolvers never coerce empty strings, booleans, or null to 0', () => {
+  for (const bad of [null, undefined, '', '   ', false, true, Number.NaN, Infinity, -Infinity, {}]) {
+    assert.equal(toFiniteNumber(bad), null);
+  }
+  assert.equal(toFiniteNumber(0), 0);
+  assert.equal(toFiniteNumber(' -42.75 '), -42.75);
+
+  assert.equal(reduceValuesList([null, '', '   ', undefined], 'sum'), null);
+  assert.equal(reduceValuesList([10, null, '', '   ', false, '25.5'], 'sum'), 35.5);
+  assert.equal(reduceValuesList([10, null, '', '   ', '20'], 'mean'), 15);
+  assert.equal(reduceValuesList(['100', '20', null, ''], 'min'), '20');
+  assert.equal(reduceValuesList(['9', '20', null, ''], 'max'), '20');
+
+  const steps = {
+    steps: [
+      { value: null, color: 'red' },
+      { value: 50, color: 'green' },
+    ],
+  };
+  for (const nonNum of [null, undefined, '', '   ', false, Number.NaN, Infinity]) {
+    assert.equal(resolveGrafanaThresholdColor(nonNum, steps, true), undefined);
+    assert.equal(resolveSemanticThresholdColor(nonNum, steps, true), undefined);
+  }
+  assert.equal(resolveGrafanaThresholdColor('75', steps, true), mapGrafanaColorName('green', true));
+});
+
+test('replaceTitleVars preserves trailing colons on bare $vars and selectTargetColumns strips /g and /y flags', () => {
+  assert.equal(
+    replaceTitleVars('Car $car_id: Battery Health', { car_id: '1' }),
+    'Car 1: Battery Health'
+  );
+  assert.equal(
+    replaceTitleVars('${car_id:text}: Overview', { car_id: '1' }, { car_id: 'Model Y' }),
+    'Model Y: Overview'
+  );
+
+  const cols = [
+    { name: 'Front Left [psi]', kind: 'number' },
+    { name: 'Front Right [psi]', kind: 'number' },
+    { name: 'Rear Left [psi]', kind: 'number' },
+    { name: 'Rear Right [psi]', kind: 'number' },
+  ];
+  const fcs = cols.map(() => ({
+    hidden: false,
+    cellColorText: false,
+  }));
+  assert.deepEqual(selectTargetColumns(cols, fcs as any, '/\\[psi\\]$/gy'), [0, 1, 2, 3]);
+});
+
+test('shareCard code-point truncation and polar route projection remain Unicode- and NaN-safe', () => {
+  const emojiStr = '🚗🔋🛣️⚡';
+  const cut = truncateCodePoints(emojiStr, 2, '…');
+  assert.equal(cut, '🚗🔋…');
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(cut), false);
+
+  const proj = computeRouteProjection(
+    [
+      [
+        [89.95, 10.0],
+        [Number.NaN, 12.0],
+        [89.96, 12.0],
+      ],
+    ],
+    0,
+    0,
+    800,
+    400
+  );
+  assert.ok(proj);
+  assert.equal(proj.validSegments[0].length, 2);
+  const [px, py] = proj.project(89.955, 11.0);
+  assert.ok(Number.isFinite(px) && Number.isFinite(py));
+});
+
+test('fmtLen uses exact 1.609344 km/mi factor and UI dictionaries maintain 100% ZH/EN key and placeholder parity', () => {
+  assert.equal(fmtLen(1609.344, 'mi', 3), '1,000.000 mi');
+  assert.equal(fmtLen(Infinity, 'km', 1), '—');
+  assert.equal(fmtTemp(-Infinity, 'C'), '—');
+  assert.equal(fmtPress(Infinity, 'bar'), '—');
+
+  const { zh, en } = getUiDictionaries();
+  const zhKeys = Object.keys(zh).sort();
+  const enKeys = Object.keys(en).sort();
+  assert.deepEqual(zhKeys, enKeys);
+  const extractPlaceholders = (s: string) =>
+    Array.from(s.matchAll(/\{([a-zA-Z0-9_]+)\}/g), (m) => m[1]).sort();
+  for (const k of zhKeys) {
+    assert.deepEqual(
+      extractPlaceholders(zh[k]),
+      extractPlaceholders(en[k]),
+      `i18n placeholder mismatch on key ${k}`
+    );
+  }
 });

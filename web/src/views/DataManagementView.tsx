@@ -79,6 +79,19 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
   }, [carId]);
 
   useEffect(() => {
+    if (cars.length === 0) return;
+    const validIds = new Set(cars.map((c) => c.car.id));
+    const nextSrc = validIds.has(srcCar) ? srcCar : (cars[0]?.car.id ?? carId);
+    let nextDst = validIds.has(dstCar) ? dstCar : (cars[1]?.car.id ?? cars[0]?.car.id ?? carId);
+    if (nextDst === nextSrc && cars.length > 1) {
+      const alt = cars.find((c) => c.car.id !== nextSrc);
+      if (alt) nextDst = alt.car.id;
+    }
+    if (nextSrc !== srcCar) setSrcCar(nextSrc);
+    if (nextDst !== dstCar) setDstCar(nextDst);
+  }, [cars, carId, srcCar, dstCar]);
+
+  useEffect(() => {
     if (!journeysOpen || JourneysComp) return;
     let alive = true;
     import('./dashboards/JourneysView').then((m) => {

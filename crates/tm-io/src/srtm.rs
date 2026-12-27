@@ -209,9 +209,27 @@ impl SrtmReader {
         elevation_from_file_with_len(&file, file_len, lat, lon)
     }
 
-    /// Alias preserved for existing callers.
+    /// Alias preserved for existing synchronous callers.
     pub fn elevation(&self, lat: f64, lon: f64) -> Option<i16> {
         self.lookup(lat, lon)
+    }
+
+    /// Async-safe elevation lookup that offloads disk `stat`/`open`/`pread` syscalls
+    /// to Tokio's blocking pool and short-circuits immediately when unconfigured.
+    pub async fn elevation_async(&self, lat: f64, lon: f64) -> Option<i16> {
+        self.cache_dir.as_ref()?;
+        if !lat.is_finite()
+            || !lon.is_finite()
+            || !(-90.0..=90.0).contains(&lat)
+            || !(-180.0..=180.0).contains(&lon)
+        {
+            return None;
+        }
+        let reader = self.clone();
+        tokio::task::spawn_blocking(move || reader.lookup(lat, lon))
+            .await
+            .ok()
+            .flatten()
     }
 
     fn has_cached_fd(&self, tile_file: &str) -> bool {
@@ -241,7 +259,7 @@ impl SrtmReader {
 
         let tile_file = Self::tile_name(lat, lon);
         if self.has_cached_fd(&tile_file) {
-            return Ok(self.lookup(lat, lon));
+            return Ok(self.elevation_async(lat, lon).await);
         }
 
         let tile_path = dir.join(&tile_file);
@@ -250,27 +268,19 @@ impl SrtmReader {
             .await
             .unwrap_or(false)
         {
-            let reader = self.clone();
-            return Ok(tokio::task::spawn_blocking(move || reader.lookup(lat, lon))
-                .await
-                .ok()
-                .flatten());
+            return Ok(self.elevation_async(lat, lon).await);
         }
 
         let _guard = self.download_lock.lock().await;
         if self.has_cached_fd(&tile_file) {
-            return Ok(self.lookup(lat, lon));
+            return Ok(self.elevation_async(lat, lon).await);
         }
         let tp_check = tile_path.clone();
         if tokio::task::spawn_blocking(move || is_valid_tile_file(&tp_check))
             .await
             .unwrap_or(false)
         {
-            let reader = self.clone();
-            return Ok(tokio::task::spawn_blocking(move || reader.lookup(lat, lon))
-                .await
-                .ok()
-                .flatten());
+            return Ok(self.elevation_async(lat, lon).await);
         }
 
         {
@@ -768,5 +778,23 @@ mod tests {
 
         assert_eq!(reader.lookup(37.5, -122.5), Some(345));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn elevation_async_short_circuits_without_cache_and_reads_via_blocking_pool() {
+        let empty_reader = SrtmReader::new(None);
+        assert_eq!(empty_reader.elevation_async(31.5, 121.5).await, None);
+        assert_eq!(empty_reader.elevation_async(f64::NAN, 121.5).await, None);
+
+        let tmp = std::env::temp_dir().join(format!("tm_srtm_async_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("N31E121.hgt"), build_synthetic_hgt()).unwrap();
+
+        let reader = SrtmReader::new(Some(tmp.clone()));
+        assert_eq!(reader.elevation_async(31.5, 121.5).await, Some(100));
+        assert_eq!(reader.elevation_async(31.5, 121.5).await, Some(100));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

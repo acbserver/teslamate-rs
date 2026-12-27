@@ -106,14 +106,21 @@ def extract_host_and_path(raw_url: str) -> tuple[str, str]:
         path = ""
     if "?" in authority:
         authority, _ = authority.split("?", 1)
+    if "#" in authority:
+        authority, _ = authority.split("#", 1)
+    # Strip optional userinfo (user:pass@host) so userinfo never masks actual host!
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
     # Strip port unless authority is a pure placeholder like {addr}
     if authority.startswith("{") and authority.endswith("}"):
         host = authority.lower()
-    elif ":" in authority and not authority.startswith("["):
+    elif authority.startswith("["):
+        end_br = authority.find("]")
+        host = authority[: end_br + 1].lower() if end_br != -1 else authority.lower()
+    elif ":" in authority:
         host = authority.split(":", 1)[0].lower()
     else:
         host = authority.lower()
-    # Handle URL parse fallback sanity
     if not host and cleaned:
         parsed = urlsplit(cleaned)
         host = (parsed.hostname or "").lower()
@@ -121,12 +128,37 @@ def extract_host_and_path(raw_url: str) -> tuple[str, str]:
     return host, path
 
 
-def find_rust_test_start(lines: list[str]) -> int:
-    """Return 1-based line number of the first #[cfg(test)] block, or len+1."""
+def find_rust_test_lines(lines: list[str]) -> set[int]:
+    """Return 1-based line numbers covered by #[cfg(test)] items via brace balance."""
+    test_lines: set[int] = set()
+    pending_cfg_test = False
+    in_test_block = False
+    brace_depth = 0
     for idx, line in enumerate(lines, start=1):
-        if "#[cfg(test)]" in line:
-            return idx
-    return len(lines) + 1
+        stripped = line.strip()
+        if not in_test_block and "#[cfg(test)]" in stripped:
+            pending_cfg_test = True
+            test_lines.add(idx)
+            continue
+        if pending_cfg_test:
+            test_lines.add(idx)
+            opens = line.count("{")
+            closes = line.count("}")
+            if opens > 0:
+                brace_depth = opens - closes
+                if brace_depth > 0:
+                    in_test_block = True
+                pending_cfg_test = False
+            elif stripped.endswith(";"):
+                pending_cfg_test = False
+            continue
+        if in_test_block:
+            test_lines.add(idx)
+            brace_depth += line.count("{") - line.count("}")
+            if brace_depth <= 0:
+                in_test_block = False
+                brace_depth = 0
+    return test_lines
 
 
 def is_placeholder_or_localhost_fallback(line: str, host: str) -> bool:
@@ -177,10 +209,9 @@ def main() -> int:
         rel = path.relative_to(REPO_ROOT).as_posix()
         text = path.read_text(encoding="utf-8", errors="ignore")
         lines = text.splitlines()
-        test_start = find_rust_test_start(lines) if path.suffix == ".rs" else len(lines) + 1
+        test_lines = find_rust_test_lines(lines) if path.suffix == ".rs" else set()
 
         for lineno, line in enumerate(lines, start=1):
-            # Ignore generic scheme validation error strings like "must use https://"
             for match in URL_RE.finditer(line):
                 raw = match.group(0)
                 host, url_path = extract_host_and_path(raw)
@@ -188,7 +219,7 @@ def main() -> int:
                     continue
 
                 if host in TEST_OR_LOCAL_HOSTS:
-                    in_test = lineno >= test_start
+                    in_test = lineno in test_lines
                     if in_test or is_placeholder_or_localhost_fallback(line, host):
                         grouped["test/placeholder/local"].add(host)
                         continue

@@ -468,6 +468,15 @@ fn percent_encode_component(s: &str) -> String {
     out
 }
 
+pub(super) fn encode_webdav_rel_path(rel_path: &str) -> String {
+    rel_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(percent_encode_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub struct RemoteStorage {
     http: Client,
     pub(super) cfg: CloudBackupConfig,
@@ -823,12 +832,9 @@ impl RemoteStorage {
                 }
             }
             CloudProvider::Webdav => {
-                let base_chunks = if self.cfg.prefix.is_empty() {
-                    format!("{}/chunks", self.cfg.webdav_url)
-                } else {
-                    format!("{}/{}/chunks", self.cfg.webdav_url, self.cfg.prefix)
-                };
-                let _ = self.webdav_mkcol(&base_chunks).await;
+                let base_chunks = self
+                    .ensure_webdav_dir(&chunks_prefix(&self.cfg.prefix))
+                    .await;
                 let propfind = |url: String, depth: &'static str| {
                     self.http
                         .request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), url)
@@ -925,6 +931,23 @@ impl RemoteStorage {
         Ok(out)
     }
 
+    async fn ensure_webdav_dir(&self, rel_dir: &str) -> String {
+        let enc_segs: Vec<String> = rel_dir
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(percent_encode_component)
+            .collect();
+        for i in 0..enc_segs.len() {
+            let dir_url = format!("{}/{}", self.cfg.webdav_url, enc_segs[..=i].join("/"));
+            let _ = self.webdav_mkcol(&dir_url).await;
+        }
+        if enc_segs.is_empty() {
+            self.cfg.webdav_url.clone()
+        } else {
+            format!("{}/{}", self.cfg.webdav_url, enc_segs.join("/"))
+        }
+    }
+
     async fn webdav_mkcol(&self, url: &str) -> Result<(), String> {
         if self.webdav_known_dirs.read().await.contains(url) {
             return Ok(());
@@ -937,11 +960,13 @@ impl RemoteStorage {
             .await
             .map_err(|e| format!("WebDAV MKCOL failed: {e}"))?;
         let c = resp.status().as_u16();
-        if (200..300).contains(&c) || c == 405 || c == 301 || c == 409 {
+        if (200..300).contains(&c) || c == 405 || c == 301 {
             let mut guard = self.webdav_known_dirs.write().await;
             if guard.len() < 4096 {
                 guard.insert(url.to_owned());
             }
+            Ok(())
+        } else if c == 409 {
             Ok(())
         } else {
             Err(format!("WebDAV MKCOL {url} failed with {c}"))
@@ -1012,12 +1037,11 @@ impl RemoteStorage {
                 }
             }
             CloudProvider::Webdav => {
-                let segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
-                for i in 0..segs.len().saturating_sub(1) {
-                    let dir_url = format!("{}/{}", self.cfg.webdav_url, segs[..=i].join("/"));
-                    let _ = self.webdav_mkcol(&dir_url).await;
+                let enc_rel = encode_webdav_rel_path(rel_path);
+                if let Some((parent_rel, _)) = rel_path.trim_matches('/').rsplit_once('/') {
+                    let _ = self.ensure_webdav_dir(parent_rel).await;
                 }
-                let full_url = format!("{}/{}", self.cfg.webdav_url, rel_path);
+                let full_url = format!("{}/{enc_rel}", self.cfg.webdav_url);
                 let resp = self
                     .http
                     .put(&full_url)
@@ -1103,7 +1127,7 @@ impl RemoteStorage {
                 read_response_bytes_capped(resp, MAX_CLOUD_CHUNK_BYTES, "S3 GET").await
             }
             CloudProvider::Webdav => {
-                let full_url = format!("{}/{}", self.cfg.webdav_url, rel_path);
+                let full_url = format!("{}/{}", self.cfg.webdav_url, encode_webdav_rel_path(rel_path));
                 let resp = self
                     .http
                     .get(&full_url)
@@ -1180,7 +1204,7 @@ impl RemoteStorage {
                 }
             }
             CloudProvider::Webdav => {
-                let full_url = format!("{}/{}", self.cfg.webdav_url, rel_path);
+                let full_url = format!("{}/{}", self.cfg.webdav_url, encode_webdav_rel_path(rel_path));
                 let resp = self
                     .http
                     .delete(&full_url)
@@ -1322,12 +1346,9 @@ impl RemoteStorage {
                 }
             }
             CloudProvider::Webdav => {
-                let base_snaps = if self.cfg.prefix.is_empty() {
-                    format!("{}/snapshots", self.cfg.webdav_url)
-                } else {
-                    format!("{}/{}/snapshots", self.cfg.webdav_url, self.cfg.prefix)
-                };
-                let _ = self.webdav_mkcol(&base_snaps).await;
+                let base_snaps = self
+                    .ensure_webdav_dir(&snapshots_prefix(&self.cfg.prefix))
+                    .await;
                 let resp = self
                     .http
                     .request(
@@ -1437,18 +1458,22 @@ impl RemoteStorage {
             let blob = self.get_object(&rel, gid).await?;
             let is_enc = snap.encrypted;
             let key_owned = encryption_key.map(str::to_owned);
-            let (raw, got) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
-                let raw = decode_chunk_strict(&blob, is_enc, key_owned.as_deref())?;
-                let got = sha256_hex(&raw);
-                Ok((raw, got))
-            })
+            let mut hasher = stream_hasher;
+            let (next_hasher, raw_len, got) = tokio::task::spawn_blocking(
+                move || -> Result<(Sha256, u64, String), String> {
+                    let raw = decode_chunk_strict(&blob, is_enc, key_owned.as_deref())?;
+                    let got = sha256_hex(&raw);
+                    hasher.update(&raw);
+                    Ok((hasher, raw.len() as u64, got))
+                },
+            )
             .await
             .map_err(|e| format!("chunk verify worker failed: {e}"))??;
             if got != *hash {
                 return Err(format!("chunk {hash} hash mismatch (got {got})"));
             }
-            stream_hasher.update(&raw);
-            total_bytes += raw.len() as u64;
+            stream_hasher = next_hasher;
+            total_bytes += raw_len;
         }
         if total_bytes != snap.total_raw_bytes {
             return Err(format!(

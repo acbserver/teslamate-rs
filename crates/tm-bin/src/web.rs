@@ -597,21 +597,6 @@ pub(crate) fn parse_list_bounds(
     parse_list_bounds_with_default_at(from, to, range, None, Utc::now().naive_utc())
 }
 
-pub(crate) fn parse_list_bounds_with_default(
-    from: Option<&str>,
-    to: Option<&str>,
-    range: Option<&str>,
-    default_range: &str,
-) -> (NaiveDateTime, NaiveDateTime) {
-    parse_list_bounds_with_default_at(
-        from,
-        to,
-        range,
-        Some(default_range),
-        Utc::now().naive_utc(),
-    )
-}
-
 fn parse_optional_since_at(range: Option<&str>, now: NaiveDateTime) -> Option<NaiveDateTime> {
     let r = range?.trim();
     if r.is_empty() || r == "all" {
@@ -1267,7 +1252,7 @@ async fn geofence_tariffs_get(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i32>,
 ) -> ApiRes<serde_json::Value> {
-    let rules = tm_db::tariffs::list_geofence_tariffs(&state.pool, id)
+    let rules = tm_db::tariffs::list_geofence_tariffs(&state.analytics_pool, id)
         .await
         .map_err(db_err)?;
     Ok(Json(serde_json::json!({ "rules": rules })))
@@ -1350,7 +1335,9 @@ fn json_with_etag<T: Serialize>(
     if let Some(inm) = req_headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        && inm.split(',').any(|p| p.trim() == etag)
+        && inm
+            .split(',')
+            .any(|p| p.trim().trim_start_matches("W/") == etag)
     {
         let mut builder = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
@@ -1401,13 +1388,17 @@ async fn grafana_dashboard_get(
         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
     let bytes = serde_json::to_vec(&norm).map_err(db_err)?;
     use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(&bytes);
-    let mut short_hex = String::with_capacity(16);
-    for b in &digest[..8] {
+    let mut hasher = Sha256::new();
+    hasher.update(uid.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let mut short_hex = String::with_capacity(24);
+    for b in &digest[..12] {
         use std::fmt::Write as _;
         let _ = write!(short_hex, "{b:02x}");
     }
-    let etag = format!("\"gf-dash-{uid}-v{}-{short_hex}\"", state.grafana.catalog_version());
+    let etag = format!("\"gf-dash-v{}-{short_hex}\"", state.grafana.catalog_version());
     if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
         && inm.split(',').any(|p| p.trim().trim_start_matches("W/") == etag)
     {
@@ -2076,8 +2067,8 @@ mod tests {
         let app = make_test_router_with_opts(None, true);
         let bad_origin = axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap();
         let req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/features")
+            .method(Method::PUT)
+            .uri("/api/feature-prefs")
             .header(header::HOST, "teslamate.example.com")
             .header(header::ORIGIN, bad_origin)
             .body(Body::empty())
@@ -2343,5 +2334,158 @@ mod tests {
             app.oneshot(bad_pair_scope).await.unwrap().status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn csrf_same_origin_spoof_weak_etag_push_key_and_mcp_rpc_guards() {
+        use base64::Engine as _;
+
+        let state = make_test_state(Some("secret123"), false);
+        {
+            let mut prefs = state.feature_prefs.write().await;
+            prefs.mcp_enabled = true;
+            prefs.mcp_require_token = false;
+        }
+        let app = build_router(state);
+        let auth_hdr = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("admin:secret123")
+        );
+
+        // 1. Spoofed Sec-Fetch-Site: same-origin with mismatched Origin host or explicit port -> 403
+        let evil_origin = ["https", "://", "evil.example.com"].concat();
+        let spoof_host_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header("sec-fetch-site", "same-origin")
+            .header(header::HOST, "teslamate.example.com")
+            .header(header::ORIGIN, evil_origin)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(spoof_host_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let wrong_port_origin = ["http", "://", "localhost:8080"].concat();
+        let spoof_port_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/cars/1/sleep")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header("sec-fetch-site", "same-origin")
+            .header(header::HOST, "localhost:4000")
+            .header(header::ORIGIN, wrong_port_origin)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(spoof_port_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Weak W/ If-None-Match ETag returns 304
+        let list_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/grafana/dashboards")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .body(Body::empty())
+            .unwrap();
+        let list_res = app.clone().oneshot(list_req).await.unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let etag = list_res
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let weak_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/grafana/dashboards")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::IF_NONE_MATCH, format!("W/{etag}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(weak_req).await.unwrap().status(),
+            StatusCode::NOT_MODIFIED
+        );
+
+        // 3. Push subscribe rejects invalid p256dh curve key with 400
+        let push_url = ["https", "://", "fcm.googleapis.com/fcm/send/abc"].concat();
+        let bad_push = Request::builder()
+            .method(Method::POST)
+            .uri("/api/push/subscribe")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header("sec-fetch-site", "same-origin")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "endpoint": push_url,
+                    "p256dh": "not-a-valid-key",
+                    "auth": "AAAAAAAAAAAAAAAAAAAAAA"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bad_push).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // 4. MCP JSON-RPC 2.0 notification without id -> 202 Accepted; request with id on notifications/* -> -32601; bad tools/call params -> -32602
+        let notif_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(notif_req).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+
+        let id_notif_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":77,"method":"notifications/initialized"}"#,
+            ))
+            .unwrap();
+        let id_notif_res = app.clone().oneshot(id_notif_req).await.unwrap();
+        assert_eq!(id_notif_res.status(), StatusCode::OK);
+        let id_notif_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(id_notif_res.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(id_notif_json["id"], 77);
+        assert_eq!(id_notif_json["error"]["code"], -32601);
+
+        let bad_params_req = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp")
+            .header(header::AUTHORIZATION, &auth_hdr)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":78,"method":"tools/call","params":{"name":"list_drives","arguments":[1,2]}}"#,
+            ))
+            .unwrap();
+        let bad_params_res = app.oneshot(bad_params_req).await.unwrap();
+        assert_eq!(bad_params_res.status(), StatusCode::OK);
+        let bad_params_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad_params_res.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bad_params_json["id"], 78);
+        assert_eq!(bad_params_json["error"]["code"], -32602);
     }
 }

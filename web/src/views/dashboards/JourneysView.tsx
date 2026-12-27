@@ -71,6 +71,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   const uTemp = settings.unit_of_temperature;
   const prevCarIdRef = useRef(carId);
   const carEpochRef = useRef(0);
+  const pickerSeqRef = useRef(0);
   const aliveRef = useRef(true);
   useEffect(() => {
     aliveRef.current = true;
@@ -212,15 +213,22 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   }
 
   async function openCreateModal() {
+    const reqEpoch = carEpochRef.current;
+    const seq = ++pickerSeqRef.current;
     setCreateOpen(true);
     setNewTitle('');
     setNewNotes('');
     setPickedIds([]);
+    setRecentDrives([]);
     try {
       const list = await api.drivesPicker(carId, { range: '90d' });
-      setRecentDrives(list.slice(0, 50));
+      if (aliveRef.current && carEpochRef.current === reqEpoch && pickerSeqRef.current === seq) {
+        setRecentDrives(list.slice(0, 50));
+      }
     } catch {
-      setRecentDrives([]);
+      if (aliveRef.current && carEpochRef.current === reqEpoch && pickerSeqRef.current === seq) {
+        setRecentDrives([]);
+      }
     }
   }
 

@@ -18,6 +18,72 @@ export interface ShareCardData {
   footerRight?: string;
 }
 
+export function truncateCodePoints(text: string, maxChars: number, ellipsis = ''): string {
+  const cps = Array.from(text);
+  if (cps.length <= maxChars) return text;
+  return `${cps.slice(0, Math.max(0, maxChars)).join('')}${ellipsis}`;
+}
+
+export function computeRouteProjection(
+  segments: [number, number][][],
+  x: number,
+  y: number,
+  w: number,
+  h: number
+): {
+  validSegments: [number, number][][];
+  project: (lat: number, lon: number) => [number, number];
+} | null {
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  const validSegments: [number, number][][] = [];
+
+  for (const seg of segments) {
+    const clean: [number, number][] = [];
+    for (const pt of seg) {
+      if (
+        Array.isArray(pt) &&
+        Number.isFinite(pt[0]) &&
+        Number.isFinite(pt[1]) &&
+        pt[0] >= -90 &&
+        pt[0] <= 90 &&
+        pt[1] >= -180 &&
+        pt[1] <= 180
+      ) {
+        const [lat, lon] = pt;
+        clean.push([lat, lon]);
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+        if (lon < minLon) minLon = lon;
+        if (lon > maxLon) maxLon = lon;
+      }
+    }
+    if (clean.length > 0) {
+      validSegments.push(clean);
+    }
+  }
+  if (!Number.isFinite(minLat) || validSegments.length === 0) return null;
+
+  const latSpan = Math.max(maxLat - minLat, 0.002);
+  const cosLat = Math.max(0.1, Math.cos(((minLat + maxLat) / 2) * (Math.PI / 180)));
+  const lonSpan = Math.max((maxLon - minLon) * cosLat, 0.002);
+  const scale = Math.min(w / lonSpan, h / latSpan);
+  const drawW = lonSpan * scale;
+  const drawH = latSpan * scale;
+  const ox = x + (w - drawW) / 2;
+  const oy = y + (h - drawH) / 2;
+
+  return {
+    validSegments,
+    project: (lat: number, lon: number): [number, number] => [
+      ox + (lon - minLon) * cosLat * scale,
+      oy + (maxLat - lat) * scale,
+    ],
+  };
+}
+
 function getThemePalette(): {
   bg1: string;
   bg2: string;
@@ -146,15 +212,19 @@ export function renderShareCardCanvas(data: ShareCardData): HTMLCanvasElement {
   if (data.subtitle) {
     ctx.fillStyle = p.muted;
     ctx.font = '500 32px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    ctx.fillText(data.subtitle.slice(0, 56), PAD, y + 6);
+    ctx.fillText(truncateCodePoints(data.subtitle, 56), PAD, y + 6);
     y += 62;
   } else {
     y += 24;
   }
 
   // Visual block: route silhouette or mini bar chart
-  const hasRoute = data.routeSegments && data.routeSegments.some((s) => s.length >= 2);
-  const hasBars = data.bars && data.bars.some((b) => b.value > 0);
+  const hasRoute =
+    data.routeSegments &&
+    data.routeSegments.some(
+      (s) => s.filter((pt) => Number.isFinite(pt[0]) && Number.isFinite(pt[1])).length >= 2
+    );
+  const hasBars = data.bars && data.bars.some((b) => Number.isFinite(b.value) && b.value > 0);
   if (hasRoute || hasBars) {
     const boxY = y + 18;
     const boxH = 470;
@@ -201,7 +271,8 @@ export function renderShareCardCanvas(data: ShareCardData): HTMLCanvasElement {
 
     ctx.fillStyle = st.accent ? p.accent : p.text;
     ctx.font = '800 54px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    const val = st.value.length > 14 ? `${st.value.slice(0, 13)}…` : st.value;
+    const val =
+      Array.from(st.value).length > 14 ? truncateCodePoints(st.value, 13, '…') : st.value;
     ctx.fillText(val, x + 32, cy + 128);
   });
 
@@ -271,33 +342,9 @@ function drawRouteSilhouette(
   h: number,
   accent: string
 ) {
-  let minLat = Infinity;
-  let maxLat = -Infinity;
-  let minLon = Infinity;
-  let maxLon = -Infinity;
-  for (const seg of segments) {
-    for (const [lat, lon] of seg) {
-      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
-      if (lat < minLat) minLat = lat;
-      if (lat > maxLat) maxLat = lat;
-      if (lon < minLon) minLon = lon;
-      if (lon > maxLon) maxLon = lon;
-    }
-  }
-  if (!Number.isFinite(minLat)) return;
-  const latSpan = Math.max(maxLat - minLat, 0.002);
-  const cosLat = Math.cos(((minLat + maxLat) / 2) * (Math.PI / 180));
-  const lonSpan = Math.max((maxLon - minLon) * cosLat, 0.002);
-  const scale = Math.min(w / lonSpan, h / latSpan);
-  const drawW = lonSpan * scale;
-  const drawH = latSpan * scale;
-  const ox = x + (w - drawW) / 2;
-  const oy = y + (h - drawH) / 2;
-
-  const project = (lat: number, lon: number): [number, number] => [
-    ox + (lon - minLon) * cosLat * scale,
-    oy + (maxLat - lat) * scale,
-  ];
+  const proj = computeRouteProjection(segments, x, y, w, h);
+  if (!proj) return;
+  const { validSegments, project } = proj;
 
   ctx.save();
   ctx.lineJoin = 'round';
@@ -306,7 +353,7 @@ function drawRouteSilhouette(
   ctx.lineWidth = 10;
   ctx.shadowColor = accent;
   ctx.shadowBlur = 18;
-  for (const seg of segments) {
+  for (const seg of validSegments) {
     if (seg.length < 2) continue;
     ctx.beginPath();
     seg.forEach(([lat, lon], idx) => {
@@ -317,16 +364,16 @@ function drawRouteSilhouette(
     ctx.stroke();
   }
   ctx.shadowBlur = 0;
-  const firstSeg = segments.find((s) => s.length > 0);
-  const lastSeg = [...segments].reverse().find((s) => s.length > 0);
-  if (firstSeg) {
+  const firstSeg = validSegments[0];
+  const lastSeg = validSegments[validSegments.length - 1];
+  if (firstSeg && firstSeg.length > 0) {
     const [sx, sy] = project(firstSeg[0][0], firstSeg[0][1]);
     ctx.fillStyle = '#22c55e';
     ctx.beginPath();
     ctx.arc(sx, sy, 12, 0, Math.PI * 2);
     ctx.fill();
   }
-  if (lastSeg) {
+  if (lastSeg && lastSeg.length > 0) {
     const lp = lastSeg[lastSeg.length - 1];
     const [ex, ey] = project(lp[0], lp[1]);
     ctx.fillStyle = '#ef4444';
@@ -347,18 +394,21 @@ function drawMiniBars(
   accent: string,
   muted: string
 ) {
-  const maxVal = Math.max(...bars.map((b) => b.value), 1);
+  if (bars.length === 0) return;
+  const safeVals = bars.map((b) => (Number.isFinite(b.value) && b.value > 0 ? b.value : 0));
+  const maxVal = Math.max(...safeVals, 1);
   const count = bars.length;
   const step = w / count;
   const bw = Math.max(8, step * 0.62);
 
   bars.forEach((b, idx) => {
-    const bh = Math.max(4, (b.value / maxVal) * h);
+    const v = safeVals[idx];
+    const bh = Math.max(4, (v / maxVal) * h);
     const bx = x + idx * step + (step - bw) / 2;
     const by = y + h - bh;
     drawRoundedRect(ctx, bx, by, bw, bh, Math.min(8, bw / 2));
     ctx.fillStyle = accent;
-    ctx.globalAlpha = b.value > 0 ? 0.92 : 0.25;
+    ctx.globalAlpha = v > 0 ? 0.92 : 0.25;
     ctx.fill();
     ctx.globalAlpha = 1;
 
