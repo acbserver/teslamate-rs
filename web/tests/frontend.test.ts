@@ -47,6 +47,16 @@ import {
 } from '../src/lib/storage';
 import { fmtLen, fmtPress, fmtTemp, type ColumnarDataFrame } from '../src/lib/api';
 import { getUiDictionaries } from '../src/lib/i18n';
+import {
+  CHUNK_RELOAD_COOLDOWN_MS,
+  canTriggerChunkReload,
+  createChunkLoader,
+  detectServerBuildSkew,
+  extractModuleEntryAsset,
+  isChunkLoadError,
+  markChunkReloadTriggered,
+  normalizeEntryAssetName,
+} from '../src/lib/lazyChunk';
 import { computeRouteProjection, truncateCodePoints } from '../src/lib/shareCard';
 import { replaceTitleVars, selectTargetColumns } from '../src/components/grafana/utils';
 
@@ -663,4 +673,88 @@ test('fmtLen uses exact 1.609344 km/mi factor and UI dictionaries maintain 100% 
       `i18n placeholder mismatch on key ${k}`
     );
   }
+});
+
+test('lazyChunk unifies dynamic import caching, stale-deployment skew detection, and loop-proof reload cooldown', async () => {
+  assert.equal(
+    isChunkLoadError(new TypeError('Failed to fetch dynamically imported module: ./assets/GeofencesView-OLD.js')),
+    true
+  );
+  assert.equal(isChunkLoadError(new Error('Importing a module script failed.')), true);
+  assert.equal(isChunkLoadError(new Error('error loading dynamically imported module')), true);
+  assert.equal(isChunkLoadError(new Error('Unable to preload CSS for ./assets/OsmMapImpl.css')), true);
+  assert.equal(isChunkLoadError(new Error('Validation failed: invalid latitude')), false);
+
+  const htmlV10 =
+    '<!doctype html><html><head><script src="./theme-init.js"></script><script type="module" crossorigin src="./assets/index-8NqsyxPs.js"></script></head></html>';
+  const htmlV11 =
+    '<!doctype html><html><head><script src="./assets/index-CvMnwJqb.js?v=1" type="module"></script></head></html>';
+  assert.equal(extractModuleEntryAsset(htmlV10), 'index-8NqsyxPs.js');
+  assert.equal(extractModuleEntryAsset(htmlV11), 'index-CvMnwJqb.js');
+  assert.equal(normalizeEntryAssetName('/hassio/ingress/abc/assets/index-CvMnwJqb.js?x=1#y'), 'index-CvMnwJqb.js');
+
+  // Same build -> no reload
+  assert.equal(
+    await detectServerBuildSkew('index-CvMnwJqb.js', async () => htmlV11),
+    'none'
+  );
+  // Server upgraded and plain ./ already serves new HTML -> standard reload
+  assert.equal(
+    await detectServerBuildSkew('index-8NqsyxPs.js', async () => htmlV11),
+    'reload'
+  );
+  // Server upgraded while proxy cached plain ./ -> cache-busting reload
+  assert.equal(
+    await detectServerBuildSkew('index-8NqsyxPs.js', async (bust) => (bust ? htmlV11 : htmlV10)),
+    'bust_reload'
+  );
+
+  // Cooldown prevents infinite reload loops
+  const store = makeMemoryStorage();
+  assert.equal(canTriggerChunkReload(100_000, store, 0), true);
+  markChunkReloadTriggered(100_000, store);
+  assert.equal(canTriggerChunkReload(100_000 + 5_000, store, 100_000), false);
+  assert.equal(
+    canTriggerChunkReload(100_000 + CHUNK_RELOAD_COOLDOWN_MS + 1, store, 100_000),
+    true
+  );
+
+  // createChunkLoader deduplicates concurrent loads, skips recovery on background preload, and caches after retry
+  let calls = 0;
+  const recoverCalls: boolean[] = [];
+  const loader = createChunkLoader(
+    async () => {
+      calls += 1;
+      if (calls <= 2) {
+        throw new TypeError('Failed to fetch dynamically imported module');
+      }
+      return { view: 'GeofencesView' };
+    },
+    async (_err, force) => {
+      recoverCalls.push(force);
+      return false;
+    }
+  );
+
+  // 1) Background preload failure never triggers unprompted page reload
+  loader.preload();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls, 1);
+  assert.deepEqual(recoverCalls, []);
+  assert.equal(loader.getCached(), null);
+
+  // 2) Active mount failure invokes recoverFn(err, false)
+  await assert.rejects(() => loader.load(), /Failed to fetch dynamically imported module/);
+  assert.equal(calls, 2);
+  assert.deepEqual(recoverCalls, [false]);
+
+  // 3) Manual retry succeeds and caches permanently across concurrent callers
+  const [r1, r2] = await Promise.all([
+    loader.load({ manualRetry: true }),
+    loader.load({ manualRetry: true }),
+  ]);
+  assert.deepEqual(r1, { view: 'GeofencesView' });
+  assert.equal(r1, r2);
+  assert.equal(calls, 3);
+  assert.deepEqual(loader.getCached(), { view: 'GeofencesView' });
 });

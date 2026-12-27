@@ -1,6 +1,7 @@
 import type { ComponentType } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { safeGetItem, safeSetItem } from './lib/storage';
+import { createChunkLoader } from './lib/lazyChunk';
 import {
   api,
   BootstrapData,
@@ -19,33 +20,21 @@ type DashboardsHostProps = Parameters<typeof import('./views/dashboards/Dashboar
 type GeofencesViewProps = Parameters<typeof import('./views/GeofencesView').GeofencesView>[0];
 type SettingsViewProps = Parameters<typeof import('./views/SettingsView').SettingsView>[0];
 
-function makeLazyView<P extends object>(loader: () => Promise<ComponentType<P>>) {
-  let cached: ComponentType<P> | null = null;
-  let pending: Promise<ComponentType<P>> | null = null;
-  const load = () => {
-    if (cached) return Promise.resolve(cached);
-    if (!pending) {
-      pending = loader()
-        .then((comp) => {
-          cached = comp;
-          return comp;
-        })
-        .catch((err) => {
-          pending = null;
-          throw err;
-        });
-    }
-    return pending;
-  };
+function makeLazyView<P extends { lang?: Lang }>(importer: () => Promise<ComponentType<P>>) {
+  const chunk = createChunkLoader(importer);
   const LazyView = function LazyView(props: P) {
-    const [Mod, setMod] = useState<ComponentType<P> | null>(() => cached);
+    const [Mod, setMod] = useState<ComponentType<P> | null>(() => chunk.getCached());
     const [failed, setFailed] = useState(false);
     const [attempt, setAttempt] = useState(0);
+    const uiLang: Lang =
+      props.lang ??
+      normalizeLang(typeof document !== 'undefined' ? document.documentElement.lang : 'en');
     useEffect(() => {
       if (Mod && attempt === 0) return;
       let alive = true;
       setFailed(false);
-      load()
+      chunk
+        .load({ manualRetry: attempt > 0 })
         .then((comp) => {
           if (alive) setMod(() => comp);
         })
@@ -59,13 +48,13 @@ function makeLazyView<P extends object>(loader: () => Promise<ComponentType<P>>)
     if (failed) {
       return (
         <div class="box has-text-centered py-5">
-          <p class="has-text-danger is-size-7 mb-3">Failed to load view chunk.</p>
+          <p class="has-text-danger is-size-7 mb-3">{t(uiLang, 'common.chunk_load_failed')}</p>
           <button
             type="button"
             class="button is-small is-primary is-light"
             onClick={() => setAttempt((n) => n + 1)}
           >
-            Retry
+            {t(uiLang, 'common.retry')}
           </button>
         </div>
       );
@@ -80,9 +69,7 @@ function makeLazyView<P extends object>(loader: () => Promise<ComponentType<P>>)
     }
     return <Mod {...props} />;
   } as ((props: P) => any) & { preload: () => void };
-  LazyView.preload = () => {
-    load().catch(() => {});
-  };
+  LazyView.preload = chunk.preload;
   return LazyView;
 }
 
@@ -450,6 +437,26 @@ export function App() {
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+
+  const hasBoot = Boolean(boot);
+  useEffect(() => {
+    if (!hasBoot || typeof window === 'undefined') return;
+    const preloadAllViews = () => {
+      LazyDashboardsHost.preload();
+      LazyGeofencesView.preload();
+      LazySettingsView.preload();
+    };
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      const idleId = win.requestIdleCallback(preloadAllViews, { timeout: 2000 });
+      return () => win.cancelIdleCallback?.(idleId);
+    }
+    const timer = window.setTimeout(preloadAllViews, 1200);
+    return () => window.clearTimeout(timer);
+  }, [hasBoot]);
 
   useEffect(() => {
     const curDash = dashList.find((d) => d.uid === dashUid);

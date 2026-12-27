@@ -509,6 +509,7 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
               circleMeters={radius}
               clickable
               showGcjToggle
+              lang={lang}
               onClickCoord={(lat, lon) => {
                 setLatDraft(lat.toFixed(6));
                 setLonDraft(lon.toFixed(6));

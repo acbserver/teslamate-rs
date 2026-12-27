@@ -9,7 +9,12 @@ import {
   GlobalSettings,
   MaintenanceReport,
 } from '../lib/api';
+import { createChunkLoader } from '../lib/lazyChunk';
 import { Lang, t } from '../lib/i18n';
+
+const journeysChunk = createChunkLoader<ComponentType<any>>(() =>
+  import('./dashboards/JourneysView').then((m) => m.JourneysView)
+);
 
 interface Props {
   carId: number;
@@ -42,7 +47,11 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [journeysOpen, setJourneysOpen] = useState(false);
-  const [JourneysComp, setJourneysComp] = useState<ComponentType<any> | null>(null);
+  const [JourneysComp, setJourneysComp] = useState<ComponentType<any> | null>(() =>
+    journeysChunk.getCached()
+  );
+  const [journeysFailed, setJourneysFailed] = useState(false);
+  const [journeysAttempt, setJourneysAttempt] = useState(0);
   const [selectedShort, setSelectedShort] = useState<number[]>([]);
   const [srcCar, setSrcCar] = useState<number>(cars[0]?.car.id ?? carId);
   const [dstCar, setDstCar] = useState<number>(cars[1]?.car.id ?? carId);
@@ -94,13 +103,19 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
   useEffect(() => {
     if (!journeysOpen || JourneysComp) return;
     let alive = true;
-    import('./dashboards/JourneysView').then((m) => {
-      if (alive) setJourneysComp(() => m.JourneysView);
-    });
+    setJourneysFailed(false);
+    journeysChunk
+      .load({ manualRetry: journeysAttempt > 0 })
+      .then((comp) => {
+        if (alive) setJourneysComp(() => comp);
+      })
+      .catch(() => {
+        if (alive) setJourneysFailed(true);
+      });
     return () => {
       alive = false;
     };
-  }, [journeysOpen, JourneysComp]);
+  }, [journeysOpen, JourneysComp, journeysAttempt]);
 
   useEffect(() => {
     return () => {
@@ -480,7 +495,18 @@ export function DataManagementView({ carId, cars, settings, prefs, lang = 'en', 
             </button>
             {journeysOpen && (
               <div class="mt-3 pt-3" style={{ borderTop: '1px solid var(--tm-border)' }}>
-                {!JourneysComp ? (
+                {journeysFailed ? (
+                  <div class="has-text-centered py-4">
+                    <p class="has-text-danger is-size-7 mb-2">{t(lang, 'common.chunk_load_failed')}</p>
+                    <button
+                      type="button"
+                      class="button is-small is-primary is-light"
+                      onClick={() => setJourneysAttempt((n) => n + 1)}
+                    >
+                      {t(lang, 'common.retry')}
+                    </button>
+                  </div>
+                ) : !JourneysComp ? (
                   <div class="has-text-centered py-4 is-size-7 has-text-grey">{t(lang, 'common.loading')}</div>
                 ) : (
                   <JourneysComp

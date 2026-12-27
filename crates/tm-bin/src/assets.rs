@@ -36,7 +36,7 @@ pub async fn serve_static(uri: Uri, req_headers: HeaderMap) -> Response {
     let cache_ctrl = if asset.immutable {
         "public, max-age=31536000, immutable"
     } else {
-        "no-cache"
+        "no-cache, max-age=0, must-revalidate"
     };
 
     if let Some(inm) = req_headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok())
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(
             resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-            Some("no-cache")
+            Some("no-cache, max-age=0, must-revalidate")
         );
         assert_eq!(
             resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),

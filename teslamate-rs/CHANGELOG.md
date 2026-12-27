@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.12
+
+- **Unified Dynamic Chunk Loader, Version-Skew Auto-Recovery & Shell Cache Hardening (`web`, `tm-bin`)**:
+  - Consolidated 4 separate dynamic-import chunk loaders (`App.tsx` `makeLazyView`, `LazyEChart.tsx`, `GrafanaWidgets.tsx` `OsmMap`, and `DataManagementView.tsx` `JourneysView`) onto a single `createChunkLoader` pipeline (`web/src/lib/lazyChunk.ts`) with `vite:preloadError` handling (`installChunkPreloadRecovery`), live `index.html` entry-hash skew detection (`detectServerBuildSkew`), proxy cache-busting fallback (`?_tm_v=`, automatically stripped via `history.replaceState` after boot while preserving `#/geo-fences` and all hash routes), and a 15-second `sessionStorage`/in-memory reload cooldown (`CHUNK_RELOAD_COOLDOWN_MS`) that eliminates `"Failed to load view chunk."` across hot binary upgrades without reload loops.
+  - Added idle post-bootstrap background preloading (`requestIdleCallback` / `1.2s` fallback) of `DashboardsHost`, `GeofencesView`, and `SettingsView` shells (keeping heavy `echarts` and `leaflet` bundles strictly lazy behind `IntersectionObserver`), localized all chunk/chart/map failure & retry controls (`common.chunk_load_failed`, `common.map_load_failed`, `common.chart_load_failed`, `455` bilingual keys with 100% `ZH_UI`/`EN_UI` parity), and hardened non-immutable shell `Cache-Control` headers (`/index.html`, `/sw.js`, `/manifest.webmanifest`, `/theme-init.js`) to `no-cache, max-age=0, must-revalidate` in `crates/tm-bin/src/assets.rs`.
+
 ## 0.9.11
 
 - **2-Worker Tokio Zero-Blocking I/O, Cloud Backup & State-Machine Precision (`tm-core`, `tm-io`, `tm-bin`, `scripts`)**:

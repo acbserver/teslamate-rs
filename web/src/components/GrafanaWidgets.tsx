@@ -1,7 +1,9 @@
 import { ComponentType } from 'preact';
 import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import type { OverviewStateSpan, TimeRangeQuery, VehicleSummary } from '../lib/api';
-import { Lang, t, translateVehicleState } from '../lib/i18n';
+import { Lang, normalizeLang, t, translateVehicleState } from '../lib/i18n';
+import { createChunkLoader } from '../lib/lazyChunk';
+import { safeGetItem } from '../lib/storage';
 import {
   VALID_RANGE_PRESETS,
   isReversedTimeBounds,
@@ -564,35 +566,29 @@ export function TimeRangeBar({
   );
 }
 
-let cachedOsmMap: ComponentType<OsmMapProps> | null = null;
-let osmMapPromise: Promise<{ default: ComponentType<OsmMapProps> }> | null = null;
-function loadOsmMap() {
-  if (!osmMapPromise) {
-    osmMapPromise = import('./OsmMapImpl')
-      .then((m) => {
-        cachedOsmMap = m.default;
-        return m;
-      })
-      .catch((err) => {
-        osmMapPromise = null;
-        throw err;
-      });
-  }
-  return osmMapPromise;
-}
+const osmMapChunk = createChunkLoader<ComponentType<OsmMapProps>>(() =>
+  import('./OsmMapImpl').then((m) => m.default)
+);
 
 export function preloadOsmMap() {
-  loadOsmMap().catch(() => {});
+  osmMapChunk.preload();
 }
 
 export function OsmMap(props: OsmMapProps) {
   const boxRef = useRef<HTMLDivElement>(null);
   const [nearView, setNearView] = useState(
-    () => Boolean(cachedOsmMap) || typeof IntersectionObserver === 'undefined'
+    () => Boolean(osmMapChunk.getCached()) || typeof IntersectionObserver === 'undefined'
   );
-  const [Comp, setComp] = useState<ComponentType<OsmMapProps> | null>(() => cachedOsmMap);
+  const [Comp, setComp] = useState<ComponentType<OsmMapProps> | null>(() =>
+    osmMapChunk.getCached()
+  );
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const uiLang: Lang =
+    props.lang ??
+    normalizeLang(
+      safeGetItem('tm-lang') || (typeof document !== 'undefined' ? document.documentElement.lang : 'en')
+    );
 
   useEffect(() => {
     if (nearView) return;
@@ -618,9 +614,10 @@ export function OsmMap(props: OsmMapProps) {
     if (!nearView || Comp) return;
     let alive = true;
     setFailed(false);
-    loadOsmMap()
-      .then((m) => {
-        if (alive) setComp(() => m.default);
+    osmMapChunk
+      .load({ manualRetry: attempt > 0 })
+      .then((loaded) => {
+        if (alive) setComp(() => loaded);
       })
       .catch(() => {
         if (alive) setFailed(true);
@@ -638,15 +635,16 @@ export function OsmMap(props: OsmMapProps) {
     return (
       <div
         ref={boxRef}
-        class="tm-osm-map-wrap is-flex is-align-items-center is-justify-content-center"
+        class="tm-osm-map-wrap is-flex is-flex-direction-column is-align-items-center is-justify-content-center is-size-7 has-text-danger"
         style={boxStyle}
       >
+        <span>{t(uiLang, 'common.map_load_failed')}</span>
         <button
           type="button"
-          class="button is-small is-light"
+          class="button is-small is-light mt-2"
           onClick={() => setAttempt((n) => n + 1)}
         >
-          Retry map
+          {t(uiLang, 'common.retry')}
         </button>
       </div>
     );

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { EChartsCoreOption } from 'echarts/core';
+import { createChunkLoader } from '../lib/lazyChunk';
 import { Lang, t } from '../lib/i18n';
 
 export interface LazyEChartProps {
@@ -11,27 +12,12 @@ export interface LazyEChartProps {
   lang?: Lang;
 }
 
-let cachedEChart: ((props: LazyEChartProps) => any) | null = null;
-let pendingLoad: Promise<(props: LazyEChartProps) => any> | null = null;
-
-function loadEChart(): Promise<(props: LazyEChartProps) => any> {
-  if (cachedEChart) return Promise.resolve(cachedEChart);
-  if (!pendingLoad) {
-    pendingLoad = import('./EChart')
-      .then((m) => {
-        cachedEChart = m.EChart;
-        return cachedEChart;
-      })
-      .catch((err) => {
-        pendingLoad = null;
-        throw err;
-      });
-  }
-  return pendingLoad;
-}
+const echartChunk = createChunkLoader<(props: LazyEChartProps) => any>(() =>
+  import('./EChart').then((m) => m.EChart)
+);
 
 export function preloadEChart() {
-  loadEChart().catch(() => {});
+  echartChunk.preload();
 }
 
 export function LazyEChart({
@@ -44,9 +30,11 @@ export function LazyEChart({
 }: LazyEChartProps) {
   const boxRef = useRef<HTMLDivElement>(null);
   const [nearView, setNearView] = useState(
-    () => Boolean(eager) || typeof IntersectionObserver === 'undefined'
+    () => Boolean(eager) || Boolean(echartChunk.getCached()) || typeof IntersectionObserver === 'undefined'
   );
-  const [Comp, setComp] = useState<((props: LazyEChartProps) => any) | null>(() => cachedEChart);
+  const [Comp, setComp] = useState<((props: LazyEChartProps) => any) | null>(() =>
+    echartChunk.getCached()
+  );
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
@@ -73,7 +61,8 @@ export function LazyEChart({
   useEffect(() => {
     if (!nearView || Comp || loadErr) return;
     let alive = true;
-    loadEChart()
+    echartChunk
+      .load({ manualRetry: retryNonce > 0 })
       .then((loaded) => {
         if (alive) {
           setLoadErr(null);
@@ -97,7 +86,7 @@ export function LazyEChart({
         style={{ height: `${height}px` }}
         class="is-size-7 has-text-danger is-flex is-flex-direction-column is-justify-content-center is-align-items-center"
       >
-        <span>{lang === 'zh' ? '图表脚本加载失败' : 'Failed to load chart module'}</span>
+        <span>{t(lang, 'common.chart_load_failed')}</span>
         <button
           type="button"
           class="button is-small is-light mt-2"

@@ -52,6 +52,9 @@ const ZH_UI: Record<string, string> = {
   'common.disabled': '已停用',
   'common.retry': '重试',
   'common.load_failed': '加载失败',
+  'common.chunk_load_failed': '页面模块加载失败（可能刚完成版本更新），请点击重试刷新。',
+  'common.map_load_failed': '地图组件加载失败',
+  'common.chart_load_failed': '图表组件加载失败',
   'common.query_failed': '查询失败',
   'common.partial_data': '部分数据加载失败',
 
@@ -543,6 +546,9 @@ const EN_UI: Record<string, string> = {
   'common.disabled': 'Disabled',
   'common.retry': 'Retry',
   'common.load_failed': 'Failed to load',
+  'common.chunk_load_failed': 'Failed to load view module (the app may have been updated). Click Retry to reload.',
+  'common.map_load_failed': 'Failed to load map module',
+  'common.chart_load_failed': 'Failed to load chart module',
   'common.query_failed': 'Query failed',
   'common.partial_data': 'Partial data unavailable',
 
