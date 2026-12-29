@@ -82,7 +82,12 @@ pub fn classify_refresh_error(status: u16, body: &str) -> ApiError {
     {
         ApiError::Unauthorized
     } else {
-        ApiError::OAuth(format!("HTTP {status}: {body}"))
+        // Cap the echoed body: a WAF/CDN HTML page can be up to the 64 KiB read cap and would
+        // otherwise be copied verbatim into logs, the accounts API error and `last_error`.
+        ApiError::OAuth(format!(
+            "HTTP {status}: {}",
+            crate::owner_api::trunc_body(body.trim())
+        ))
     }
 }
 
@@ -176,5 +181,13 @@ mod tests {
             classify_refresh_error(403, "cloudflare waf block"),
             ApiError::OAuth(_)
         ));
+        let huge_html = format!("<html>{}é</html>", "x".repeat(70_000));
+        match classify_refresh_error(503, &huge_html) {
+            ApiError::OAuth(msg) => {
+                assert!(msg.starts_with("HTTP 503: <html>"));
+                assert!(msg.len() <= 600, "oauth error body not capped: {} bytes", msg.len());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }
