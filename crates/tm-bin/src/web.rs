@@ -2202,6 +2202,93 @@ mod tests {
         assert_eq!(app.oneshot(bad_scheme).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
 
+    fn csrf_post(headers: &[(&str, &str)]) -> Request<Body> {
+        let mut b = Request::builder().method(Method::POST).uri("/api/cars/1/sleep");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_fnos_style_proxy_with_trust_proxy_headers() {
+        // fnOS / FN Connect: Host rewritten to the upstream, public authority in X-Forwarded-*.
+        let app = make_test_router_with_opts(None, true);
+        let ok = csrf_post(&[
+            ("host", "127.0.0.1:4000"),
+            ("x-forwarded-host", "192.0.2.10:5666"),
+            ("x-forwarded-proto", "http"),
+            ("origin", "http://192.0.2.10:5666"),
+        ]);
+        assert_eq!(app.clone().oneshot(ok).await.unwrap().status(), StatusCode::OK);
+
+        // Proxy stripped the public port from both Host and X-Forwarded-Host; a modern
+        // browser's Sec-Fetch-Site: same-origin lets the host-only match through.
+        let ok_stripped = csrf_post(&[
+            ("host", "192.0.2.10"),
+            ("x-forwarded-host", "192.0.2.10"),
+            ("x-forwarded-proto", "http"),
+            ("sec-fetch-site", "same-origin"),
+            ("origin", "http://192.0.2.10:5666"),
+        ]);
+        assert_eq!(app.clone().oneshot(ok_stripped).await.unwrap().status(), StatusCode::OK);
+
+        // Cross-origin through the same proxy is still blocked.
+        let bad = csrf_post(&[
+            ("host", "127.0.0.1:4000"),
+            ("x-forwarded-host", "192.0.2.10:5666"),
+            ("x-forwarded-proto", "http"),
+            ("origin", "http://evil.example.com:5666"),
+        ]);
+        assert_eq!(app.oneshot(bad).await.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn csrf_guard_rfc7239_forwarded_only_when_trusted() {
+        let fwd = [
+            ("host", "teslamate-rs:4000"),
+            ("forwarded", "for=198.51.100.20, for=203.0.113.5;proto=https;host=\"nas.example.com:8443\""),
+            ("origin", "https://nas.example.com:8443"),
+        ];
+        let trusted = make_test_router_with_opts(None, true);
+        assert_eq!(trusted.clone().oneshot(csrf_post(&fwd)).await.unwrap().status(), StatusCode::OK);
+
+        // Forwarded proto=https must reject an http Origin.
+        let bad_scheme = csrf_post(&[
+            ("host", "teslamate-rs:4000"),
+            ("forwarded", "proto=https;host=nas.example.com:8443"),
+            ("origin", "http://nas.example.com:8443"),
+        ]);
+        assert_eq!(trusted.clone().oneshot(bad_scheme).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // X-Forwarded-Host wins over Forwarded when both are present.
+        let xfh_wins = csrf_post(&[
+            ("host", "teslamate-rs:4000"),
+            ("x-forwarded-host", "real.example.com:443"),
+            ("x-forwarded-proto", "https"),
+            ("forwarded", "proto=https;host=nas.example.com:8443"),
+            ("origin", "https://nas.example.com:8443"),
+        ]);
+        assert_eq!(trusted.oneshot(xfh_wins).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+        // Untrusted: Forwarded is ignored, and the 403 tells the user what to set.
+        let untrusted = make_test_router_with_opts(None, false);
+        let res = untrusted.oneshot(csrf_post(&fwd)).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("TRUST_PROXY_HEADERS=true"));
+    }
+
+    #[test]
+    fn forwarded_param_reads_nearest_hop() {
+        use crate::web_middleware::forwarded_param;
+        let h = "for=1.2.3.4;host=a.example, for=5.6.7.8;Proto=HTTPS;host=\"b.example:8443\"";
+        assert_eq!(forwarded_param(h, "host").as_deref(), Some("b.example:8443"));
+        assert_eq!(forwarded_param(h, "proto").as_deref(), Some("HTTPS"));
+        assert_eq!(forwarded_param("for=1.2.3.4", "host"), None);
+        assert_eq!(forwarded_param("host=\"\"", "host"), None);
+    }
+
     #[tokio::test]
     async fn csrf_guard_handles_sec_fetch_site_same_origin_and_same_site() {
         let app = make_test_router();

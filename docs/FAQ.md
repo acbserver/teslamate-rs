@@ -229,6 +229,8 @@ labels:
   - "traefik.http.services.teslamate.loadbalancer.server.port=4000"
 ```
 
+**"Cross-origin request blocked" behind a proxy (fnOS / FN Connect, Synology, etc.)**: if the proxy rewrites `Host` to the upstream address, set `TRUST_PROXY_HEADERS=true` so the CSRF check uses the public authority from `X-Forwarded-Host` / `X-Forwarded-Proto` / `X-Forwarded-Port`, or from RFC 7239 `Forwarded: proto=...;host=...` when no `X-Forwarded-*` is sent. The 403 body names this setting when proxy headers are seen but not trusted.
+
 </details>
 
 <details>

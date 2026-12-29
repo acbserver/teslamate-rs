@@ -229,6 +229,8 @@ labels:
   - "traefik.http.services.teslamate.loadbalancer.server.port=4000"
 ```
 
+**反代后提示 "Cross-origin request blocked"（飞牛 fnOS / FN Connect、群晖等）**：反代把 `Host` 改成上游地址时，设置 `TRUST_PROXY_HEADERS=true`，CSRF 校验就会用 `X-Forwarded-Host` / `X-Forwarded-Proto` / `X-Forwarded-Port` 里的公网地址；没有 `X-Forwarded-*` 时也认 RFC 7239 `Forwarded: proto=...;host=...`。检测到反代头但未开启信任时，403 内容会直接提示这个设置。
+
 </details>
 
 <details>
