@@ -23,6 +23,7 @@ import { LazyEChart } from '../components/LazyEChart';
 import { DayTimelineDrawer } from '../components/DayTimelineDrawer';
 import { formatTeslaModelLabel, NavIcon, TeslaVehicleSvg, TpmsChassisWidget } from '../components/TeslaIcons';
 import { Lang, t, translateVehicleState } from '../lib/i18n';
+import { pressableProps } from '../lib/a11y';
 
 interface Props {
   bootstrap: BootstrapData;
@@ -845,7 +846,7 @@ export function HomeView({
                   <div key="kpis">
                     {orderCtrl}
                     <div class="tm-bento-kpis">
-              <div class="tm-bento-card" onClick={() => onOpenDashboard('Y8upc6ZRk', summaryCarId)}>
+              <div class="tm-bento-card" {...pressableProps(() => onOpenDashboard('Y8upc6ZRk', summaryCarId))}>
                 <div class="tm-bento-head">
                   <div class="tm-bento-label">{t(lang, 'home.kpi_30d_distance')}</div>
                   <span class="tm-bento-icon" aria-hidden="true">
@@ -878,7 +879,7 @@ export function HomeView({
                 </div>
               </div>
 
-              <div class="tm-bento-card" onClick={() => onOpenDashboard('fu4SiQgWz', summaryCarId)}>
+              <div class="tm-bento-card" {...pressableProps(() => onOpenDashboard('fu4SiQgWz', summaryCarId))}>
                 <div class="tm-bento-head">
                   <div class="tm-bento-label">{t(lang, 'home.kpi_efficiency')}</div>
                   <span class="tm-bento-icon" aria-hidden="true">
@@ -908,7 +909,7 @@ export function HomeView({
                 </div>
               </div>
 
-              <div class="tm-bento-card" onClick={() => onOpenDashboard('TSmNYvRRk', summaryCarId)}>
+              <div class="tm-bento-card" {...pressableProps(() => onOpenDashboard('TSmNYvRRk', summaryCarId))}>
                 <div class="tm-bento-head">
                   <div class="tm-bento-label">{t(lang, 'home.kpi_30d_charge')}</div>
                   <span class="tm-bento-icon" aria-hidden="true">
@@ -937,7 +938,7 @@ export function HomeView({
                 </div>
               </div>
 
-              <div class="tm-bento-card" onClick={() => onOpenDashboard('jchmRiqUfXgTM', summaryCarId)}>
+              <div class="tm-bento-card" {...pressableProps(() => onOpenDashboard('jchmRiqUfXgTM', summaryCarId))}>
                 <div class="tm-bento-head">
                   <div class="tm-bento-label">{t(lang, 'home.kpi_battery')}</div>
                   <span class="tm-bento-icon" aria-hidden="true">

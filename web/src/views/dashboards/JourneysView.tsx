@@ -19,6 +19,7 @@ import { OsmMap } from '../../components/GrafanaWidgets';
 import { ShareCardModal } from '../../components/ShareCardModal';
 import { ShareCardData } from '../../lib/shareCard';
 import { Lang, t } from '../../lib/i18n';
+import { pressableProps } from '../../lib/a11y';
 
 interface Props {
   carId: number;
@@ -304,7 +305,11 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                 return (
                   <div key={j.id} class={embedded ? 'tm-subcard' : 'box mb-0'}>
                     <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
-                      <div style={{ cursor: 'pointer', flex: 1, minWidth: '200px' }} onClick={() => toggleExpand(j)}>
+                      <div
+                        style={{ cursor: 'pointer', flex: 1, minWidth: '200px' }}
+                        aria-expanded={isOpen}
+                        {...pressableProps(() => toggleExpand(j))}
+                      >
                         <div class="is-flex is-align-items-center" style={{ gap: '0.5rem', flexWrap: 'wrap' }}>
                           <strong class="is-size-6">{j.title}</strong>
                           <span class="tag is-light is-tabular">
