@@ -183,6 +183,56 @@ pub struct FeaturePrefsPatch {
     pub share_cards_enabled: Option<bool>,
 }
 
+const DRIVE_DATE_LEGACY_IDX: &str = "public.positions_drive_id_date_btree_idx";
+const DRIVE_DATE_COVER_IDX: &str = "public.positions_drive_id_date_cover_idx";
+const DRIVE_DATE_COVER_DDL: &str = "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_drive_id_date_cover_idx ON public.positions (drive_id, date, id) INCLUDE (speed, power) WHERE drive_id IS NOT NULL";
+
+#[derive(Debug, PartialEq, Eq)]
+enum PerfIndexAction {
+    Keep,
+    Create,
+    DropAndCreate,
+}
+
+/// `state` is `pg_index.indisvalid` of the index (`None` = index does not exist).
+fn perf_index_action(state: Option<bool>) -> PerfIndexAction {
+    match state {
+        Some(true) => PerfIndexAction::Keep,
+        Some(false) => PerfIndexAction::DropAndCreate,
+        None => PerfIndexAction::Create,
+    }
+}
+
+async fn perf_index_state(conn: &mut sqlx::PgConnection, idx_name: &str) -> Option<bool> {
+    sqlx::query_scalar("SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid = to_regclass($1)")
+        .bind(idx_name)
+        .fetch_optional(&mut *conn)
+        .await
+        .unwrap_or(None)
+}
+
+async fn drop_perf_index(conn: &mut sqlx::PgConnection, idx_name: &str) {
+    // `idx_name` is always one of the compile-time constants above (never user input).
+    let ddl = format!("DROP INDEX CONCURRENTLY IF EXISTS {idx_name}");
+    if let Err(e) = sqlx::query(&ddl).execute(&mut *conn).await {
+        tracing::warn!(index = idx_name, error = %e, "optional performance index drop failed");
+    }
+}
+
+/// Ensures an optional performance index exists and is valid. Returns `true` when it is usable.
+async fn ensure_perf_index(conn: &mut sqlx::PgConnection, idx_name: &str, ddl: &str) -> bool {
+    match perf_index_action(perf_index_state(&mut *conn, idx_name).await) {
+        PerfIndexAction::Keep => return true,
+        PerfIndexAction::DropAndCreate => drop_perf_index(&mut *conn, idx_name).await,
+        PerfIndexAction::Create => {}
+    }
+    if let Err(e) = sqlx::query(ddl).execute(&mut *conn).await {
+        tracing::warn!(index = idx_name, error = %e, "optional performance index creation failed");
+        return false;
+    }
+    perf_index_state(&mut *conn, idx_name).await == Some(true)
+}
+
 /// Ensures additive extension tables exist without touching `public.schema_migrations`
 /// or altering any upstream TeslaMate table.
 pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
@@ -343,12 +393,10 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
 
     // Restore critical targeted B-Tree & covering partial indexes on `public.positions`
     // (upstream BRIN replacement degraded single-drive SRTM checks to 15.28s and parked/TPMS queries).
-    // Guarded by `to_regclass(...) IS NULL` so normal restarts perform 0 DDL / WAL writes.
+    // Guarded by a `pg_index.indisvalid` probe so normal restarts perform 0 DDL / WAL writes, and an
+    // INVALID leftover from an interrupted `CONCURRENTLY` build is dropped and rebuilt instead of
+    // being kept forever (it would cost index writes on every insert while never serving reads).
     for (idx_name, ddl) in [
-        (
-            "public.positions_drive_id_date_btree_idx",
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_drive_id_date_btree_idx ON public.positions (drive_id, date, id) WHERE drive_id IS NOT NULL",
-        ),
         (
             "public.positions_missing_elev_drive_idx",
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_missing_elev_drive_idx ON public.positions (drive_id) WHERE drive_id IS NOT NULL AND elevation IS NULL",
@@ -362,16 +410,36 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_car_date_tpms_idx ON public.positions (car_id, date) INCLUDE (tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr, outside_temp) WHERE ideal_battery_range_km IS NOT NULL AND tpms_pressure_fl IS NOT NULL",
         ),
     ] {
-        let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind(idx_name)
-            .fetch_one(&mut *pool_exec)
-            .await
-            .unwrap_or(None);
-        if exists.is_none()
-            && let Err(e) = sqlx::query(ddl).execute(&mut *pool_exec).await
-        {
-            tracing::warn!(index = idx_name, error = %e, "optional performance index creation failed");
+        ensure_perf_index(&mut *pool_exec, idx_name, ddl).await;
+    }
+
+    // `(drive_id, date, id) INCLUDE (speed, power)`: index-only per-drive speed/power scans
+    // (Drive Stats P36 histogram, drive-details speed probes). The two `int2` INCLUDE columns
+    // fit in the 8-byte alignment padding of the legacy `(drive_id, date, id)` tuple, so it is
+    // the same size on disk and replaces `positions_drive_id_date_btree_idx` 1:1.
+    let cover_state = perf_index_state(&mut *pool_exec, DRIVE_DATE_COVER_IDX).await;
+    let legacy_state = perf_index_state(&mut *pool_exec, DRIVE_DATE_LEGACY_IDX).await;
+    if cover_state == Some(true) {
+        if legacy_state.is_some() {
+            drop_perf_index(&mut *pool_exec, DRIVE_DATE_LEGACY_IDX).await;
         }
+    } else if legacy_state == Some(true) {
+        // Existing install: the legacy index keeps serving reads, so build the replacement in the
+        // background instead of stalling startup (and vehicle logging) for a multi-minute build.
+        let bg_pool = pool.clone();
+        tokio::spawn(async move {
+            let Ok(mut conn) = bg_pool.acquire().await else {
+                return;
+            };
+            if ensure_perf_index(&mut conn, DRIVE_DATE_COVER_IDX, DRIVE_DATE_COVER_DDL).await {
+                drop_perf_index(&mut conn, DRIVE_DATE_LEGACY_IDX).await;
+            }
+        });
+    } else {
+        if legacy_state == Some(false) {
+            drop_perf_index(&mut *pool_exec, DRIVE_DATE_LEGACY_IDX).await;
+        }
+        ensure_perf_index(&mut *pool_exec, DRIVE_DATE_COVER_IDX, DRIVE_DATE_COVER_DDL).await;
     }
 
     let _ = sqlx::query("SET client_min_messages = NOTICE")
@@ -2411,6 +2479,16 @@ pub async fn prune_stale_ephemeral_rows(pool: &PgPool) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf_index_action_rebuilds_invalid_concurrent_leftovers() {
+        assert_eq!(perf_index_action(None), PerfIndexAction::Create);
+        assert_eq!(perf_index_action(Some(true)), PerfIndexAction::Keep);
+        assert_eq!(perf_index_action(Some(false)), PerfIndexAction::DropAndCreate);
+        assert!(DRIVE_DATE_COVER_DDL.contains("positions_drive_id_date_cover_idx"));
+        assert!(DRIVE_DATE_COVER_DDL.contains("(drive_id, date, id) INCLUDE (speed, power)"));
+        assert!(DRIVE_DATE_COVER_DDL.contains("CONCURRENTLY"));
+    }
 
     #[test]
     fn feature_prefs_defaults_and_sanitize() {

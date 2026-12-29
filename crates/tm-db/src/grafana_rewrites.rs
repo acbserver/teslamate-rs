@@ -65,8 +65,11 @@ pub fn optimize_panel_raw_sql<'a>(
     raw_sql: &'a str,
 ) -> Cow<'a, str> {
     // Drive Stats (`_7WkNSyWk`) Panel 36: drive-anchored `LATERAL` probe hitting
-    // `positions_drive_id_date_btree_idx (drive_id, date, id)` in pre-sorted index order
+    // `positions_drive_id_date_cover_idx (drive_id, date, id) INCLUDE (speed, power)` in pre-sorted index order
     // (zero parked-row heap scans, zero global tuplesort, 300s gap cap, full 2 Hz speed fidelity).
+    // Gaps are capped and summed as `interval` (exact int64 microseconds) and converted to the
+    // numeric epoch once per bucket: `EXTRACT(EPOCH FROM interval)` is exact at scale 6, so the
+    // output is bit-identical to per-row numeric `EXTRACT` while skipping ~4M numeric ops/year.
     if uid == "_7WkNSyWk" && panel_id == 36 && ref_id == "A" {
         return Cow::Borrowed(
             "WITH drivedata AS ( \
@@ -75,7 +78,7 @@ pub fn optimize_panel_raw_sql<'a>(
                 CROSS JOIN LATERAL ( \
                     SELECT \
                         (ROUND(CASE WHEN '$length_unit' = 'mi' THEN p.speed::double precision * 0.0621371192 ELSE p.speed::double precision * 0.1 END) * 10)::double precision AS speed_section_${length_unit}, \
-                        LEAST(GREATEST(EXTRACT(EPOCH FROM (LEAD(p.\"date\") OVER (ORDER BY p.\"date\") - p.\"date\")), 0), 300) AS seconds_elapsed \
+                        LEAST(GREATEST(LEAD(p.\"date\") OVER (ORDER BY p.\"date\") - p.\"date\", INTERVAL '0'), INTERVAL '300 seconds') AS seconds_elapsed \
                     FROM positions p \
                     WHERE p.drive_id = d.id AND p.drive_id IS NOT NULL AND $__timeFilter(p.date) AND p.speed IS NOT NULL \
                 ) p \
@@ -85,10 +88,10 @@ pub fn optimize_panel_raw_sql<'a>(
             ) \
             SELECT \
                 speed_section_${length_unit} AS \"Speed\", \
-                SUM(seconds_elapsed) * 100.0 / NULLIF(SUM(SUM(seconds_elapsed)) OVER (), 0) AS \"Elapsed\", \
-                TO_CHAR((SUM(seconds_elapsed) || ' second')::interval, 'HH24:MI:SS') AS \"Time\" \
+                EXTRACT(EPOCH FROM SUM(seconds_elapsed)) * 100.0 / NULLIF(EXTRACT(EPOCH FROM SUM(SUM(seconds_elapsed)) OVER ()), 0) AS \"Elapsed\", \
+                TO_CHAR((EXTRACT(EPOCH FROM SUM(seconds_elapsed)) || ' second')::interval, 'HH24:MI:SS') AS \"Time\" \
             FROM drivedata \
-            WHERE speed_section_${length_unit} > 0 AND seconds_elapsed > 0 \
+            WHERE speed_section_${length_unit} > 0 AND seconds_elapsed > INTERVAL '0' \
             GROUP BY speed_section_${length_unit} \
             ORDER BY speed_section_${length_unit}",
         );
@@ -473,7 +476,7 @@ pub fn optimize_panel_raw_sql<'a>(
 
     // Drive Details (`zm7wN6Zgz`, single-drive path; `drive_id=all` uses `execute_drive_details_all_fast`):
     // Inject `AND drive_id = $drive_id` so panels P4, P6, P8, P20, P32, P39 hit
-    // `positions_drive_id_date_btree_idx (drive_id, date, id)` directly instead of BRIN heap scans.
+    // `positions_drive_id_date_cover_idx (drive_id, date, id) INCLUDE (speed, power)` directly instead of BRIN heap scans.
     if uid == "zm7wN6Zgz"
         && matches!(panel_id, 4 | 6 | 8 | 20 | 32 | 39)
         && !raw_sql.contains("drive_id")
@@ -598,6 +601,10 @@ mod tests {
         let sql = optimize_panel_raw_sql("_7WkNSyWk", 36, "A", 365 * DAY_MS, "SELECT 1");
         assert!(sql.contains("CROSS JOIN LATERAL"));
         assert!(!sql.contains("ideal_battery_range_km IS NOT NULL"));
+        // Per-row gaps stay `interval`; numeric epoch conversion happens only on bucket sums.
+        assert!(!sql.contains("EXTRACT(EPOCH FROM (LEAD("));
+        assert!(sql.contains("INTERVAL '300 seconds'"));
+        assert!(sql.contains("seconds_elapsed > INTERVAL '0'"));
         let compiled = compile_grafana_sql(
             &sql,
             1_700_000_000_000,
