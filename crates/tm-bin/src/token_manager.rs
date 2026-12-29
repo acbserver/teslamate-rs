@@ -115,6 +115,158 @@ fn write_encrypted_journal_file(path: &Path, enc: &[u8]) -> Result<PathBuf, Stri
     Ok(path.to_path_buf())
 }
 
+/// Runs `fut` on its own task so that dropping the caller's future cannot interrupt it.
+/// `guard` is released only after `fut` has finished.
+async fn run_to_completion<T, G>(
+    guard: G,
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    G: Send + 'static,
+{
+    tokio::spawn(async move {
+        let out = fut.await;
+        drop(guard);
+        out
+    })
+    .await
+}
+
+struct RotationCtx {
+    http: reqwest::Client,
+    pool: sqlx::PgPool,
+    vault: Vault,
+    token_cache: std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<i32, CachedTokenPair>>>,
+    failed_accounts: std::sync::Arc<tokio::sync::RwLock<std::collections::HashSet<i32>>>,
+    journal_path: Option<PathBuf>,
+    account_id: i32,
+    is_legacy_account: bool,
+    pair: CachedTokenPair,
+    now: i64,
+}
+
+fn remove_journal_file(path: Option<PathBuf>) {
+    if let Some(jpath) = path {
+        tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_file(jpath);
+        });
+    }
+}
+
+async fn write_emergency_journal_to(
+    path: Option<PathBuf>,
+    vault: &Vault,
+    entry: &EmergencyTokenJournal,
+) -> Result<PathBuf, String> {
+    let path = path
+        .ok_or_else(|| "neither BACKUP_DIR nor IMPORT_DIR configured for emergency journal".to_owned())?;
+    let json = serde_json::to_string(entry).map_err(|e| e.to_string())?;
+    let enc = vault.encrypt(&json).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || write_encrypted_journal_file(&path, &enc))
+        .await
+        .map_err(|e| format!("emergency journal task join error: {e}"))?
+}
+
+async fn rotate_and_persist(ctx: RotationCtx) -> Result<String, ApiError> {
+    let RotationCtx {
+        http,
+        pool,
+        vault,
+        token_cache,
+        failed_accounts,
+        journal_path,
+        account_id,
+        is_legacy_account,
+        pair,
+        now,
+    } = ctx;
+    let refreshed = refresh_access_token_with_region(
+        &http,
+        &pair.refresh,
+        Some(&pair.access),
+        Some(&pair.region),
+    )
+    .await?;
+    let region = token_region(&refreshed.access_token, &refreshed.refresh_token).to_owned();
+    let enc_acc = vault.encrypt(&refreshed.access_token)?;
+    let enc_ref = vault.encrypt(&refreshed.refresh_token)?;
+
+    // Update in-memory cache immediately so live actors keep working even if DB persistence retries
+    let pair = CachedTokenPair {
+        exp_unix: jwt_expiry_unix(&refreshed.access_token),
+        access: refreshed.access_token.clone(),
+        refresh: refreshed.refresh_token.clone(),
+        region: region.clone(),
+        auth_failed: false,
+    };
+    token_cache.write().await.insert(account_id, pair.clone());
+    failed_accounts.write().await.remove(&account_id);
+
+    // Persist rotated single-use refresh_token with 3 bounded retries
+    let mut last_db_err: Option<String> = None;
+    for delay_ms in [0u64, 150, 500] {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let res: Result<(), tm_db::DbError> = if is_legacy_account {
+            upsert_tokens(&pool, &enc_acc, &enc_ref).await.map(|_| ())
+        } else {
+            update_account_tokens(&pool, account_id, &region, &enc_acc, &enc_ref).await.map(|_| ())
+        };
+        match res {
+            Ok(()) => {
+                last_db_err = None;
+                if !is_legacy_account {
+                    let _ = update_account_sync_status(&pool, account_id, false, None).await;
+                }
+                remove_journal_file(journal_path.clone());
+                break;
+            }
+            Err(e) => {
+                last_db_err = Some(e.to_string());
+                warn!(
+                    account_id,
+                    attempt_delay_ms = delay_ms,
+                    error = %e,
+                    "retrying rotated OAuth refresh_token DB persistence"
+                );
+            }
+        }
+    }
+
+    if let Some(err_msg) = last_db_err {
+        let journal = EmergencyTokenJournal {
+            account_id,
+            is_legacy: is_legacy_account,
+            region,
+            access: refreshed.access_token.clone(),
+            refresh: refreshed.refresh_token,
+            saved_at_unix: now,
+        };
+        match write_emergency_journal_to(journal_path, &vault, &journal).await {
+            Ok(path) => {
+                error!(
+                    account_id,
+                    db_error = %err_msg,
+                    journal = %path.display(),
+                    "PostgreSQL unavailable after Tesla token rotation; saved encrypted recovery journal"
+                );
+            }
+            Err(je) => {
+                error!(
+                    account_id,
+                    db_error = %err_msg,
+                    journal_error = %je,
+                    "CRITICAL: failed to persist rotated Tesla refresh_token to DB or emergency journal"
+                );
+            }
+        }
+    }
+
+    Ok(pair.access)
+}
+
 impl AppState {
     fn emergency_journal_dir(&self) -> Option<&Path> {
         self.config
@@ -128,27 +280,8 @@ impl AppState {
             .map(|d| d.join(format!(".rotated_token_acct_{account_id}.enc")))
     }
 
-    async fn write_emergency_journal(
-        &self,
-        vault: &Vault,
-        entry: &EmergencyTokenJournal,
-    ) -> Result<PathBuf, String> {
-        let path = self
-            .emergency_journal_path(entry.account_id)
-            .ok_or_else(|| "neither BACKUP_DIR nor IMPORT_DIR configured for emergency journal".to_owned())?;
-        let json = serde_json::to_string(entry).map_err(|e| e.to_string())?;
-        let enc = vault.encrypt(&json).map_err(|e| e.to_string())?;
-        tokio::task::spawn_blocking(move || write_encrypted_journal_file(&path, &enc))
-            .await
-            .map_err(|e| format!("emergency journal task join error: {e}"))?
-    }
-
     pub(crate) fn remove_emergency_journal(&self, account_id: i32) {
-        if let Some(jpath) = self.emergency_journal_path(account_id) {
-            tokio::task::spawn_blocking(move || {
-                let _ = fs::remove_file(jpath);
-            });
-        }
+        remove_journal_file(self.emergency_journal_path(account_id));
     }
 
     async fn try_replay_emergency_journal_unlocked(&self, account_id: i32) -> Option<CachedTokenPair> {
@@ -289,7 +422,7 @@ impl AppState {
         mode: TokenRefreshMode<'_>,
     ) -> Result<String, ApiError> {
         let acct_lock = self.lock_for_account(account_id).await;
-        let _guard = acct_lock.lock().await;
+        let guard = acct_lock.lock_owned().await;
 
         // Always inspect in-memory cache first (even for `FailedToken`, so we detect when a sibling task
         // already rotated the token while we were waiting on `acct_lock`!).
@@ -301,7 +434,7 @@ impl AppState {
 
         let mut is_legacy_account = false;
         let mut verified_in_db = false;
-        let mut pair = match cached {
+        let pair = match cached {
             Some(c) => c,
             None => {
                 if let Some(replayed) = self.try_replay_emergency_journal_unlocked(account_id).await {
@@ -390,93 +523,25 @@ impl AppState {
             }
         }
 
-        let refreshed = refresh_access_token_with_region(
-            &self.http,
-            &pair.refresh,
-            Some(&pair.access),
-            Some(&pair.region),
-        )
-        .await?;
-        let region = token_region(&refreshed.access_token, &refreshed.refresh_token).to_owned();
-        let enc_acc = vault.encrypt(&refreshed.access_token)?;
-        let enc_ref = vault.encrypt(&refreshed.refresh_token)?;
-
-        // Update in-memory cache immediately so live actors keep working even if DB persistence retries
-        pair = CachedTokenPair {
-            exp_unix: jwt_expiry_unix(&refreshed.access_token),
-            access: refreshed.access_token.clone(),
-            refresh: refreshed.refresh_token.clone(),
-            region: region.clone(),
-            auth_failed: false,
+        // Tesla refresh tokens are single-use: once the OAuth call is sent, the rotated pair must
+        // reach the cache and PostgreSQL (or the emergency journal). Run that step on its own task,
+        // holding the account lock, so cancelling the caller (aborted stream supervisor, dropped
+        // HTTP handler) cannot strand a rotated token half-way.
+        let ctx = RotationCtx {
+            http: self.http.clone(),
+            pool: self.pool.clone(),
+            vault: vault.clone(),
+            token_cache: std::sync::Arc::clone(&self.token_cache),
+            failed_accounts: std::sync::Arc::clone(&self.failed_accounts),
+            journal_path: self.emergency_journal_path(account_id),
+            account_id,
+            is_legacy_account,
+            pair,
+            now,
         };
-        self.token_cache
-            .write()
+        run_to_completion(guard, rotate_and_persist(ctx))
             .await
-            .insert(account_id, pair.clone());
-        self.failed_accounts.write().await.remove(&account_id);
-
-        // Persist rotated single-use refresh_token with 3 bounded retries
-        let mut last_db_err: Option<String> = None;
-        for delay_ms in [0u64, 150, 500] {
-            if delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            }
-            let res: Result<(), tm_db::DbError> = if is_legacy_account {
-                upsert_tokens(&self.pool, &enc_acc, &enc_ref).await.map(|_| ())
-            } else {
-                update_account_tokens(&self.pool, account_id, &region, &enc_acc, &enc_ref).await.map(|_| ())
-            };
-            match res {
-                Ok(()) => {
-                    last_db_err = None;
-                    if !is_legacy_account {
-                        let _ = update_account_sync_status(&self.pool, account_id, false, None).await;
-                    }
-                    self.remove_emergency_journal(account_id);
-                    break;
-                }
-                Err(e) => {
-                    last_db_err = Some(e.to_string());
-                    warn!(
-                        account_id,
-                        attempt_delay_ms = delay_ms,
-                        error = %e,
-                        "retrying rotated OAuth refresh_token DB persistence"
-                    );
-                }
-            }
-        }
-
-        if let Some(err_msg) = last_db_err {
-            let journal = EmergencyTokenJournal {
-                account_id,
-                is_legacy: is_legacy_account,
-                region,
-                access: refreshed.access_token.clone(),
-                refresh: refreshed.refresh_token,
-                saved_at_unix: now,
-            };
-            match self.write_emergency_journal(vault, &journal).await {
-                Ok(path) => {
-                    error!(
-                        account_id,
-                        db_error = %err_msg,
-                        journal = %path.display(),
-                        "PostgreSQL unavailable after Tesla token rotation; saved encrypted recovery journal"
-                    );
-                }
-                Err(je) => {
-                    error!(
-                        account_id,
-                        db_error = %err_msg,
-                        journal_error = %je,
-                        "CRITICAL: failed to persist rotated Tesla refresh_token to DB or emergency journal"
-                    );
-                }
-            }
-        }
-
-        Ok(pair.access)
+            .unwrap_or_else(|e| Err(ApiError::Vault(format!("token rotation task failed: {e}"))))
     }
 
     /// Backwards-compatible wrapper mapping `force_refresh` to `TokenRefreshMode`.
@@ -549,6 +614,29 @@ mod tests {
             Some(now + 3600),
             now
         ));
+    }
+
+    #[tokio::test]
+    async fn rotation_survives_caller_cancellation_and_holds_lock_until_done() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let persisted = Arc::new(AtomicBool::new(false));
+        let guard = Arc::clone(&lock).lock_owned().await;
+        let flag = Arc::clone(&persisted);
+        let caller = run_to_completion(guard, async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        // Caller is dropped mid-rotation (aborted stream supervisor / closed HTTP request).
+        assert!(tokio::time::timeout(Duration::from_millis(10), caller).await.is_err());
+        assert!(!persisted.load(Ordering::SeqCst));
+        // A sibling waiting on the account lock must only get it after persistence finished.
+        let _sibling = tokio::time::timeout(Duration::from_secs(2), lock.lock())
+            .await
+            .expect("lock released after detached rotation");
+        assert!(persisted.load(Ordering::SeqCst), "rotation must run to completion");
     }
 
     #[test]
