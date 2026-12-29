@@ -71,6 +71,39 @@ pub(crate) fn extract_header_authority(raw: &str, default_port: Option<u16>) -> 
     Some((last.to_ascii_lowercase(), default_port))
 }
 
+/// Last (proxy-appended) occurrence of a header, as UTF-8.
+fn rightmost_header_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(name)
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+}
+
+/// Read one parameter (`host`, `proto`, ...) from the rightmost element of an
+/// RFC 7239 `Forwarded` header, i.e. the hop added by the nearest proxy.
+pub(crate) fn forwarded_param(raw: &str, key: &str) -> Option<String> {
+    let last = raw.rsplit(',').next()?.trim();
+    last.split(';').find_map(|part| {
+        let (k, v) = part.split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case(key) {
+            return None;
+        }
+        let v = v.trim().trim_matches('"').trim();
+        (!v.is_empty()).then(|| v.to_owned())
+    })
+}
+
+/// Headers a reverse proxy typically adds. Used only to give a helpful 403
+/// hint when they are present but not trusted.
+const PROXY_HINT_HEADERS: [&str; 5] = [
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-for",
+    "forwarded",
+    "x-real-ip",
+];
+
 pub(crate) async fn same_origin_csrf_guard(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -131,13 +164,18 @@ pub(crate) async fn same_origin_csrf_guard(
             };
             let trust_proxy_for_csrf =
                 state.config.trust_proxy_headers || state.config.http_unix_socket().is_some();
+            let headers = req.headers();
+            // RFC 7239 `Forwarded` is the fallback when the proxy sends no X-Forwarded-*.
+            let forwarded_hdr = if trust_proxy_for_csrf {
+                rightmost_header_value(headers, "forwarded")
+            } else {
+                None
+            };
             let fwd_proto_https = if trust_proxy_for_csrf {
-                req.headers()
-                    .get_all("x-forwarded-proto")
-                    .iter()
-                    .next_back()
-                    .and_then(|v| v.to_str().ok())
+                rightmost_header_value(headers, "x-forwarded-proto")
                     .and_then(|s| s.rsplit(',').next())
+                    .map(str::to_owned)
+                    .or_else(|| forwarded_hdr.and_then(|h| forwarded_param(h, "proto")))
                     .and_then(|p| match p.trim().to_ascii_lowercase().as_str() {
                         "https" | "wss" => Some(true),
                         "http" | "ws" => Some(false),
@@ -155,11 +193,7 @@ pub(crate) async fn same_origin_csrf_guard(
                 .map(|h| if h { 443 } else { 80 })
                 .unwrap_or(origin_default_port);
             let fwd_port = if trust_proxy_for_csrf {
-                req.headers()
-                    .get_all("x-forwarded-port")
-                    .iter()
-                    .next_back()
-                    .and_then(|v| v.to_str().ok())
+                rightmost_header_value(headers, "x-forwarded-port")
                     .and_then(|s| s.rsplit(',').next())
                     .and_then(|p| p.trim().parse::<u16>().ok())
             } else {
@@ -170,22 +204,23 @@ pub(crate) async fn same_origin_csrf_guard(
             } else {
                 Some(fwd_port.unwrap_or(expected_default_port))
             };
-            let fwd_host_hdr = if trust_proxy_for_csrf {
-                req.headers()
-                    .get_all("x-forwarded-host")
-                    .iter()
-                    .next_back()
-                    .and_then(|v| v.to_str().ok())
+            let fwd_host_hdr: Option<std::borrow::Cow<'_, str>> = if trust_proxy_for_csrf {
+                rightmost_header_value(headers, "x-forwarded-host")
+                    .map(std::borrow::Cow::Borrowed)
+                    .or_else(|| {
+                        forwarded_hdr
+                            .and_then(|h| forwarded_param(h, "host"))
+                            .map(std::borrow::Cow::Owned)
+                    })
             } else {
                 None
             };
-            let effective_auth = if fwd_host_hdr.is_some() {
-                fwd_host_hdr.and_then(|h| extract_header_authority(h, authority_default_port))
-            } else {
-                req.headers()
+            let effective_auth = match fwd_host_hdr {
+                Some(h) => extract_header_authority(&h, authority_default_port),
+                None => headers
                     .get(header::HOST)
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|h| extract_header_authority(h, authority_default_port))
+                    .and_then(|h| extract_header_authority(h, authority_default_port)),
             };
             let allowed = match effective_auth {
                 Some((ref h, Some(p))) => h == &origin_auth.0 && Some(p) == origin_auth.1,
@@ -193,6 +228,15 @@ pub(crate) async fn same_origin_csrf_guard(
                 _ => false,
             };
             if !allowed {
+                if !trust_proxy_for_csrf
+                    && PROXY_HINT_HEADERS.iter().any(|n| headers.contains_key(*n))
+                {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        "Cross-origin request blocked (reverse proxy detected: set TRUST_PROXY_HEADERS=true)",
+                    )
+                        .into_response();
+                }
                 return (StatusCode::FORBIDDEN, "Cross-origin request blocked").into_response();
             }
         }
