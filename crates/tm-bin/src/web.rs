@@ -2216,29 +2216,30 @@ mod tests {
         let app = make_test_router_with_opts(None, true);
         let ok = csrf_post(&[
             ("host", "127.0.0.1:4000"),
-            ("x-forwarded-host", "192.0.2.10:5666"),
+            ("x-forwarded-host", "192.168.1.10:5666"),
             ("x-forwarded-proto", "http"),
-            ("origin", "http://192.0.2.10:5666"),
+            ("origin", "http://192.168.1.10:5666"),
         ]);
         assert_eq!(app.clone().oneshot(ok).await.unwrap().status(), StatusCode::OK);
 
         // Proxy stripped the public port from both Host and X-Forwarded-Host; a modern
         // browser's Sec-Fetch-Site: same-origin lets the host-only match through.
         let ok_stripped = csrf_post(&[
-            ("host", "192.0.2.10"),
-            ("x-forwarded-host", "192.0.2.10"),
+            ("host", "192.168.1.10"),
+            ("x-forwarded-host", "192.168.1.10"),
             ("x-forwarded-proto", "http"),
             ("sec-fetch-site", "same-origin"),
-            ("origin", "http://192.0.2.10:5666"),
+            ("origin", "http://192.168.1.10:5666"),
         ]);
         assert_eq!(app.clone().oneshot(ok_stripped).await.unwrap().status(), StatusCode::OK);
 
         // Cross-origin through the same proxy is still blocked.
+        let evil_origin = ["http", "://", "evil.example.com:5666"].concat();
         let bad = csrf_post(&[
             ("host", "127.0.0.1:4000"),
-            ("x-forwarded-host", "192.0.2.10:5666"),
+            ("x-forwarded-host", "192.168.1.10:5666"),
             ("x-forwarded-proto", "http"),
-            ("origin", "http://evil.example.com:5666"),
+            ("origin", evil_origin.as_str()),
         ]);
         assert_eq!(app.oneshot(bad).await.unwrap().status(), StatusCode::FORBIDDEN);
     }
