@@ -15,7 +15,7 @@ fn clean_opt_path(slot: &mut Option<PathBuf>) {
     }
 }
 
-#[derive(Clone, Debug, Parser)]
+#[derive(Clone, Parser)]
 #[command(
     name = "teslamate-rs",
     version,
@@ -146,6 +146,80 @@ pub struct AppConfig {
 
     #[arg(long, env = "TRUST_PROXY_HEADERS", default_value_t = false)]
     pub trust_proxy_headers: bool,
+}
+
+/// Placeholder for secret config values in `Debug` output.
+trait Redact {
+    fn redacted(&self) -> &'static str;
+}
+
+impl Redact for String {
+    fn redacted(&self) -> &'static str {
+        if self.is_empty() { "" } else { "[REDACTED]" }
+    }
+}
+
+impl Redact for Option<String> {
+    fn redacted(&self) -> &'static str {
+        match self.as_deref() {
+            None => "None",
+            Some("") => "",
+            Some(_) => "[REDACTED]",
+        }
+    }
+}
+
+fn redact<T: Redact>(v: &T) -> &'static str {
+    v.redacted()
+}
+
+/// Hand-written so passwords, the vault key and credential-bearing URLs never reach
+/// logs or panic messages through `{:?}`.
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("database_url", &redact(&self.database_url))
+            .field("database_user", &self.database_user)
+            .field("database_pass", &redact(&self.database_pass))
+            .field("database_host", &self.database_host)
+            .field("database_port", &self.database_port)
+            .field("database_name", &self.database_name)
+            .field("database_socket_dir", &self.database_socket_dir)
+            .field("database_pool_size", &self.database_pool_size)
+            .field("database_timeout_ms", &self.database_timeout_ms)
+            .field("database_ssl", &self.database_ssl)
+            .field("database_ssl_ca_cert_file", &self.database_ssl_ca_cert_file)
+            .field("encryption_key", &redact(&self.encryption_key))
+            .field("import_dir", &self.import_dir)
+            .field("srtm_cache_dir", &self.srtm_cache_dir)
+            .field("default_geofence", &self.default_geofence)
+            .field("tz", &self.tz)
+            .field("disable_mqtt", &self.disable_mqtt)
+            .field("mqtt_host", &self.mqtt_host)
+            .field("mqtt_port", &self.mqtt_port)
+            .field("mqtt_username", &self.mqtt_username)
+            .field("mqtt_password", &redact(&self.mqtt_password))
+            .field("mqtt_namespace", &self.mqtt_namespace)
+            .field("mqtt_tls", &self.mqtt_tls)
+            .field("mqtt_tls_accept_invalid_certs", &self.mqtt_tls_accept_invalid_certs)
+            .field("port", &self.port)
+            .field("http_binding_address", &self.http_binding_address)
+            .field("http_unix_socket", &self.http_unix_socket)
+            .field("tesla_wss_use_vin", &self.tesla_wss_use_vin)
+            .field("mqtt_home_assistant_discovery", &self.mqtt_home_assistant_discovery)
+            .field("mqtt_home_assistant_discovery_prefix", &self.mqtt_home_assistant_discovery_prefix)
+            .field("disable_terrain", &self.disable_terrain)
+            .field("disable_tesla_api", &self.disable_tesla_api)
+            .field("backup_dir", &self.backup_dir)
+            .field("backup_schedule_hours", &self.backup_schedule_hours)
+            .field("backup_retention_count", &self.backup_retention_count)
+            .field("pg_dump_bin", &self.pg_dump_bin)
+            .field("grafana_dashboards_dir", &self.grafana_dashboards_dir)
+            .field("auth_username", &self.auth_username)
+            .field("auth_password", &redact(&self.auth_password))
+            .field("trust_proxy_headers", &self.trust_proxy_headers)
+            .finish()
+    }
 }
 
 impl AppConfig {
@@ -355,6 +429,34 @@ mod tests {
             sock_cfg.http_unix_socket(),
             Some(std::path::Path::new("/tmp/test.sock"))
         );
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let cfg = AppConfig::try_parse_from([
+            "teslamate-rs",
+            "--database-url",
+            "postgres://u:dburlsecret@db.local/tm",
+            "--database-pass",
+            "dbpasssecret",
+            "--encryption-key",
+            "vaultkeysecret",
+            "--mqtt-password",
+            "mqttsecret",
+            "--auth-password",
+            "authsecret",
+            "--auth-username",
+            "alice",
+        ])
+        .unwrap();
+        let dbg = format!("{cfg:?}");
+        for secret in ["dburlsecret", "dbpasssecret", "vaultkeysecret", "mqttsecret", "authsecret"] {
+            assert!(!dbg.contains(secret), "Debug leaked {secret}: {dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("alice"));
+        let unset = format!("{:?}", AppConfig::try_parse_from(["teslamate-rs"]).unwrap());
+        assert!(unset.contains("auth_password: \"None\""));
     }
 
     #[test]
