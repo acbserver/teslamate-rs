@@ -452,9 +452,10 @@ impl AppState {
             }
         }
 
-        // Spawn actors for newly enabled/discovered cars
+        // Spawn actors for newly enabled/discovered cars (never once shutdown has begun:
+        // `shutdown_all_actors` may already have drained the handle map)
         let mut newly_spawned = HashSet::new();
-        {
+        if !*self.shutdown_tx.borrow() {
             let mut handles = self.actor_handles.lock().await;
             for cws in cars {
                 if !cws.settings.enabled || handles.contains_key(&cws.car.id) {
@@ -500,6 +501,16 @@ impl AppState {
     }
 }
 
+/// `watch::Sender::subscribe` marks the current value as seen, so a task subscribing after
+/// shutdown was signalled would never observe `changed()` and keep running. Re-flag it.
+fn subscribe_shutdown(tx: &watch::Sender<bool>) -> watch::Receiver<bool> {
+    let mut rx = tx.subscribe();
+    if *rx.borrow() {
+        rx.mark_changed();
+    }
+    rx
+}
+
 fn reconcile_backoff_secs(consecutive_failures: u32) -> u64 {
     if consecutive_failures == 0 {
         1800
@@ -524,7 +535,7 @@ pub async fn start_vehicle_supervisor(
 
     // Forward MQTT logging commands to target vehicle actor
     let cmd_map = Arc::clone(&state.car_cmds);
-    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let mut shutdown_rx = subscribe_shutdown(&state.shutdown_tx);
     supervisor_handles.push(tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -551,7 +562,7 @@ pub async fn start_vehicle_supervisor(
 
     // Periodic multi-account vehicle discovery & shared-car binding reconcile (every 30 min, exponential backoff on DB errors)
     let sup_state = Arc::clone(&state);
-    let mut sup_shut = state.shutdown_tx.subscribe();
+    let mut sup_shut = subscribe_shutdown(&state.shutdown_tx);
     supervisor_handles.push(tokio::spawn(async move {
         let mut consecutive_failures = u32::from(initial_failed);
         loop {
@@ -679,7 +690,7 @@ async fn run_vehicle_actor(
     let mut stream_gen: u64 = 0;
     let mut stream_account_id: Option<i32> = None;
     let mut stream_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
-    let mut shutdown_rx = app.shutdown_tx.subscribe();
+    let mut shutdown_rx = subscribe_shutdown(&app.shutdown_tx);
 
     // Recover IDs of recent in-flight drives/charges for verification after PollVehicleSummary;
     // never jump straight into Driving/Charging before confirming online state.
@@ -2248,6 +2259,27 @@ async fn finalize_completed_charge(app: &AppState, car_id: i16, charging_id: i32
 mod tests {
     use super::*;
     use tm_db::NewPosition;
+
+    #[tokio::test]
+    async fn late_shutdown_subscriber_still_observes_shutdown() {
+        let (tx, _keep) = watch::channel(false);
+        tx.send(true).unwrap();
+        let mut plain = tx.subscribe();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), plain.changed()).await.is_err(),
+            "plain subscribe() hides an already-sent shutdown"
+        );
+        let mut rx = subscribe_shutdown(&tx);
+        tokio::time::timeout(Duration::from_millis(200), rx.changed())
+            .await
+            .expect("late subscriber must wake immediately")
+            .unwrap();
+        assert!(*rx.borrow());
+
+        let (tx2, _keep2) = watch::channel(false);
+        let mut idle = subscribe_shutdown(&tx2);
+        assert!(tokio::time::timeout(Duration::from_millis(20), idle.changed()).await.is_err());
+    }
 
     #[test]
     fn reconcile_backoff_sequence_doubles_and_caps_at_1800() {
