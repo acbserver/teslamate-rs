@@ -426,10 +426,13 @@ impl AppState {
                 .collect()
         };
         for cid in to_stop {
-            if let Some(tx) = self.car_cmds.write().await.remove(&cid) {
+            // Bind first: an `if let` scrutinee guard would stay locked across the awaits below.
+            let tx = self.car_cmds.write().await.remove(&cid);
+            if let Some(tx) = tx {
                 let _ = tx.send(CarActorCmd::Stop).await;
             }
-            if let Some(h) = self.actor_handles.lock().await.remove(&cid) {
+            let handle = self.actor_handles.lock().await.remove(&cid);
+            if let Some(h) = handle {
                 let _ = h.await;
             }
         }
