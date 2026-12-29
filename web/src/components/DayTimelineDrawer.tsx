@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { DayTimeline, featureApi, isAbortError, localTzOffsetMins } from '../lib/api';
 import { Lang, t } from '../lib/i18n';
+import { useEscapeKey } from '../lib/a11y';
 
 interface Props {
   carId: number;
@@ -64,6 +65,7 @@ export function DayTimelineDrawer({
   const [data, setData] = useState<DayTimeline | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
+  useEscapeKey(true, onClose);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -96,17 +98,22 @@ export function DayTimelineDrawer({
   return (
     <div class="modal is-active">
       <div class="modal-background" onClick={onClose} />
-      <div class="modal-card" style={{ maxWidth: '720px' }}>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label={t(lang, 'tl.title')} style={{ maxWidth: '720px' }}>
         <header class="modal-card-head py-3">
           <p class="modal-card-title is-size-6">
             {t(lang, 'tl.title')} · {carName}
           </p>
-          <button type="button" class="delete" aria-label="close" onClick={onClose} />
+          <button type="button" class="delete" aria-label={t(lang, 'common.close')} onClick={onClose} />
         </header>
         <section class="modal-card-body">
           <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
             <div class="buttons has-addons mb-0">
-              <button type="button" class="button is-small" onClick={() => setDate((d) => shiftDate(d, -1))}>
+              <button
+                type="button"
+                class="button is-small"
+                aria-label={lang === 'zh' ? '前一天' : 'Previous day'}
+                onClick={() => setDate((d) => shiftDate(d, -1))}
+              >
                 ‹
               </button>
               <input
@@ -119,7 +126,12 @@ export function DayTimelineDrawer({
                   if (/^\d{4}-\d{2}-\d{2}$/.test(v)) setDate(v);
                 }}
               />
-              <button type="button" class="button is-small" onClick={() => setDate((d) => shiftDate(d, 1))}>
+              <button
+                type="button"
+                class="button is-small"
+                aria-label={lang === 'zh' ? '后一天' : 'Next day'}
+                onClick={() => setDate((d) => shiftDate(d, 1))}
+              >
                 ›
               </button>
             </div>

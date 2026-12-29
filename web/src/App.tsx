@@ -673,7 +673,7 @@ export function App() {
                   refreshBootstrap();
                 }}
               >
-                {lang === 'zh' ? '重试' : 'Retry'}
+                {t(lang, 'common.retry')}
               </button>
             </div>
           ) : (
@@ -792,8 +792,12 @@ export function App() {
             <div class="navbar-brand">
               <a
                 class="navbar-item"
+                href="#/"
                 style={{ gap: '0.5rem' }}
-                onClick={() => navigateSection('home', '#/')}
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateSection('home', '#/');
+                }}
               >
                 <TeslaBrandEmblem size={22} />
                 <TmLogoSvg height={13} />
@@ -805,10 +809,17 @@ export function App() {
 
               <a
                 role="button"
+                tabIndex={0}
                 class={`navbar-burger ${burgerOpen ? 'is-active' : ''}`}
-                aria-label="menu"
+                aria-label={t(lang, 'nav.menu')}
                 aria-expanded={burgerOpen}
                 onClick={() => setBurgerOpen((v) => !v)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setBurgerOpen((v) => !v);
+                  }
+                }}
               >
                 <span aria-hidden="true" />
                 <span aria-hidden="true" />
@@ -825,6 +836,10 @@ export function App() {
                 >
                   <a
                     class="navbar-link"
+                    href="#/dashboards"
+                    role="button"
+                    aria-haspopup="true"
+                    aria-expanded={dashOpen}
                     onClick={(e) => {
                       e.preventDefault();
                       setDashOpen((v) => !v);
@@ -838,7 +853,11 @@ export function App() {
                         class={`navbar-item ${
                           section === 'dashboards' && dashUid === 'monthly-report' ? 'is-active' : ''
                         }`}
-                        onClick={() => openDashboard('monthly-report')}
+                        href="#/dashboards/monthly-report"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          openDashboard('monthly-report');
+                        }}
                       >
                         {t(lang, 'nav.monthly_report')}
                       </a>
@@ -847,7 +866,11 @@ export function App() {
                           class={`navbar-item ${
                             section === 'dashboards' && dashUid === 'year-review' ? 'is-active' : ''
                           }`}
-                          onClick={() => openDashboard('year-review')}
+                          href="#/dashboards/year-review"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            openDashboard('year-review');
+                          }}
                         >
                           {t(lang, 'nav.year_review')}
                         </a>
@@ -857,7 +880,11 @@ export function App() {
                         <a
                           key={d.uid}
                           class={`navbar-item ${section === 'dashboards' && dashUid === d.uid ? 'is-active' : ''}`}
-                          onClick={() => openDashboard(d.uid)}
+                          href={`#/dashboards/${encodeURIComponent(d.uid)}`}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            openDashboard(d.uid);
+                          }}
                         >
                           {translateDashboardTitle(lang, d.title)}
                         </a>
@@ -868,7 +895,9 @@ export function App() {
 
                 <a
                   class={`navbar-item ${section === 'geofences' ? 'is-active' : ''}`}
-                  onClick={() => {
+                  href="#/geo-fences"
+                  onClick={(e) => {
+                    e.preventDefault();
                     setGeoInit(null);
                     navigateSection('geofences', '#/geo-fences');
                   }}
@@ -878,7 +907,11 @@ export function App() {
 
                 <a
                   class={`navbar-item ${section === 'settings' ? 'is-active' : ''}`}
-                  onClick={() => navigateSection('settings', '#/settings')}
+                  href="#/settings"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigateSection('settings', '#/settings');
+                  }}
                 >
                   {t(lang, 'nav.settings')}
                 </a>
@@ -937,7 +970,14 @@ export function App() {
         aria-label="Primary Sidebar"
       >
         <div class="tm-sidebar-brand">
-          <a class="tm-brand-link" onClick={() => navigateSection('home', '#/')}>
+          <a
+            class="tm-brand-link"
+            href="#/"
+            onClick={(e) => {
+              e.preventDefault();
+              navigateSection('home', '#/');
+            }}
+          >
             <TeslaBrandEmblem size={24} />
             <span class="tm-brand-wordmark">
               <TmLogoSvg height={13} />
@@ -1217,10 +1257,22 @@ export function App() {
             />
           </div>
           <div class="is-flex is-align-items-center" style={{ gap: '0.35rem' }}>
-            <button type="button" class="tm-icon-btn" onClick={toggleThemeMode}>
+            <button
+              type="button"
+              class="tm-icon-btn"
+              aria-label={resolvedThemeMode === 'dark' ? t(lang, 'nav.theme_light') : t(lang, 'nav.theme_dark')}
+              title={resolvedThemeMode === 'dark' ? t(lang, 'nav.theme_light') : t(lang, 'nav.theme_dark')}
+              onClick={toggleThemeMode}
+            >
               <NavIcon name={resolvedThemeMode === 'dark' ? 'sun' : 'moon'} size={15} />
             </button>
-            <button type="button" class="tm-mini-btn" onClick={() => toggleLanguage()}>
+            <button
+              type="button"
+              class="tm-mini-btn"
+              title={t(lang, 'nav.lang_title')}
+              aria-label={t(lang, 'nav.lang_title')}
+              onClick={() => toggleLanguage()}
+            >
               {t(lang, 'nav.lang_toggle')}
             </button>
           </div>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { renderShareCardCanvas, ShareCardData } from '../lib/shareCard';
 import { Lang, t } from '../lib/i18n';
+import { useEscapeKey } from '../lib/a11y';
 
 interface Props {
   data: ShareCardData;
@@ -27,6 +28,7 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
   const [blob, setBlob] = useState<Blob | null>(null);
   const [canShare, setCanShare] = useState(false);
   const [renderFailed, setRenderFailed] = useState(false);
+  useEscapeKey(true, onClose);
 
   useEffect(() => {
     let alive = true;
@@ -100,10 +102,10 @@ export function ShareCardModal({ data, filename, lang, onClose }: Props) {
   return (
     <div class="modal is-active tm-share-modal">
       <div class="modal-background" onClick={onClose} />
-      <div class="modal-card" style={{ maxWidth: '460px' }}>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-label={t(lang, 'share.title')} style={{ maxWidth: '460px' }}>
         <header class="modal-card-head py-3">
           <p class="modal-card-title is-size-6">{t(lang, 'share.title')}</p>
-          <button type="button" class="delete" aria-label="close" onClick={onClose} />
+          <button type="button" class="delete" aria-label={t(lang, 'common.close')} onClick={onClose} />
         </header>
         <section class="modal-card-body has-text-centered p-3">
           {previewUrl ? (

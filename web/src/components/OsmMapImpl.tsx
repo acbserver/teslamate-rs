@@ -453,7 +453,7 @@ export default function OsmMapImpl({
         <button
           type="button"
           class="button is-small map-fullscreen-button"
-          style={{ position: 'static', width: '26px' }}
+          style={{ position: 'static', width: '26px', padding: 0 }}
           onClick={() => setExpanded((e) => !e)}
           aria-label={t(effectiveLang, expanded ? 'map.exit_fullscreen' : 'map.fullscreen')}
           title={t(effectiveLang, expanded ? 'map.exit_fullscreen' : 'map.fullscreen')}
