@@ -811,6 +811,9 @@ input[type="range"] {
   border: 1px solid var(--tm-border);
   background: var(--tm-surface-2);
   gap: 2px;
+  /* Wrap options onto a second row on narrow phones instead of clipping them. */
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .tm-segmented-btn {
