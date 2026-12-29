@@ -129,6 +129,10 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
   const hasExplicitPat = Boolean(reduceFieldsPat && reduceFieldsPat !== '' && reduceFieldsPat !== '/.*/');
 
   const isLight = !theme.isDark;
+  // Grafana only colours stat values by threshold in "thresholds" colour mode (the default).
+  // With palette/fixed modes the stock `green/red@80` steps are placeholders, not semantics.
+  const colorMode: string | undefined = defaults.color?.mode;
+  const useThresholdColor = !colorMode || colorMode === 'thresholds';
   const items = useMemo(() => {
     const colIndices = selectTargetColumns(table.columns, colConfigs, reduceFieldsPat).filter(
       (idx) => {
@@ -158,9 +162,11 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
       const display = trimTrailingComma(translateGrafanaLabel(lang, formatted));
       const label = stripTrailingColon(resolveColLabel(fc, col.name, lang));
       const mapped = applyValueMappings(rawVal, fc.mappings, isLight);
-      const semanticThreshold = fc.thresholds
-        ? resolveSemanticThresholdColor(rawVal, fc.thresholds, isLight)
-        : resolveSemanticThresholdColor(rawVal, panel.field_config, isLight);
+      const semanticThreshold = !useThresholdColor
+        ? undefined
+        : fc.thresholds
+          ? resolveSemanticThresholdColor(rawVal, fc.thresholds, isLight)
+          : resolveSemanticThresholdColor(rawVal, panel.field_config, isLight);
       const numRawVal = toFiniteNumber(rawVal);
       const isNegativeDelta =
         numRawVal !== null && numRawVal < 0 && /diff|lost|loss|变化|衰减/i.test(`${label} ${col.name}`);
@@ -180,7 +186,7 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         : [];
       return { name: label, display, color: colColor, sparkPoints };
     });
-  }, [table, colConfigs, reduceFieldsPat, hasExplicitPat, panel, calc, settings, lang, isLight, theme.isDark]);
+  }, [table, colConfigs, reduceFieldsPat, hasExplicitPat, panel, calc, settings, lang, isLight, theme.isDark, useThresholdColor]);
 
   const showLabels = items.length > 1 || !title;
   const useHorizontalRows =
@@ -232,9 +238,10 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           })}
         </div>
       ) : (
+        <div class="gf-stat-wrap">
         <div class={`gf-stat-grid is-count-${items.length <= 5 ? items.length : 'many'}`}>
           {items.map((it, i) => {
-            const splitUnit = isNarrow && !isMobile && items.length === 1 ? splitValueUnit(it.display) : null;
+            const splitUnit = splitValueUnit(it.display);
             return (
               <div key={i} class={`gf-stat-item ${it.sparkPoints.length > 1 ? 'has-sparkline' : ''}`}>
                 {showLabels && it.name && <div class="gf-stat-label">{it.name}</div>}
@@ -254,6 +261,7 @@ export function StatPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
               </div>
             );
           })}
+        </div>
         </div>
       )}
     </div>
