@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.14
+
+- **Stat Panels: Consistent Size, Whole Values, No Fake Colours (`web`)**:
+  - Stat values are now sized per tile (`--tm-stat-k` × panel `cqi`, via a new `.gf-stat-wrap` size container), so tiles of the same width read at the same size across panels, values never wrap mid-number (`2026-` / `12-29`), units sit inline after the number (`8 km`, `4.16 kWh`), and narrow 3-value panels fall back to 2+1, then one column.
+  - Threshold colours apply only in Grafana's `thresholds` colour mode, so `palette-classic` / `fixed` panels (e.g. Visited "Total Energy added / used / Charging Efficiency") no longer turn red from the stock `red@80` placeholder step.
+- **Stability (`tm-core`, `tm-bin`, `tm-crypto-api`)**: OAuth rotation and persist run on a detached task holding the account lock; a greeted stream session that times out without a token rejection emits `TokenAccepted`, clearing a `TokensExpired` blind so a parked car stops polling `vehicle_data` after a token refresh; panicked actors respawn within 60 s; no actor spawn after shutdown; no backdated Asleep↔Offline state rows; no locks held while stopping an actor.
+- **Database (`tm-db`)**: Drive Stats panel 36 sums gaps as `interval` (byte-identical, 13–37 % faster); positions per-drive index replaced by `positions_drive_id_date_cover_ff100_idx (drive_id, date, id) INCLUDE (speed, power) WITH (fillfactor = 100)`, built `CONCURRENTLY` (−43 MB); INVALID performance indexes are rebuilt.
+- **Web & Security (`tm-bin`)**: CSRF guard reads RFC 7239 `Forwarded` behind a trusted proxy and its 403 names `TRUST_PROXY_HEADERS=true` when proxy headers are untrusted; `/ws/live` frame writes time out after 15 s; pairing limiter keys on the proxy-appended `X-Forwarded-For` hop; secrets redacted in config `Debug`; Tesla error bodies capped at 512 B; Grafana errors omit file paths; no ANSI colour in non-TTY logs.
+- **UI (`web`)**: mobile overflow and clipping fixes on Home and segmented controls, keyboard-reachable navigation, KPI cards and journey rows, dashboard load Retry, modals close on Escape with labelled icon buttons.
+
 ## 0.9.13
 
 - **Steady-State Memory Footprint Recovery & Trailing-Edge Allocator Reclamation (`tm-bin`, `tm-db`)**:

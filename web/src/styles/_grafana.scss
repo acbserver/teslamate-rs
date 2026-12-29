@@ -88,13 +88,6 @@
       -webkit-box-orient: vertical;
     }
 
-    .gf-stat-value {
-      white-space: nowrap;
-      overflow-wrap: normal;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      font-size: clamp(0.74rem, 10cqi, 1.32rem);
-    }
   }
 
   &.is-ultra-narrow {
@@ -256,6 +249,16 @@ html:not([data-theme="light"]) .gf-panel-warn-badge {
   text-align: left;
 }
 
+// Lets the stat grid change its own columns from the panel's width.
+.gf-stat-wrap {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  container-type: inline-size;
+}
+
 .gf-stat-grid {
   display: flex;
   flex-wrap: wrap;
@@ -275,6 +278,7 @@ html:not([data-theme="light"]) .gf-panel-warn-badge {
   }
 
   &.is-count-2 {
+    --tm-stat-k: 8.2;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     align-content: center;
@@ -282,33 +286,45 @@ html:not([data-theme="light"]) .gf-panel-warn-badge {
   }
 
   &.is-count-3 {
+    --tm-stat-k: 4.8;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     align-content: center;
     gap: 0.25rem 0.35rem;
 
-    .gf-stat-value {
-      font-size: clamp(0.76rem, 7.2cqi, 1.08rem);
+    // Too narrow for three values on one line (e.g. From / To / Days): 2 + 1.
+    @container (max-width: 240px) {
+      --tm-stat-k: 7;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+
+      > .gf-stat-item:last-child {
+        grid-column: 1 / -1;
+      }
+    }
+
+    // Very narrow: one value per line so long values (dates) stay whole.
+    @container (max-width: 200px) {
+      --tm-stat-k: 8.5;
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 
   &.is-count-4 {
+    --tm-stat-k: 7.4;
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     align-content: center;
     gap: 0.45rem 0.5rem;
 
     @container (min-width: 340px) {
+      --tm-stat-k: 3.7;
       grid-template-columns: repeat(4, minmax(0, 1fr));
-    }
-
-    .gf-stat-value {
-      font-size: clamp(0.82rem, 8.5cqi, 1.12rem);
     }
   }
 
   &.is-count-5,
   &.is-count-many {
+    --tm-stat-k: 4.6;
     display: flex;
     flex-wrap: wrap;
     align-content: center;
@@ -319,10 +335,6 @@ html:not([data-theme="light"]) .gf-panel-warn-badge {
       flex: 0 1 calc(33.333% - 0.4rem);
       min-width: 72px;
       padding: 0.15rem 0.2rem;
-    }
-
-    .gf-stat-value {
-      font-size: clamp(0.76rem, 7.2cqi, 1.02rem);
     }
   }
 }
@@ -384,8 +396,12 @@ html:not([data-theme="light"]) .gf-panel-warn-badge {
   letter-spacing: -0.02em;
   line-height: 1.15;
   max-width: 100%;
-  overflow-wrap: anywhere;
-  font-size: clamp(0.94rem, 11.5cqi, 1.54rem);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  // Sized per tile: grid width (cqi) shared by the tile count, so values never
+  // wrap mid-number and stat panels of the same width read at the same size.
+  font-size: clamp(0.7rem, calc(var(--tm-stat-k, 14) * 1cqi), 1.4rem);
   color: var(--bulma-text-strong);
 }
 
@@ -474,11 +490,11 @@ html:not([data-theme="light"]) .gf-panel-warn-badge {
 }
 
 .gf-stat-unit {
-  display: block;
-  font-size: 0.68em;
+  font-size: 0.62em;
   font-weight: 500;
-  opacity: 0.78;
-  margin-top: 0.08rem;
+  letter-spacing: 0;
+  opacity: 0.72;
+  margin-left: 0.22em;
 }
 
 .gf-pie-wrap {
@@ -684,10 +700,6 @@ html:not([data-theme="light"]) .gf-panel-warn-badge {
     -webkit-box-orient: vertical;
   }
 
-  .gf-mob-half .gf-stat-value {
-    font-size: clamp(0.86rem, 10.5cqi, 1.2rem);
-    overflow-wrap: break-word;
-  }
 
   .gf-mob-third {
     padding: 0.44rem 0.42rem !important;
@@ -696,10 +708,6 @@ html:not([data-theme="light"]) .gf-panel-warn-badge {
       font-size: 0.68rem;
       text-align: center;
     }
-  }
-
-  .gf-stat-grid.is-count-3 .gf-stat-value {
-    font-size: clamp(0.76rem, 4.4cqi, 0.96rem);
   }
 }
 
