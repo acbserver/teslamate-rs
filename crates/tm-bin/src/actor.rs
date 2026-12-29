@@ -2063,7 +2063,6 @@ async fn run_stream_supervisor(
                         "401 Unauthorized (streaming, 5 consecutive failures)",
                     )
                     .await;
-                    let _ = app.recompute_car_bindings().await;
                     break;
                 }
                 let backoff = (5u64 << consecutive_stream_401s.min(4)).min(60);
