@@ -183,6 +183,85 @@ pub struct FeaturePrefsPatch {
     pub share_cards_enabled: Option<bool>,
 }
 
+/// Current per-drive index. `fillfactor = 100`: `drive_id` and `date` only grow, so new rows land
+/// on the rightmost leaf and the default 10% leaf slack would never be used (it only costs disk).
+const DRIVE_DATE_COVER_IDX: &str = "public.positions_drive_id_date_cover_ff100_idx";
+const DRIVE_DATE_COVER_DDL: &str = "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_drive_id_date_cover_ff100_idx ON public.positions (drive_id, date, id) INCLUDE (speed, power) WITH (fillfactor = 100) WHERE drive_id IS NOT NULL";
+/// Earlier per-drive indexes replaced by `DRIVE_DATE_COVER_IDX` (same keys, default fillfactor).
+/// Older binaries recreate their own index on rollback, so dropping these is reversible.
+const DRIVE_DATE_SUPERSEDED_IDXS: [&str; 2] = [
+    "public.positions_drive_id_date_cover_idx",
+    "public.positions_drive_id_date_btree_idx",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum DriveIndexPlan {
+    /// Target index is valid: drop every superseded index that still exists.
+    DropSuperseded,
+    /// A valid superseded index keeps serving reads: build the target in the background,
+    /// then drop the superseded indexes (never stalls startup or vehicle logging).
+    BuildInBackground,
+    /// Nothing usable exists: build the target now, after dropping INVALID leftovers.
+    BuildNow,
+}
+
+/// `target` / `superseded` are `pg_index.indisvalid` states (`None` = index does not exist).
+fn drive_index_plan(target: Option<bool>, superseded: &[Option<bool>]) -> DriveIndexPlan {
+    if target == Some(true) {
+        DriveIndexPlan::DropSuperseded
+    } else if superseded.contains(&Some(true)) {
+        DriveIndexPlan::BuildInBackground
+    } else {
+        DriveIndexPlan::BuildNow
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PerfIndexAction {
+    Keep,
+    Create,
+    DropAndCreate,
+}
+
+/// `state` is `pg_index.indisvalid` of the index (`None` = index does not exist).
+fn perf_index_action(state: Option<bool>) -> PerfIndexAction {
+    match state {
+        Some(true) => PerfIndexAction::Keep,
+        Some(false) => PerfIndexAction::DropAndCreate,
+        None => PerfIndexAction::Create,
+    }
+}
+
+async fn perf_index_state(conn: &mut sqlx::PgConnection, idx_name: &str) -> Option<bool> {
+    sqlx::query_scalar("SELECT i.indisvalid FROM pg_index i WHERE i.indexrelid = to_regclass($1)")
+        .bind(idx_name)
+        .fetch_optional(&mut *conn)
+        .await
+        .unwrap_or(None)
+}
+
+async fn drop_perf_index(conn: &mut sqlx::PgConnection, idx_name: &str) {
+    // `idx_name` is always one of the compile-time constants above (never user input).
+    let ddl = format!("DROP INDEX CONCURRENTLY IF EXISTS {idx_name}");
+    if let Err(e) = sqlx::query(&ddl).execute(&mut *conn).await {
+        tracing::warn!(index = idx_name, error = %e, "optional performance index drop failed");
+    }
+}
+
+/// Ensures an optional performance index exists and is valid. Returns `true` when it is usable.
+async fn ensure_perf_index(conn: &mut sqlx::PgConnection, idx_name: &str, ddl: &str) -> bool {
+    match perf_index_action(perf_index_state(&mut *conn, idx_name).await) {
+        PerfIndexAction::Keep => return true,
+        PerfIndexAction::DropAndCreate => drop_perf_index(&mut *conn, idx_name).await,
+        PerfIndexAction::Create => {}
+    }
+    if let Err(e) = sqlx::query(ddl).execute(&mut *conn).await {
+        tracing::warn!(index = idx_name, error = %e, "optional performance index creation failed");
+        return false;
+    }
+    perf_index_state(&mut *conn, idx_name).await == Some(true)
+}
+
 /// Ensures additive extension tables exist without touching `public.schema_migrations`
 /// or altering any upstream TeslaMate table.
 pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
@@ -343,12 +422,10 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
 
     // Restore critical targeted B-Tree & covering partial indexes on `public.positions`
     // (upstream BRIN replacement degraded single-drive SRTM checks to 15.28s and parked/TPMS queries).
-    // Guarded by `to_regclass(...) IS NULL` so normal restarts perform 0 DDL / WAL writes.
+    // Guarded by a `pg_index.indisvalid` probe so normal restarts perform 0 DDL / WAL writes, and an
+    // INVALID leftover from an interrupted `CONCURRENTLY` build is dropped and rebuilt instead of
+    // being kept forever (it would cost index writes on every insert while never serving reads).
     for (idx_name, ddl) in [
-        (
-            "public.positions_drive_id_date_btree_idx",
-            "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_drive_id_date_btree_idx ON public.positions (drive_id, date, id) WHERE drive_id IS NOT NULL",
-        ),
         (
             "public.positions_missing_elev_drive_idx",
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_missing_elev_drive_idx ON public.positions (drive_id) WHERE drive_id IS NOT NULL AND elevation IS NULL",
@@ -362,15 +439,47 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_car_date_tpms_idx ON public.positions (car_id, date) INCLUDE (tpms_pressure_fl, tpms_pressure_fr, tpms_pressure_rl, tpms_pressure_rr, outside_temp) WHERE ideal_battery_range_km IS NOT NULL AND tpms_pressure_fl IS NOT NULL",
         ),
     ] {
-        let exists: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
-            .bind(idx_name)
-            .fetch_one(&mut *pool_exec)
-            .await
-            .unwrap_or(None);
-        if exists.is_none()
-            && let Err(e) = sqlx::query(ddl).execute(&mut *pool_exec).await
-        {
-            tracing::warn!(index = idx_name, error = %e, "optional performance index creation failed");
+        ensure_perf_index(&mut *pool_exec, idx_name, ddl).await;
+    }
+
+    // `(drive_id, date, id) INCLUDE (speed, power)`: index-only per-drive speed/power scans
+    // (Drive Stats P36 histogram, drive-details speed probes) and ordered per-drive probes
+    // (footprint, drive map). The two `int2` INCLUDE columns fit in the alignment padding of the
+    // `(drive_id, date, id)` tuple; `fillfactor = 100` makes it ~10% (~43 MB per 11M rows) smaller
+    // than the superseded default-fillfactor builds.
+    let target_state = perf_index_state(&mut *pool_exec, DRIVE_DATE_COVER_IDX).await;
+    let mut superseded_states = Vec::with_capacity(DRIVE_DATE_SUPERSEDED_IDXS.len());
+    for idx in DRIVE_DATE_SUPERSEDED_IDXS {
+        superseded_states.push(perf_index_state(&mut *pool_exec, idx).await);
+    }
+    match drive_index_plan(target_state, &superseded_states) {
+        DriveIndexPlan::DropSuperseded => {
+            for (idx, state) in DRIVE_DATE_SUPERSEDED_IDXS.iter().zip(&superseded_states) {
+                if state.is_some() {
+                    drop_perf_index(&mut *pool_exec, idx).await;
+                }
+            }
+        }
+        DriveIndexPlan::BuildInBackground => {
+            let bg_pool = pool.clone();
+            tokio::spawn(async move {
+                let Ok(mut conn) = bg_pool.acquire().await else {
+                    return;
+                };
+                if ensure_perf_index(&mut conn, DRIVE_DATE_COVER_IDX, DRIVE_DATE_COVER_DDL).await {
+                    for idx in DRIVE_DATE_SUPERSEDED_IDXS {
+                        drop_perf_index(&mut conn, idx).await;
+                    }
+                }
+            });
+        }
+        DriveIndexPlan::BuildNow => {
+            for (idx, state) in DRIVE_DATE_SUPERSEDED_IDXS.iter().zip(&superseded_states) {
+                if *state == Some(false) {
+                    drop_perf_index(&mut *pool_exec, idx).await;
+                }
+            }
+            ensure_perf_index(&mut *pool_exec, DRIVE_DATE_COVER_IDX, DRIVE_DATE_COVER_DDL).await;
         }
     }
 
@@ -2411,6 +2520,36 @@ pub async fn prune_stale_ephemeral_rows(pool: &PgPool) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perf_index_action_rebuilds_invalid_concurrent_leftovers() {
+        assert_eq!(perf_index_action(None), PerfIndexAction::Create);
+        assert_eq!(perf_index_action(Some(true)), PerfIndexAction::Keep);
+        assert_eq!(perf_index_action(Some(false)), PerfIndexAction::DropAndCreate);
+        assert!(DRIVE_DATE_COVER_DDL.contains("CONCURRENTLY"));
+    }
+
+    #[test]
+    fn drive_index_plan_swaps_to_fillfactor_100_cover_without_blocking() {
+        let name = DRIVE_DATE_COVER_IDX.trim_start_matches("public.");
+        assert!(DRIVE_DATE_COVER_DDL.contains(&format!("IF NOT EXISTS {name} ON public.positions")));
+        assert!(DRIVE_DATE_COVER_DDL.contains("(drive_id, date, id) INCLUDE (speed, power)"));
+        assert!(DRIVE_DATE_COVER_DDL.contains("WITH (fillfactor = 100)"));
+        assert!(DRIVE_DATE_COVER_DDL.contains("WHERE drive_id IS NOT NULL"));
+        assert!(!DRIVE_DATE_SUPERSEDED_IDXS.contains(&DRIVE_DATE_COVER_IDX));
+
+        use DriveIndexPlan::*;
+        // Fresh install / nothing usable: build now.
+        assert_eq!(drive_index_plan(None, &[None, None]), BuildNow);
+        assert_eq!(drive_index_plan(Some(false), &[None, Some(false)]), BuildNow);
+        // Upgrade from the default-fillfactor cover or the legacy btree: keep serving, build in background.
+        assert_eq!(drive_index_plan(None, &[Some(true), None]), BuildInBackground);
+        assert_eq!(drive_index_plan(None, &[None, Some(true)]), BuildInBackground);
+        assert_eq!(drive_index_plan(Some(false), &[Some(true), Some(true)]), BuildInBackground);
+        // Target ready: drop whatever superseded index is left (valid or INVALID).
+        assert_eq!(drive_index_plan(Some(true), &[Some(true), Some(false)]), DropSuperseded);
+        assert_eq!(drive_index_plan(Some(true), &[None, None]), DropSuperseded);
+    }
 
     #[test]
     fn feature_prefs_defaults_and_sanitize() {

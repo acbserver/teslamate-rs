@@ -17,6 +17,22 @@ use crate::device_auth::AuthPrincipal;
 
 const WS_PING_INTERVAL_SECS: u64 = 45;
 const WS_IDLE_LIVENESS_TIMEOUT_SECS: u64 = 110;
+/// Upper bound for a single outbound frame write. A peer that keeps sending pings
+/// but never reads would otherwise fill the TCP send window and park `socket.send`
+/// forever, stalling liveness/revocation checks and pinning a `ws_semaphore` slot.
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Resolves to `true` only if `send_fut` completes successfully within `deadline`.
+async fn send_within<F, E>(send_fut: F, deadline: Duration) -> bool
+where
+    F: std::future::Future<Output = Result<(), E>>,
+{
+    matches!(tokio::time::timeout(deadline, send_fut).await, Ok(Ok(())))
+}
+
+async fn send_bounded(socket: &mut WebSocket, msg: Message) -> bool {
+    send_within(socket.send(msg), WS_SEND_TIMEOUT).await
+}
 
 pub(crate) async fn ws_live(
     ws: WebSocketUpgrade,
@@ -55,7 +71,7 @@ async fn handle_ws(
         serialize_all_summaries(&map)
     };
     for msg in initial {
-        if socket.send(Message::Text(msg.as_ref().into())).await.is_err() {
+        if !send_bounded(&mut socket, Message::Text(msg.as_ref().into())).await {
             return;
         }
     }
@@ -73,7 +89,7 @@ async fn handle_ws(
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = send_bounded(&mut socket, Message::Close(None)).await;
                     break;
                 }
             }
@@ -88,17 +104,17 @@ async fn handle_ws(
                             .await
                             .unwrap_or(false);
                     if !still_active {
-                        let _ = socket.send(Message::Close(None)).await;
+                        let _ = send_bounded(&mut socket, Message::Close(None)).await;
                         break;
                     }
                 }
             }
             _ = ping_tick.tick() => {
                 if last_inbound.elapsed() > Duration::from_secs(WS_IDLE_LIVENESS_TIMEOUT_SECS) {
-                    let _ = socket.send(Message::Close(None)).await;
+                    let _ = send_bounded(&mut socket, Message::Close(None)).await;
                     break;
                 }
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if !send_bounded(&mut socket, Message::Ping(Vec::new().into())).await {
                     break;
                 }
             }
@@ -113,7 +129,7 @@ async fn handle_ws(
             res = rx.recv() => {
                 match res {
                     Ok(json) => {
-                        if socket.send(Message::Text(json.as_ref().into())).await.is_err() {
+                        if !send_bounded(&mut socket, Message::Text(json.as_ref().into())).await {
                             break;
                         }
                     }
@@ -125,7 +141,7 @@ async fn handle_ws(
                         };
                         let mut send_failed = false;
                         for msg in snapshots {
-                            if socket.send(Message::Text(msg.as_ref().into())).await.is_err() {
+                            if !send_bounded(&mut socket, Message::Text(msg.as_ref().into())).await {
                                 send_failed = true;
                                 break;
                             }
@@ -138,5 +154,25 @@ async fn handle_ws(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_within_gives_up_on_a_peer_that_never_drains() {
+        let stuck = std::future::pending::<Result<(), ()>>();
+        let started = std::time::Instant::now();
+        assert!(!send_within(stuck, Duration::from_millis(50)).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(WS_SEND_TIMEOUT < Duration::from_secs(WS_IDLE_LIVENESS_TIMEOUT_SECS));
+    }
+
+    #[tokio::test]
+    async fn send_within_reports_success_and_errors() {
+        assert!(send_within(async { Ok::<(), ()>(()) }, WS_SEND_TIMEOUT).await);
+        assert!(!send_within(async { Err::<(), ()>(()) }, WS_SEND_TIMEOUT).await);
     }
 }

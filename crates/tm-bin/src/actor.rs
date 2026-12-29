@@ -426,12 +426,7 @@ impl AppState {
                 .collect()
         };
         for cid in to_stop {
-            if let Some(tx) = self.car_cmds.write().await.remove(&cid) {
-                let _ = tx.send(CarActorCmd::Stop).await;
-            }
-            if let Some(h) = self.actor_handles.lock().await.remove(&cid) {
-                let _ = h.await;
-            }
+            self.stop_actor(cid).await;
         }
 
         // Prune any panicked/finished vehicle actors so they are respawned below
@@ -452,9 +447,10 @@ impl AppState {
             }
         }
 
-        // Spawn actors for newly enabled/discovered cars
+        // Spawn actors for newly enabled/discovered cars (never once shutdown has begun:
+        // `shutdown_all_actors` may already have drained the handle map)
         let mut newly_spawned = HashSet::new();
-        {
+        if !*self.shutdown_tx.borrow() {
             let mut handles = self.actor_handles.lock().await;
             for cws in cars {
                 if !cws.settings.enabled || handles.contains_key(&cws.car.id) {
@@ -481,6 +477,18 @@ impl AppState {
         Ok(())
     }
 
+    async fn stop_actor(&self, cid: i16) {
+        // Bind first: an `if let` scrutinee guard would stay locked across the awaits below.
+        let tx = self.car_cmds.write().await.remove(&cid);
+        if let Some(tx) = tx {
+            let _ = tx.send(CarActorCmd::Stop).await;
+        }
+        let handle = self.actor_handles.lock().await.remove(&cid);
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+    }
+
     pub async fn reconcile_vehicles(self: &Arc<Self>, resync_api: bool) {
         if let Err(e) = self.try_reconcile_vehicles(resync_api).await {
             warn!(error = %e, resync_api, "reconcile_vehicles aborted due to error; preserving existing actors");
@@ -498,6 +506,22 @@ impl AppState {
             }
         }
     }
+}
+
+/// `watch::Sender::subscribe` marks the current value as seen, so a task subscribing after
+/// shutdown was signalled would never observe `changed()` and keep running. Re-flag it.
+fn subscribe_shutdown(tx: &watch::Sender<bool>) -> watch::Receiver<bool> {
+    let mut rx = tx.subscribe();
+    if *rx.borrow() {
+        rx.mark_changed();
+    }
+    rx
+}
+
+const ACTOR_HEALTH_CHECK_SECS: u64 = 60;
+
+fn any_actor_finished(handles: &HashMap<i16, JoinHandle<()>>) -> bool {
+    handles.values().any(JoinHandle::is_finished)
 }
 
 fn reconcile_backoff_secs(consecutive_failures: u32) -> u64 {
@@ -524,7 +548,7 @@ pub async fn start_vehicle_supervisor(
 
     // Forward MQTT logging commands to target vehicle actor
     let cmd_map = Arc::clone(&state.car_cmds);
-    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let mut shutdown_rx = subscribe_shutdown(&state.shutdown_tx);
     supervisor_handles.push(tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -551,18 +575,30 @@ pub async fn start_vehicle_supervisor(
 
     // Periodic multi-account vehicle discovery & shared-car binding reconcile (every 30 min, exponential backoff on DB errors)
     let sup_state = Arc::clone(&state);
-    let mut sup_shut = state.shutdown_tx.subscribe();
+    let mut sup_shut = subscribe_shutdown(&state.shutdown_tx);
     supervisor_handles.push(tokio::spawn(async move {
         let mut consecutive_failures = u32::from(initial_failed);
+        let mut next_reconcile = tokio::time::Instant::now()
+            + Duration::from_secs(reconcile_backoff_secs(consecutive_failures));
+        // A panicked vehicle actor is otherwise only respawned by the 30-min reconcile.
+        let mut health = tokio::time::interval(Duration::from_secs(ACTOR_HEALTH_CHECK_SECS));
+        health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        health.tick().await;
         loop {
-            let wait_secs = reconcile_backoff_secs(consecutive_failures);
             tokio::select! {
                 _ = sup_shut.changed() => {
                     if *sup_shut.borrow() {
                         break;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {
+                _ = health.tick() => {
+                    let dead = any_actor_finished(&*sup_state.actor_handles.lock().await);
+                    if dead && !*sup_shut.borrow() {
+                        warn!("vehicle actor exited unexpectedly; reconciling to respawn it");
+                        sup_state.reconcile_vehicles(false).await;
+                    }
+                }
+                () = tokio::time::sleep_until(next_reconcile) => {
                     match sup_state.try_reconcile_vehicles(true).await {
                         Ok(()) => {
                             consecutive_failures = 0;
@@ -577,6 +613,8 @@ pub async fn start_vehicle_supervisor(
                             );
                         }
                     }
+                    next_reconcile = tokio::time::Instant::now()
+                        + Duration::from_secs(reconcile_backoff_secs(consecutive_failures));
                 }
             }
         }
@@ -679,7 +717,7 @@ async fn run_vehicle_actor(
     let mut stream_gen: u64 = 0;
     let mut stream_account_id: Option<i32> = None;
     let mut stream_task: Option<(watch::Sender<bool>, JoinHandle<()>)> = None;
-    let mut shutdown_rx = app.shutdown_tx.subscribe();
+    let mut shutdown_rx = subscribe_shutdown(&app.shutdown_tx);
 
     // Recover IDs of recent in-flight drives/charges for verification after PollVehicleSummary;
     // never jump straight into Driving/Charging before confirming online state.
@@ -1056,6 +1094,9 @@ async fn run_vehicle_actor(
                     StreamEvent::Inactive => {
                         pending_events.push(InputEvent::StreamInactive);
                     }
+                    StreamEvent::TokenAccepted => {
+                        pending_events.push(InputEvent::StreamTokenAccepted);
+                    }
                     StreamEvent::Error(err) => {
                         debug!(car_id = car.id, %err, "stream frame error");
                     }
@@ -1152,6 +1193,7 @@ async fn run_vehicle_actor(
             let prev_blind = machine_state.stream_blind;
             let was_stream_connected = matches!(&ev, InputEvent::StreamConnected);
             let was_stream_frame = matches!(&ev, InputEvent::StreamFrame(_));
+            let was_token_accepted = matches!(&ev, InputEvent::StreamTokenAccepted);
             let (next_state, effects) = transition(machine_state, ev, now_ms(), &settings);
             machine_state = next_state;
             match (prev_blind, machine_state.stream_blind) {
@@ -1167,6 +1209,9 @@ async fn run_vehicle_actor(
                 }
                 (Some(StreamBlindReason::Connection), None) if was_stream_connected => {
                     info!(car_id = car.id, "Stream connected again");
+                }
+                (Some(StreamBlindReason::TokensExpired), None) if was_token_accepted => {
+                    info!(car_id = car.id, "Stream token accepted again");
                 }
                 _ => {}
             }
@@ -2032,7 +2077,6 @@ async fn run_stream_supervisor(
                         "401 Unauthorized (streaming, 5 consecutive failures)",
                     )
                     .await;
-                    let _ = app.recompute_car_bindings().await;
                     break;
                 }
                 let backoff = (5u64 << consecutive_stream_401s.min(4)).min(60);
@@ -2116,10 +2160,13 @@ async fn run_stream_supervisor(
             Ok(StreamSessionEnd::Timeout {
                 had_data,
                 active_motion,
+                token_accepted,
             }) => {
                 consecutive_failures = 0;
                 if had_data {
                     had_any_data = true;
+                }
+                if had_data || token_accepted {
                     consecutive_token_expiries = 0;
                 }
                 if had_data && !active_motion {
@@ -2249,6 +2296,43 @@ mod tests {
     use super::*;
     use tm_db::NewPosition;
 
+    #[tokio::test]
+    async fn health_check_detects_panicked_vehicle_actor() {
+        let mut handles: HashMap<i16, JoinHandle<()>> = HashMap::new();
+        handles.insert(1, tokio::spawn(std::future::pending::<()>()));
+        assert!(!any_actor_finished(&handles));
+        let dead = tokio::spawn(async { panic!("simulated actor panic") });
+        while !dead.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        handles.insert(2, dead);
+        assert!(any_actor_finished(&handles));
+        for h in handles.values() {
+            h.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn late_shutdown_subscriber_still_observes_shutdown() {
+        let (tx, _keep) = watch::channel(false);
+        tx.send(true).unwrap();
+        let mut plain = tx.subscribe();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), plain.changed()).await.is_err(),
+            "plain subscribe() hides an already-sent shutdown"
+        );
+        let mut rx = subscribe_shutdown(&tx);
+        tokio::time::timeout(Duration::from_millis(200), rx.changed())
+            .await
+            .expect("late subscriber must wake immediately")
+            .unwrap();
+        assert!(*rx.borrow());
+
+        let (tx2, _keep2) = watch::channel(false);
+        let mut idle = subscribe_shutdown(&tx2);
+        assert!(tokio::time::timeout(Duration::from_millis(20), idle.changed()).await.is_err());
+    }
+
     #[test]
     fn reconcile_backoff_sequence_doubles_and_caps_at_1800() {
         assert_eq!(reconcile_backoff_secs(0), 1800);
@@ -2273,18 +2357,8 @@ mod tests {
         assert!(until.is_some());
     }
 
-    #[tokio::test]
-    async fn db_failure_preserves_car_cmds_bindings_and_batcher_queue() {
+    fn test_app_state(pool: sqlx::PgPool) -> Arc<AppState> {
         use clap::Parser;
-        use rust_decimal::Decimal;
-        use sqlx::postgres::PgPoolOptions;
-        use tokio::sync::mpsc::error::TryRecvError;
-
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://postgres@127.0.0.1:1/nonexistent")
-            .expect("lazy pool");
-        pool.close().await;
-
         let cfg = AppConfig::parse_from(["teslamate-rs"]);
         let http = reqwest::Client::new();
         let owner_api = OwnerApiClient::new(http.clone(), None);
@@ -2293,7 +2367,7 @@ mod tests {
         let (shutdown_tx, _) = watch::channel(false);
         let (ws_tx, _) = tokio::sync::broadcast::channel::<Arc<str>>(8);
         let (mqtt_units_tx, _) = watch::channel(("km".to_owned(), "C".to_owned(), "bar".to_owned()));
-        let app = Arc::new(AppState {
+        Arc::new(AppState {
             config: cfg,
             pool: pool.clone(),
             analytics_pool: pool.clone(),
@@ -2341,7 +2415,64 @@ mod tests {
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             ws_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             auth_revocation_tx: watch::channel(0u64).0,
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn stopping_an_actor_does_not_hold_shared_locks_while_waiting() {
+        use sqlx::postgres::PgPoolOptions;
+
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://postgres@127.0.0.1:1/nonexistent")
+            .expect("lazy pool");
+        let app = test_app_state(pool);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(CarActorCmd::AccountUpdated).unwrap(); // actor queue full
+        app.car_cmds.write().await.insert(7, tx);
+        app.actor_handles.lock().await.insert(
+            7,
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                while let Some(cmd) = rx.recv().await {
+                    if matches!(cmd, CarActorCmd::Stop) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }),
+        );
+
+        let stopper = {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move { app.stop_actor(7).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), app.car_cmds.read()).await.is_ok(),
+            "car_cmds must stay readable while Stop waits on a full actor queue"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), app.actor_handles.lock()).await.is_ok(),
+            "actor_handles must stay lockable while the actor finishes"
+        );
+        stopper.await.unwrap();
+        assert!(app.car_cmds.read().await.is_empty());
+        assert!(app.actor_handles.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn db_failure_preserves_car_cmds_bindings_and_batcher_queue() {
+        use rust_decimal::Decimal;
+        use sqlx::postgres::PgPoolOptions;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://postgres@127.0.0.1:1/nonexistent")
+            .expect("lazy pool");
+        pool.close().await;
+
+        let app = test_app_state(pool.clone());
 
         let (tx, mut rx) = mpsc::channel(4);
         app.car_cmds.write().await.insert(1, tx);

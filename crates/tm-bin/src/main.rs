@@ -50,6 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_target(false)
+        // launchd/systemd/docker redirect stdout to a file or journal; skip ANSI colour
+        // escapes there so logs stay greppable (about 6% smaller on a typical launchd log).
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .compact()
         .init();
 

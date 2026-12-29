@@ -288,7 +288,7 @@ fn parse_retry_after_header(raw: &str) -> Option<u64> {
     Some(secs.clamp(1, 86_400))
 }
 
-fn trunc_body(s: &str) -> String {
+pub(crate) fn trunc_body(s: &str) -> String {
     const MAX: usize = 512;
     if s.len() <= MAX {
         return s.to_owned();

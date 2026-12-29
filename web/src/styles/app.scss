@@ -567,11 +567,22 @@ nav.navbar {
   flex-direction: column;
   gap: 0.65rem;
 
+  /* Side-by-side only when the card is wide enough; otherwise the TPMS widget
+     wraps below instead of overlapping the status table (≈1180-1500px). */
   @media (min-width: 1180px) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     gap: 1rem;
+
+    > table {
+      flex: 1 1 340px;
+    }
+
+    > :not(table) {
+      flex: 0 0 auto;
+      margin-inline: auto;
+    }
   }
 }
 
@@ -800,6 +811,9 @@ input[type="range"] {
   border: 1px solid var(--tm-border);
   background: var(--tm-surface-2);
   gap: 2px;
+  /* Wrap options onto a second row on narrow phones instead of clipping them. */
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .tm-segmented-btn {
@@ -1558,9 +1572,15 @@ html[data-style-theme="graphite"][data-theme="light"] {
     width: 260px !important;
     transform: translateX(-100%);
     z-index: 1120;
+    /* Hide the off-canvas drawer from keyboard/screen readers while closed;
+       the delayed visibility keeps the slide-out animation intact. */
+    visibility: hidden;
+    transition: width 180ms ease, transform 200ms ease, visibility 0s linear 200ms;
 
     &.is-mobile-open {
       transform: translateX(0);
+      visibility: visible;
+      transition: width 180ms ease, transform 200ms ease, visibility 0s;
     }
 
     &.is-collapsed {

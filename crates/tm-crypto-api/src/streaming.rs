@@ -170,13 +170,18 @@ pub enum StreamEvent {
     Frame(StreamFrame),
     VehicleOffline,
     Inactive,
+    /// The session's access token was accepted: `control:hello` arrived and the session ran into
+    /// its receive timeout without any `client_error` token rejection.
+    TokenAccepted,
     Stopped,
     Error(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamSessionEnd {
-    Timeout { had_data: bool, active_motion: bool },
+    /// `token_accepted`: the server greeted the session (`control:hello` or data) and never
+    /// rejected its token before the receive timeout fired.
+    Timeout { had_data: bool, active_motion: bool, token_accepted: bool },
     TooManyDisconnects,
     TokenExpired,
     Reconnect { reason: String, had_data: bool },
@@ -278,6 +283,7 @@ pub async fn run_stream_session(
                 break StreamSessionEnd::Timeout {
                     had_data,
                     active_motion: last_active_motion,
+                    token_accepted: sent_connected,
                 };
             }
             item = read.next() => {
@@ -484,31 +490,8 @@ pub async fn run_stream_session(
         }
     };
 
-    match &end {
-        StreamSessionEnd::Closed => {}
-        StreamSessionEnd::TooManyDisconnects => {
-            let _ = tx
-                .send(StreamEvent::Blind(StreamBlindKind::TooManyDisconnects))
-                .await;
-        }
-        StreamSessionEnd::TokenExpired => {
-            let _ = tx
-                .send(StreamEvent::Blind(StreamBlindKind::TokensExpired))
-                .await;
-        }
-        StreamSessionEnd::Reconnect { reason, .. } if reason == "garbled frames" => {}
-        StreamSessionEnd::Timeout {
-            active_motion: false,
-            ..
-        } if sent_connected => {
-            // Parked/idle cars simply send no `data:update` frames after `control:hello`;
-            // do NOT emit `StreamBlind(Connection)` or we trigger vampire-drain polling.
-        }
-        StreamSessionEnd::Timeout { .. } | StreamSessionEnd::Reconnect { .. } => {
-            let _ = tx
-                .send(StreamEvent::Blind(StreamBlindKind::Connection))
-                .await;
-        }
+    for ev in session_end_events(&end, sent_connected) {
+        let _ = tx.send(ev).await;
     }
 
     if matches!(end, StreamSessionEnd::Closed) {
@@ -524,6 +507,36 @@ pub async fn run_stream_session(
         .await;
     }
     Ok(end)
+}
+
+/// Events reported to the supervisor when a session ends.
+fn session_end_events(end: &StreamSessionEnd, sent_connected: bool) -> Vec<StreamEvent> {
+    let mut out = Vec::with_capacity(2);
+    if matches!(end, StreamSessionEnd::Timeout { token_accepted: true, .. }) {
+        // `control:hello` alone is not proof: a token rejection may follow it.
+        out.push(StreamEvent::TokenAccepted);
+    }
+    match end {
+        StreamSessionEnd::Closed => {}
+        StreamSessionEnd::TooManyDisconnects => {
+            out.push(StreamEvent::Blind(StreamBlindKind::TooManyDisconnects));
+        }
+        StreamSessionEnd::TokenExpired => {
+            out.push(StreamEvent::Blind(StreamBlindKind::TokensExpired));
+        }
+        StreamSessionEnd::Reconnect { reason, .. } if reason == "garbled frames" => {}
+        StreamSessionEnd::Timeout {
+            active_motion: false,
+            ..
+        } if sent_connected => {
+            // Parked/idle cars simply send no `data:update` frames after `control:hello`;
+            // do NOT emit `StreamBlind(Connection)` or we trigger vampire-drain polling.
+        }
+        StreamSessionEnd::Timeout { .. } | StreamSessionEnd::Reconnect { .. } => {
+            out.push(StreamEvent::Blind(StreamBlindKind::Connection));
+        }
+    }
+    out
 }
 
 fn jittered_disconnect_backoff_secs(base_secs: f64, vehicle_tag: &str, disconnects: u32) -> f64 {
@@ -611,6 +624,81 @@ mod tests {
         assert!((3.2..=4.8).contains(&a), "a={a}");
         assert!((3.2..=4.8).contains(&b), "b={b}");
         assert!((a - b).abs() > 0.01, "expected distinct jitter across vehicle tags");
+    }
+
+    async fn run_against_fake_server(server_msgs: Vec<&'static str>) -> (StreamSessionEnd, Vec<StreamEvent>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let _subscribe = ws.next().await;
+            for m in server_msgs {
+                ws.send(Message::Text(m.into())).await.unwrap();
+            }
+            // Keep the socket open and silent until the client gives up.
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let url = format!("ws://{addr}");
+        let end = run_stream_session(&url, "tok".to_owned(), "42".to_owned(), tx, stop_rx, 1)
+            .await
+            .unwrap();
+        server.abort();
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        (end, events)
+    }
+
+    #[tokio::test]
+    async fn silent_session_after_hello_reports_token_accepted() {
+        let (end, events) =
+            run_against_fake_server(vec![r#"{"msg_type":"control:hello","connection_timeout":30000}"#]).await;
+        assert!(matches!(
+            end,
+            StreamSessionEnd::Timeout { had_data: false, active_motion: false, token_accepted: true }
+        ));
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::TokenAccepted)), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, StreamEvent::Blind(_))), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn token_rejected_session_does_not_report_token_accepted() {
+        let (end, events) = run_against_fake_server(vec![
+            r#"{"msg_type":"control:hello","connection_timeout":30000}"#,
+            r#"{"msg_type":"data:error","tag":"42","error_type":"client_error","value":"Can't validate token. "}"#,
+        ])
+        .await;
+        assert_eq!(end, StreamSessionEnd::TokenExpired);
+        assert!(!events.iter().any(|e| matches!(e, StreamEvent::TokenAccepted)), "{events:?}");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Blind(StreamBlindKind::TokensExpired))));
+    }
+
+    #[test]
+    fn session_end_events_only_prove_token_on_timeout_after_hello() {
+        let timeout = StreamSessionEnd::Timeout { had_data: false, active_motion: false, token_accepted: false };
+        assert!(session_end_events(&timeout, false)
+            .iter()
+            .all(|e| !matches!(e, StreamEvent::TokenAccepted)));
+        let moving = StreamSessionEnd::Timeout { had_data: true, active_motion: true, token_accepted: true };
+        let evs = session_end_events(&moving, true);
+        assert!(matches!(evs[0], StreamEvent::TokenAccepted));
+        assert!(matches!(evs[1], StreamEvent::Blind(StreamBlindKind::Connection)));
+        for end in [
+            StreamSessionEnd::TokenExpired,
+            StreamSessionEnd::Closed,
+            StreamSessionEnd::TooManyDisconnects,
+            StreamSessionEnd::Reconnect { reason: "closed by peer".to_owned(), had_data: true },
+        ] {
+            assert!(session_end_events(&end, true)
+                .iter()
+                .all(|e| !matches!(e, StreamEvent::TokenAccepted)));
+        }
     }
 
     #[tokio::test]

@@ -171,19 +171,23 @@ pub(crate) fn extract_pairing_client_key(
     trust_proxy: bool,
     peer_addr: Option<SocketAddr>,
 ) -> String {
+    // Prefer the rightmost X-Forwarded-For hop: Caddy, nginx and Cloudflare all append the
+    // real peer there. X-Real-IP is only a fallback because proxies that do not set it
+    // (Caddy, cloudflared) pass a client-supplied value straight through, which would let
+    // a caller rotate it to escape the per-client pairing rate limit.
     if trust_proxy
         && let Some(ip) = headers
-            .get("x-real-ip")
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
             .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.rsplit(',').next())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| {
                 headers
-                    .get_all("x-forwarded-for")
-                    .iter()
-                    .next_back()
+                    .get("x-real-ip")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.rsplit(',').next())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
@@ -397,7 +401,14 @@ mod tests {
             extract_pairing_client_key(&headers, true, Some(peer)),
             "203.0.113.42"
         );
+        // A client-supplied X-Real-IP must not override the proxy-appended XFF hop
         headers.insert("x-real-ip", "192.0.2.77".parse().unwrap());
+        assert_eq!(
+            extract_pairing_client_key(&headers, true, Some(peer)),
+            "203.0.113.42"
+        );
+        // X-Real-IP is still honoured when the proxy sets only that header
+        headers.remove("x-forwarded-for");
         assert_eq!(
             extract_pairing_client_key(&headers, true, Some(peer)),
             "192.0.2.77"

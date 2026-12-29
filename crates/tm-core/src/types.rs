@@ -316,6 +316,9 @@ pub enum InputEvent {
     StreamFrame(StreamSnapshot),
     StreamVehicleOffline,
     StreamInactive,
+    /// A stream session survived its receive timeout with no token rejection: the access token
+    /// it subscribed with was accepted, even if a parked car sent no data frames.
+    StreamTokenAccepted,
     SuspendLogging,
     ResumeLogging,
     ApiError {
