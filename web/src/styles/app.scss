@@ -1558,9 +1558,15 @@ html[data-style-theme="graphite"][data-theme="light"] {
     width: 260px !important;
     transform: translateX(-100%);
     z-index: 1120;
+    /* Hide the off-canvas drawer from keyboard/screen readers while closed;
+       the delayed visibility keeps the slide-out animation intact. */
+    visibility: hidden;
+    transition: width 180ms ease, transform 200ms ease, visibility 0s linear 200ms;
 
     &.is-mobile-open {
       transform: translateX(0);
+      visibility: visible;
+      transition: width 180ms ease, transform 200ms ease, visibility 0s;
     }
 
     &.is-collapsed {
