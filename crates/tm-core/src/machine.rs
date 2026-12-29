@@ -204,6 +204,16 @@ pub fn transition(
             mark_stream_blind(&mut state, reason);
         }
 
+        InputEvent::StreamTokenAccepted => {
+            // Only the token blind is resolved by this proof; never issues an API call.
+            if state.stream_blind == Some(StreamBlindReason::TokensExpired) {
+                state.stream_blind = None;
+                if state.stream_active || state.stream_connected {
+                    state.stream_heard_at_ms = Some(now_ms);
+                }
+            }
+        }
+
         InputEvent::StreamStopped => {
             state.stream_active = false;
             state.stream_connected = false;
@@ -1279,7 +1289,7 @@ mod proptests {
                 let prev_phase = state.phase;
                 let prev_retry_until = state.retry_after_until_ms;
 
-                let ev = match rng.range(16) {
+                let ev = match rng.range(17) {
                     0..=3 => InputEvent::FetchTick,
                     4 => InputEvent::StorePositionTick,
                     5..=6 => {
@@ -1374,6 +1384,7 @@ mod proptests {
                             InputEvent::ResumeLogging
                         }
                     }
+                    15 => InputEvent::StreamTokenAccepted,
                     _ => InputEvent::StreamInactive,
                 };
 
@@ -1621,6 +1632,60 @@ mod proptests {
         assert_eq!(asleep_st.phase, VehiclePhase::Asleep);
         assert!(!asleep_st.suppress_stream_charge_detect);
         assert!(asleep_st.last_stream_fetch_trigger_ms.is_none());
+    }
+
+    #[test]
+    fn token_accepted_clears_tokens_expired_blind_so_suspended_car_can_sleep() {
+        let settings = CarSettings {
+            use_streaming_api: true,
+            ..CarSettings::default()
+        };
+        let mut st = VehicleState::new(0);
+        st.phase = VehiclePhase::Suspended;
+        st.stream_active = true;
+        st.stream_connected = true;
+        st.stream_heard_at_ms = Some(0);
+        st.stream_blind = Some(StreamBlindReason::TokensExpired);
+        assert!(!st.is_stream_reliable());
+
+        let (st, eff) = transition(st, InputEvent::StreamTokenAccepted, 30_000, &settings);
+        assert!(st.is_stream_reliable());
+        assert!(eff.is_empty(), "token proof must not trigger any effect: {eff:?}");
+
+        let (_, eff) = transition(
+            st,
+            InputEvent::VehicleSummary {
+                api_state: "online".to_owned(),
+                display_name: None,
+            },
+            60_000,
+            &settings,
+        );
+        assert!(!eff.iter().any(|e| matches!(e, Effect::FetchVehicleData)), "{eff:?}");
+        assert!(eff.iter().any(|e| matches!(
+            e,
+            Effect::ScheduleFetch { after_ms } if *after_ms == STREAMING_SUSPEND_MIN as u64 * 60_000
+        )));
+    }
+
+    #[test]
+    fn token_accepted_leaves_other_blind_reasons_alone() {
+        let settings = CarSettings::default();
+        for reason in [
+            StreamBlindReason::Garbled,
+            StreamBlindReason::TooManyDisconnects,
+            StreamBlindReason::Silent,
+            StreamBlindReason::Connection,
+        ] {
+            let mut st = VehicleState::new(0);
+            st.phase = VehiclePhase::Suspended;
+            st.stream_active = true;
+            st.stream_connected = true;
+            st.stream_blind = Some(reason);
+            let (next, eff) = transition(st, InputEvent::StreamTokenAccepted, 1_000, &settings);
+            assert_eq!(next.stream_blind, Some(reason));
+            assert!(eff.is_empty());
+        }
     }
 
     #[test]
