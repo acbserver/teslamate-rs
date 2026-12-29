@@ -30,6 +30,7 @@ import { ShareCardModal } from '../../components/ShareCardModal';
 import { ShareCardData } from '../../lib/shareCard';
 import { TpmsChassisWidget } from '../../components/TeslaIcons';
 import { Lang, t } from '../../lib/i18n';
+import { useEscapeKey } from '../../lib/a11y';
 import { persistReportMonth, resolveSavedReportMonth } from '../../lib/timeRangePrefs';
 
 const toLen = (km: number | null | undefined, u: 'km' | 'mi') =>
@@ -1027,6 +1028,7 @@ export function MonthlyReportDashboardView({
   const [placesLoaded, setPlacesLoaded] = useState(false);
   const [showHiddenPlaces, setShowHiddenPlaces] = useState(false);
   const [editingPlace, setEditingPlace] = useState<FrequentPlace | null>(null);
+  useEscapeKey(editingPlace != null, () => setEditingPlace(null));
   const [placeAlias, setPlaceAlias] = useState('');
   const [placeCat, setPlaceCat] = useState<'auto' | 'home' | 'supercharger' | 'other'>('auto');
   const [shareOpen, setShareOpen] = useState(false);
@@ -1370,10 +1372,10 @@ export function MonthlyReportDashboardView({
               {editingPlace?.loc_key && (
                 <div class="modal is-active">
                   <div class="modal-background" onClick={() => setEditingPlace(null)} />
-                  <div class="modal-card" style={{ maxWidth: '420px' }}>
+                  <div class="modal-card" role="dialog" aria-modal="true" aria-label={editingPlace.name} style={{ maxWidth: '420px' }}>
                     <header class="modal-card-head py-3">
                       <p class="modal-card-title is-size-6">{editingPlace.name}</p>
-                      <button type="button" class="delete" onClick={() => setEditingPlace(null)} />
+                      <button type="button" class="delete" aria-label={t(lang, 'common.close')} onClick={() => setEditingPlace(null)} />
                     </header>
                     <section class="modal-card-body">
                       <div class="field">

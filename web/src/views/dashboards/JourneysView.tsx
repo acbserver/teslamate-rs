@@ -19,7 +19,7 @@ import { OsmMap } from '../../components/GrafanaWidgets';
 import { ShareCardModal } from '../../components/ShareCardModal';
 import { ShareCardData } from '../../lib/shareCard';
 import { Lang, t } from '../../lib/i18n';
-import { pressableProps } from '../../lib/a11y';
+import { pressableProps, useEscapeKey } from '../../lib/a11y';
 
 interface Props {
   carId: number;
@@ -62,6 +62,8 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   const [editing, setEditing] = useState<{ id: number; title: string; notes: string } | null>(null);
   const [shareState, setShareState] = useState<{ data: ShareCardData; filename: string } | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  useEscapeKey(editing != null, () => setEditing(null));
+  useEscapeKey(createOpen, () => setCreateOpen(false));
   const [recentDrives, setRecentDrives] = useState<DrivePickerRow[]>([]);
   const [newTitle, setNewTitle] = useState('');
   const [newNotes, setNewNotes] = useState('');
@@ -459,10 +461,10 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
       {editing && (
         <div class="modal is-active">
           <div class="modal-background" onClick={() => setEditing(null)} />
-          <div class="modal-card" style={{ maxWidth: '460px' }}>
+          <div class="modal-card" role="dialog" aria-modal="true" aria-label={t(lang, 'common.edit')} style={{ maxWidth: '460px' }}>
             <header class="modal-card-head py-3">
               <p class="modal-card-title is-size-6">{t(lang, 'common.edit')}</p>
-              <button type="button" class="delete" onClick={() => setEditing(null)} />
+              <button type="button" class="delete" aria-label={t(lang, 'common.close')} onClick={() => setEditing(null)} />
             </header>
             <section class="modal-card-body">
               <div class="field">
@@ -518,10 +520,10 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
       {createOpen && (
         <div class="modal is-active">
           <div class="modal-background" onClick={() => setCreateOpen(false)} />
-          <div class="modal-card" style={{ maxWidth: '560px' }}>
+          <div class="modal-card" role="dialog" aria-modal="true" aria-label={t(lang, 'jrn.new')} style={{ maxWidth: '560px' }}>
             <header class="modal-card-head py-3">
               <p class="modal-card-title is-size-6">{t(lang, 'jrn.new')}</p>
-              <button type="button" class="delete" onClick={() => setCreateOpen(false)} />
+              <button type="button" class="delete" aria-label={t(lang, 'common.close')} onClick={() => setCreateOpen(false)} />
             </header>
             <section class="modal-card-body">
               <div class="field">
