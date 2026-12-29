@@ -564,10 +564,16 @@ impl GrafanaStore {
                 DashboardSource::Builtin(br) => decode_builtin_json(br)
                     .ok_or_else(|| format!("failed to decode builtin dashboard '{uid_owned}'"))?,
                 DashboardSource::Disk(path) => {
-                    let bytes = fs::read(path)
-                        .map_err(|e| format!("failed to read dashboard {path:?}: {e}"))?;
-                    serde_json::from_slice(&bytes)
-                        .map_err(|e| format!("invalid dashboard JSON in {path:?}: {e}"))?
+                    // Keep the on-disk path in the server log only; this message is returned
+                    // to API callers, including read-only device tokens.
+                    let bytes = fs::read(path).map_err(|e| {
+                        tracing::warn!(uid = %uid_owned, path = %path.display(), error = %e, "failed to read dashboard file");
+                        format!("failed to read dashboard '{uid_owned}'")
+                    })?;
+                    serde_json::from_slice(&bytes).map_err(|e| {
+                        tracing::warn!(uid = %uid_owned, path = %path.display(), error = %e, "invalid dashboard JSON");
+                        format!("invalid dashboard JSON for '{uid_owned}': {e}")
+                    })?
                 }
             };
             Ok(Arc::new(normalize_dashboard(
@@ -1193,5 +1199,21 @@ mod tests {
             let third = store.load_norm("kOuP_Fggz").await.expect("reloaded overview");
             assert!(!Arc::ptr_eq(&first, &third));
         }
+    }
+    #[tokio::test]
+    async fn load_norm_errors_do_not_leak_override_dir_paths() {
+        let dir = std::env::temp_dir().join(format!("tm_gf_leak_test_{}", std::process::id()));
+        let sub = dir.join("custom");
+        fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("leaky_uid.json");
+        fs::write(&file, br#"{"uid":"leaky_uid","title":"t","panels":[]}"#).unwrap();
+        let store = GrafanaStore::load(Some(dir.clone()));
+        fs::remove_file(&file).unwrap();
+        let err = store.load_norm("leaky_uid").await.expect_err("file was removed");
+        let _ = fs::remove_dir_all(&dir);
+        let dir_str = dir.display().to_string();
+        assert!(!err.contains(&dir_str), "error leaked path: {err}");
+        assert!(!err.contains("leaky_uid.json"), "error leaked file name: {err}");
+        assert!(err.contains("leaky_uid"));
     }
 }
