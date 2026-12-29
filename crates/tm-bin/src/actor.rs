@@ -511,6 +511,12 @@ fn subscribe_shutdown(tx: &watch::Sender<bool>) -> watch::Receiver<bool> {
     rx
 }
 
+const ACTOR_HEALTH_CHECK_SECS: u64 = 60;
+
+fn any_actor_finished(handles: &HashMap<i16, JoinHandle<()>>) -> bool {
+    handles.values().any(JoinHandle::is_finished)
+}
+
 fn reconcile_backoff_secs(consecutive_failures: u32) -> u64 {
     if consecutive_failures == 0 {
         1800
@@ -565,15 +571,27 @@ pub async fn start_vehicle_supervisor(
     let mut sup_shut = subscribe_shutdown(&state.shutdown_tx);
     supervisor_handles.push(tokio::spawn(async move {
         let mut consecutive_failures = u32::from(initial_failed);
+        let mut next_reconcile = tokio::time::Instant::now()
+            + Duration::from_secs(reconcile_backoff_secs(consecutive_failures));
+        // A panicked vehicle actor is otherwise only respawned by the 30-min reconcile.
+        let mut health = tokio::time::interval(Duration::from_secs(ACTOR_HEALTH_CHECK_SECS));
+        health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        health.tick().await;
         loop {
-            let wait_secs = reconcile_backoff_secs(consecutive_failures);
             tokio::select! {
                 _ = sup_shut.changed() => {
                     if *sup_shut.borrow() {
                         break;
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {
+                _ = health.tick() => {
+                    let dead = any_actor_finished(&*sup_state.actor_handles.lock().await);
+                    if dead && !*sup_shut.borrow() {
+                        warn!("vehicle actor exited unexpectedly; reconciling to respawn it");
+                        sup_state.reconcile_vehicles(false).await;
+                    }
+                }
+                () = tokio::time::sleep_until(next_reconcile) => {
                     match sup_state.try_reconcile_vehicles(true).await {
                         Ok(()) => {
                             consecutive_failures = 0;
@@ -588,6 +606,8 @@ pub async fn start_vehicle_supervisor(
                             );
                         }
                     }
+                    next_reconcile = tokio::time::Instant::now()
+                        + Duration::from_secs(reconcile_backoff_secs(consecutive_failures));
                 }
             }
         }
@@ -2259,6 +2279,22 @@ async fn finalize_completed_charge(app: &AppState, car_id: i16, charging_id: i32
 mod tests {
     use super::*;
     use tm_db::NewPosition;
+
+    #[tokio::test]
+    async fn health_check_detects_panicked_vehicle_actor() {
+        let mut handles: HashMap<i16, JoinHandle<()>> = HashMap::new();
+        handles.insert(1, tokio::spawn(std::future::pending::<()>()));
+        assert!(!any_actor_finished(&handles));
+        let dead = tokio::spawn(async { panic!("simulated actor panic") });
+        while !dead.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        handles.insert(2, dead);
+        assert!(any_actor_finished(&handles));
+        for h in handles.values() {
+            h.abort();
+        }
+    }
 
     #[tokio::test]
     async fn late_shutdown_subscriber_still_observes_shutdown() {
