@@ -426,15 +426,7 @@ impl AppState {
                 .collect()
         };
         for cid in to_stop {
-            // Bind first: an `if let` scrutinee guard would stay locked across the awaits below.
-            let tx = self.car_cmds.write().await.remove(&cid);
-            if let Some(tx) = tx {
-                let _ = tx.send(CarActorCmd::Stop).await;
-            }
-            let handle = self.actor_handles.lock().await.remove(&cid);
-            if let Some(h) = handle {
-                let _ = h.await;
-            }
+            self.stop_actor(cid).await;
         }
 
         // Prune any panicked/finished vehicle actors so they are respawned below
@@ -483,6 +475,18 @@ impl AppState {
             }
         }
         Ok(())
+    }
+
+    async fn stop_actor(&self, cid: i16) {
+        // Bind first: an `if let` scrutinee guard would stay locked across the awaits below.
+        let tx = self.car_cmds.write().await.remove(&cid);
+        if let Some(tx) = tx {
+            let _ = tx.send(CarActorCmd::Stop).await;
+        }
+        let handle = self.actor_handles.lock().await.remove(&cid);
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
     }
 
     pub async fn reconcile_vehicles(self: &Arc<Self>, resync_api: bool) {
@@ -2343,18 +2347,8 @@ mod tests {
         assert!(until.is_some());
     }
 
-    #[tokio::test]
-    async fn db_failure_preserves_car_cmds_bindings_and_batcher_queue() {
+    fn test_app_state(pool: sqlx::PgPool) -> Arc<AppState> {
         use clap::Parser;
-        use rust_decimal::Decimal;
-        use sqlx::postgres::PgPoolOptions;
-        use tokio::sync::mpsc::error::TryRecvError;
-
-        let pool = PgPoolOptions::new()
-            .connect_lazy("postgres://postgres@127.0.0.1:1/nonexistent")
-            .expect("lazy pool");
-        pool.close().await;
-
         let cfg = AppConfig::parse_from(["teslamate-rs"]);
         let http = reqwest::Client::new();
         let owner_api = OwnerApiClient::new(http.clone(), None);
@@ -2363,7 +2357,7 @@ mod tests {
         let (shutdown_tx, _) = watch::channel(false);
         let (ws_tx, _) = tokio::sync::broadcast::channel::<Arc<str>>(8);
         let (mqtt_units_tx, _) = watch::channel(("km".to_owned(), "C".to_owned(), "bar".to_owned()));
-        let app = Arc::new(AppState {
+        Arc::new(AppState {
             config: cfg,
             pool: pool.clone(),
             analytics_pool: pool.clone(),
@@ -2411,7 +2405,64 @@ mod tests {
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             ws_semaphore: Arc::new(tokio::sync::Semaphore::new(64)),
             auth_revocation_tx: watch::channel(0u64).0,
-        });
+        })
+    }
+
+    #[tokio::test]
+    async fn stopping_an_actor_does_not_hold_shared_locks_while_waiting() {
+        use sqlx::postgres::PgPoolOptions;
+
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://postgres@127.0.0.1:1/nonexistent")
+            .expect("lazy pool");
+        let app = test_app_state(pool);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(CarActorCmd::AccountUpdated).unwrap(); // actor queue full
+        app.car_cmds.write().await.insert(7, tx);
+        app.actor_handles.lock().await.insert(
+            7,
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                while let Some(cmd) = rx.recv().await {
+                    if matches!(cmd, CarActorCmd::Stop) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }),
+        );
+
+        let stopper = {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move { app.stop_actor(7).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), app.car_cmds.read()).await.is_ok(),
+            "car_cmds must stay readable while Stop waits on a full actor queue"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), app.actor_handles.lock()).await.is_ok(),
+            "actor_handles must stay lockable while the actor finishes"
+        );
+        stopper.await.unwrap();
+        assert!(app.car_cmds.read().await.is_empty());
+        assert!(app.actor_handles.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn db_failure_preserves_car_cmds_bindings_and_batcher_queue() {
+        use rust_decimal::Decimal;
+        use sqlx::postgres::PgPoolOptions;
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://postgres@127.0.0.1:1/nonexistent")
+            .expect("lazy pool");
+        pool.close().await;
+
+        let app = test_app_state(pool.clone());
 
         let (tx, mut rx) = mpsc::channel(4);
         app.car_cmds.write().await.insert(1, tx);
