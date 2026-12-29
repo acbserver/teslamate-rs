@@ -1094,6 +1094,9 @@ async fn run_vehicle_actor(
                     StreamEvent::Inactive => {
                         pending_events.push(InputEvent::StreamInactive);
                     }
+                    StreamEvent::TokenAccepted => {
+                        pending_events.push(InputEvent::StreamTokenAccepted);
+                    }
                     StreamEvent::Error(err) => {
                         debug!(car_id = car.id, %err, "stream frame error");
                     }
@@ -1190,6 +1193,7 @@ async fn run_vehicle_actor(
             let prev_blind = machine_state.stream_blind;
             let was_stream_connected = matches!(&ev, InputEvent::StreamConnected);
             let was_stream_frame = matches!(&ev, InputEvent::StreamFrame(_));
+            let was_token_accepted = matches!(&ev, InputEvent::StreamTokenAccepted);
             let (next_state, effects) = transition(machine_state, ev, now_ms(), &settings);
             machine_state = next_state;
             match (prev_blind, machine_state.stream_blind) {
@@ -1205,6 +1209,9 @@ async fn run_vehicle_actor(
                 }
                 (Some(StreamBlindReason::Connection), None) if was_stream_connected => {
                     info!(car_id = car.id, "Stream connected again");
+                }
+                (Some(StreamBlindReason::TokensExpired), None) if was_token_accepted => {
+                    info!(car_id = car.id, "Stream token accepted again");
                 }
                 _ => {}
             }
@@ -2153,10 +2160,13 @@ async fn run_stream_supervisor(
             Ok(StreamSessionEnd::Timeout {
                 had_data,
                 active_motion,
+                token_accepted,
             }) => {
                 consecutive_failures = 0;
                 if had_data {
                     had_any_data = true;
+                }
+                if had_data || token_accepted {
                     consecutive_token_expiries = 0;
                 }
                 if had_data && !active_motion {
