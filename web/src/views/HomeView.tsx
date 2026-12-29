@@ -262,6 +262,8 @@ function CarCard({
                     >
                       {fmtLen(rawRangeKm, settings.unit_of_length, 1)}
                     </span>
+                    {/* Break opportunity so the projection wraps instead of overflowing narrow cards. */}
+                    {projected100Km != null && ' '}
                     {projected100Km != null && (
                       <span class="ml-2 is-size-7 has-text-grey" style={{ whiteSpace: 'nowrap' }}>
                         ({t(lang, 'home.est_full')} {fmtLen(projected100Km, settings.unit_of_length, 0)})

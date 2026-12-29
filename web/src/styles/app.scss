@@ -567,11 +567,22 @@ nav.navbar {
   flex-direction: column;
   gap: 0.65rem;
 
+  /* Side-by-side only when the card is wide enough; otherwise the TPMS widget
+     wraps below instead of overlapping the status table (≈1180-1500px). */
   @media (min-width: 1180px) {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     gap: 1rem;
+
+    > table {
+      flex: 1 1 340px;
+    }
+
+    > :not(table) {
+      flex: 0 0 auto;
+      margin-inline: auto;
+    }
   }
 }
 
