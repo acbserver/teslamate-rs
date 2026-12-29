@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.15
+
+- **Stat Panels: Info Button No Longer Shifts Content (`web`)**: on panels without a title, the description `i` button and partial-data badge float in the top-right corner (`.gf-panel-head.is-floating`) instead of taking a header row, so the values stay vertically centred (e.g. Visited "Countries / Cities").
+
 ## 0.9.14
 
 - **Stat Panels: Consistent Size, Whole Values, No Fake Colours (`web`)**:

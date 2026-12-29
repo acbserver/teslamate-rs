@@ -270,8 +270,10 @@ export function PanelHeader({
   const warningLabel = warningRefs?.length
     ? `${t(lang, 'common.partial_data')} (${warningRefs.join(', ')})`
     : t(lang, 'common.partial_data');
+  // No title: float the info/warning badges in the corner so they don't push the content off-centre.
+  const floating = !title && !badge;
   return (
-    <div class="gf-panel-head">
+    <div class={floating ? 'gf-panel-head is-floating' : 'gf-panel-head'}>
       <div class="gf-panel-title">
         <span>{title}</span>
         {badge && <span class="gf-panel-time-badge">{badge}</span>}
