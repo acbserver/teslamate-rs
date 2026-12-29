@@ -65,7 +65,7 @@ pub fn optimize_panel_raw_sql<'a>(
     raw_sql: &'a str,
 ) -> Cow<'a, str> {
     // Drive Stats (`_7WkNSyWk`) Panel 36: drive-anchored `LATERAL` probe hitting
-    // `positions_drive_id_date_cover_idx (drive_id, date, id) INCLUDE (speed, power)` in pre-sorted index order
+    // `positions_drive_id_date_cover_ff100_idx (drive_id, date, id) INCLUDE (speed, power)` in pre-sorted index order
     // (zero parked-row heap scans, zero global tuplesort, 300s gap cap, full 2 Hz speed fidelity).
     // Gaps are capped and summed as `interval` (exact int64 microseconds) and converted to the
     // numeric epoch once per bucket: `EXTRACT(EPOCH FROM interval)` is exact at scale 6, so the
@@ -476,7 +476,7 @@ pub fn optimize_panel_raw_sql<'a>(
 
     // Drive Details (`zm7wN6Zgz`, single-drive path; `drive_id=all` uses `execute_drive_details_all_fast`):
     // Inject `AND drive_id = $drive_id` so panels P4, P6, P8, P20, P32, P39 hit
-    // `positions_drive_id_date_cover_idx (drive_id, date, id) INCLUDE (speed, power)` directly instead of BRIN heap scans.
+    // `positions_drive_id_date_cover_ff100_idx (drive_id, date, id) INCLUDE (speed, power)` directly instead of BRIN heap scans.
     if uid == "zm7wN6Zgz"
         && matches!(panel_id, 4 | 6 | 8 | 20 | 32 | 39)
         && !raw_sql.contains("drive_id")

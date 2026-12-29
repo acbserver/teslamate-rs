@@ -183,9 +183,38 @@ pub struct FeaturePrefsPatch {
     pub share_cards_enabled: Option<bool>,
 }
 
-const DRIVE_DATE_LEGACY_IDX: &str = "public.positions_drive_id_date_btree_idx";
-const DRIVE_DATE_COVER_IDX: &str = "public.positions_drive_id_date_cover_idx";
-const DRIVE_DATE_COVER_DDL: &str = "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_drive_id_date_cover_idx ON public.positions (drive_id, date, id) INCLUDE (speed, power) WHERE drive_id IS NOT NULL";
+/// Current per-drive index. `fillfactor = 100`: `drive_id` and `date` only grow, so new rows land
+/// on the rightmost leaf and the default 10% leaf slack would never be used (it only costs disk).
+const DRIVE_DATE_COVER_IDX: &str = "public.positions_drive_id_date_cover_ff100_idx";
+const DRIVE_DATE_COVER_DDL: &str = "CREATE INDEX CONCURRENTLY IF NOT EXISTS positions_drive_id_date_cover_ff100_idx ON public.positions (drive_id, date, id) INCLUDE (speed, power) WITH (fillfactor = 100) WHERE drive_id IS NOT NULL";
+/// Earlier per-drive indexes replaced by `DRIVE_DATE_COVER_IDX` (same keys, default fillfactor).
+/// Older binaries recreate their own index on rollback, so dropping these is reversible.
+const DRIVE_DATE_SUPERSEDED_IDXS: [&str; 2] = [
+    "public.positions_drive_id_date_cover_idx",
+    "public.positions_drive_id_date_btree_idx",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum DriveIndexPlan {
+    /// Target index is valid: drop every superseded index that still exists.
+    DropSuperseded,
+    /// A valid superseded index keeps serving reads: build the target in the background,
+    /// then drop the superseded indexes (never stalls startup or vehicle logging).
+    BuildInBackground,
+    /// Nothing usable exists: build the target now, after dropping INVALID leftovers.
+    BuildNow,
+}
+
+/// `target` / `superseded` are `pg_index.indisvalid` states (`None` = index does not exist).
+fn drive_index_plan(target: Option<bool>, superseded: &[Option<bool>]) -> DriveIndexPlan {
+    if target == Some(true) {
+        DriveIndexPlan::DropSuperseded
+    } else if superseded.contains(&Some(true)) {
+        DriveIndexPlan::BuildInBackground
+    } else {
+        DriveIndexPlan::BuildNow
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum PerfIndexAction {
@@ -414,32 +443,44 @@ pub async fn ensure_extensions_schema(pool: &PgPool) -> Result<()> {
     }
 
     // `(drive_id, date, id) INCLUDE (speed, power)`: index-only per-drive speed/power scans
-    // (Drive Stats P36 histogram, drive-details speed probes). The two `int2` INCLUDE columns
-    // fit in the 8-byte alignment padding of the legacy `(drive_id, date, id)` tuple, so it is
-    // the same size on disk and replaces `positions_drive_id_date_btree_idx` 1:1.
-    let cover_state = perf_index_state(&mut *pool_exec, DRIVE_DATE_COVER_IDX).await;
-    let legacy_state = perf_index_state(&mut *pool_exec, DRIVE_DATE_LEGACY_IDX).await;
-    if cover_state == Some(true) {
-        if legacy_state.is_some() {
-            drop_perf_index(&mut *pool_exec, DRIVE_DATE_LEGACY_IDX).await;
-        }
-    } else if legacy_state == Some(true) {
-        // Existing install: the legacy index keeps serving reads, so build the replacement in the
-        // background instead of stalling startup (and vehicle logging) for a multi-minute build.
-        let bg_pool = pool.clone();
-        tokio::spawn(async move {
-            let Ok(mut conn) = bg_pool.acquire().await else {
-                return;
-            };
-            if ensure_perf_index(&mut conn, DRIVE_DATE_COVER_IDX, DRIVE_DATE_COVER_DDL).await {
-                drop_perf_index(&mut conn, DRIVE_DATE_LEGACY_IDX).await;
+    // (Drive Stats P36 histogram, drive-details speed probes) and ordered per-drive probes
+    // (footprint, drive map). The two `int2` INCLUDE columns fit in the alignment padding of the
+    // `(drive_id, date, id)` tuple; `fillfactor = 100` makes it ~10% (~43 MB per 11M rows) smaller
+    // than the superseded default-fillfactor builds.
+    let target_state = perf_index_state(&mut *pool_exec, DRIVE_DATE_COVER_IDX).await;
+    let mut superseded_states = Vec::with_capacity(DRIVE_DATE_SUPERSEDED_IDXS.len());
+    for idx in DRIVE_DATE_SUPERSEDED_IDXS {
+        superseded_states.push(perf_index_state(&mut *pool_exec, idx).await);
+    }
+    match drive_index_plan(target_state, &superseded_states) {
+        DriveIndexPlan::DropSuperseded => {
+            for (idx, state) in DRIVE_DATE_SUPERSEDED_IDXS.iter().zip(&superseded_states) {
+                if state.is_some() {
+                    drop_perf_index(&mut *pool_exec, idx).await;
+                }
             }
-        });
-    } else {
-        if legacy_state == Some(false) {
-            drop_perf_index(&mut *pool_exec, DRIVE_DATE_LEGACY_IDX).await;
         }
-        ensure_perf_index(&mut *pool_exec, DRIVE_DATE_COVER_IDX, DRIVE_DATE_COVER_DDL).await;
+        DriveIndexPlan::BuildInBackground => {
+            let bg_pool = pool.clone();
+            tokio::spawn(async move {
+                let Ok(mut conn) = bg_pool.acquire().await else {
+                    return;
+                };
+                if ensure_perf_index(&mut conn, DRIVE_DATE_COVER_IDX, DRIVE_DATE_COVER_DDL).await {
+                    for idx in DRIVE_DATE_SUPERSEDED_IDXS {
+                        drop_perf_index(&mut conn, idx).await;
+                    }
+                }
+            });
+        }
+        DriveIndexPlan::BuildNow => {
+            for (idx, state) in DRIVE_DATE_SUPERSEDED_IDXS.iter().zip(&superseded_states) {
+                if *state == Some(false) {
+                    drop_perf_index(&mut *pool_exec, idx).await;
+                }
+            }
+            ensure_perf_index(&mut *pool_exec, DRIVE_DATE_COVER_IDX, DRIVE_DATE_COVER_DDL).await;
+        }
     }
 
     let _ = sqlx::query("SET client_min_messages = NOTICE")
@@ -2485,9 +2526,29 @@ mod tests {
         assert_eq!(perf_index_action(None), PerfIndexAction::Create);
         assert_eq!(perf_index_action(Some(true)), PerfIndexAction::Keep);
         assert_eq!(perf_index_action(Some(false)), PerfIndexAction::DropAndCreate);
-        assert!(DRIVE_DATE_COVER_DDL.contains("positions_drive_id_date_cover_idx"));
-        assert!(DRIVE_DATE_COVER_DDL.contains("(drive_id, date, id) INCLUDE (speed, power)"));
         assert!(DRIVE_DATE_COVER_DDL.contains("CONCURRENTLY"));
+    }
+
+    #[test]
+    fn drive_index_plan_swaps_to_fillfactor_100_cover_without_blocking() {
+        let name = DRIVE_DATE_COVER_IDX.trim_start_matches("public.");
+        assert!(DRIVE_DATE_COVER_DDL.contains(&format!("IF NOT EXISTS {name} ON public.positions")));
+        assert!(DRIVE_DATE_COVER_DDL.contains("(drive_id, date, id) INCLUDE (speed, power)"));
+        assert!(DRIVE_DATE_COVER_DDL.contains("WITH (fillfactor = 100)"));
+        assert!(DRIVE_DATE_COVER_DDL.contains("WHERE drive_id IS NOT NULL"));
+        assert!(!DRIVE_DATE_SUPERSEDED_IDXS.contains(&DRIVE_DATE_COVER_IDX));
+
+        use DriveIndexPlan::*;
+        // Fresh install / nothing usable: build now.
+        assert_eq!(drive_index_plan(None, &[None, None]), BuildNow);
+        assert_eq!(drive_index_plan(Some(false), &[None, Some(false)]), BuildNow);
+        // Upgrade from the default-fillfactor cover or the legacy btree: keep serving, build in background.
+        assert_eq!(drive_index_plan(None, &[Some(true), None]), BuildInBackground);
+        assert_eq!(drive_index_plan(None, &[None, Some(true)]), BuildInBackground);
+        assert_eq!(drive_index_plan(Some(false), &[Some(true), Some(true)]), BuildInBackground);
+        // Target ready: drop whatever superseded index is left (valid or INVALID).
+        assert_eq!(drive_index_plan(Some(true), &[Some(true), Some(false)]), DropSuperseded);
+        assert_eq!(drive_index_plan(Some(true), &[None, None]), DropSuperseded);
     }
 
     #[test]
