@@ -329,6 +329,7 @@ export function GrafanaDashboardView({
   const [loading, setLoading] = useState(true);
   const [querying, setQuerying] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [defNonce, setDefNonce] = useState(0);
   const [queryNonce, setQueryNonce] = useState(0);
   const isDriveDetail = uid === 'zm7wN6Zgz';
   const isChargeDetail = uid === 'BHhxFeZRz';
@@ -461,7 +462,7 @@ export function GrafanaDashboardView({
       })
       .catch((e) => {
         if (ac.signal.aborted || isAbortError(e)) return;
-        setErr(String(e));
+        setErr(e?.message || String(e));
       })
       .finally(() => {
         if (!ac.signal.aborted) setLoading(false);
@@ -469,7 +470,7 @@ export function GrafanaDashboardView({
     return () => {
       ac.abort();
     };
-  }, [uid]);
+  }, [uid, defNonce]);
 
   const initialVarsKey = useMemo(() => stableVarsKey(stripCarId(initialVars)), [initialVars]);
   const prevInitialVarsKeyRef = useRef(initialVarsKey);
@@ -813,7 +814,14 @@ export function GrafanaDashboardView({
     return <div class="box has-text-centered py-6 is-size-7 has-text-grey">{t(lang, 'common.loading')}</div>;
   }
   if (err && !dash) {
-    return <div class="notification is-danger is-light">{err}</div>;
+    return (
+      <div class="notification is-danger is-light is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center" style={{ gap: '0.5rem' }}>
+        <span>{err}</span>
+        <button type="button" class="button is-small is-danger is-outlined" onClick={() => setDefNonce((n) => n + 1)}>
+          {t(lang, 'common.retry')}
+        </button>
+      </div>
+    );
   }
   if (!dash) return null;
 
