@@ -834,10 +834,10 @@ export function HomeView({
             {visibleOrder.map((secId, secIdx) => {
               const orderCtrl = reordering ? (
                 <div class="tm-bento-order-bar">
-                  <button type="button" class="button is-small" disabled={secIdx === 0} onClick={() => moveHomeSection(secIdx, -1)}>
+                  <button type="button" class="button is-small" aria-label={lang === 'zh' ? '上移' : 'Move up'} disabled={secIdx === 0} onClick={() => moveHomeSection(secIdx, -1)}>
                     ↑
                   </button>
-                  <button type="button" class="button is-small" disabled={secIdx === visibleOrder.length - 1} onClick={() => moveHomeSection(secIdx, 1)}>
+                  <button type="button" class="button is-small" aria-label={lang === 'zh' ? '下移' : 'Move down'} disabled={secIdx === visibleOrder.length - 1} onClick={() => moveHomeSection(secIdx, 1)}>
                     ↓
                   </button>
                 </div>

@@ -315,10 +315,10 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
             <div key={id} class="tm-feature-row">
               <span class="is-size-7">{CARD_LABEL[id]?.[lang] || id}</span>
               <div class="buttons has-addons mb-0">
-                <button type="button" class="button is-small" disabled={idx === 0} onClick={() => moveCard(idx, -1)}>
+                <button type="button" class="button is-small" aria-label={lang === 'zh' ? '上移' : 'Move up'} disabled={idx === 0} onClick={() => moveCard(idx, -1)}>
                   ↑
                 </button>
-                <button type="button" class="button is-small" disabled={idx === arr.length - 1} onClick={() => moveCard(idx, 1)}>
+                <button type="button" class="button is-small" aria-label={lang === 'zh' ? '下移' : 'Move down'} disabled={idx === arr.length - 1} onClick={() => moveCard(idx, 1)}>
                   ↓
                 </button>
               </div>

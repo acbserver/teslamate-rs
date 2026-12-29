@@ -930,6 +930,7 @@ export function GrafanaDashboardView({
                   <button
                     type="button"
                     class="button is-small mb-0"
+                    aria-label={lang === 'zh' ? '上一条' : 'Previous'}
                     disabled={detailLoading || curDetailIdx <= 0}
                     onClick={() => {
                       if (curDetailIdx > 0) {
@@ -982,6 +983,7 @@ export function GrafanaDashboardView({
                   <button
                     type="button"
                     class="button is-small mb-0"
+                    aria-label={lang === 'zh' ? '下一条' : 'Next'}
                     disabled={detailLoading || curDetailIdx < 0 || curDetailIdx >= detailOptions.length - 1}
                     onClick={() => {
                       if (curDetailIdx >= 0 && curDetailIdx < detailOptions.length - 1) {

@@ -784,6 +784,8 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
                           <button
                             type="button"
                             class="button is-small is-danger is-light"
+                            aria-label={t(lang, 'common.delete')}
+                            title={t(lang, 'common.delete')}
                             onClick={() => setTouRules(touRules.filter((_, i) => i !== idx))}
                           >
                             ×
