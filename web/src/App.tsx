@@ -310,7 +310,7 @@ export function App() {
   );
   const [langOverride, setLangOverride] = useState<Lang | null>(() => {
     const saved = safeGetItem('tm-lang');
-    return saved === 'zh' || saved === 'en' ? saved : null;
+    return saved === 'zh' || saved === 'en' || saved === 'es' ? saved : null;
   });
 
   const lang: Lang = langOverride ?? normalizeLang(boot?.settings.language);
@@ -350,7 +350,7 @@ export function App() {
   }
 
   async function toggleLanguage(nextLang?: Lang) {
-    const target: Lang = nextLang ?? (lang === 'zh' ? 'en' : 'zh');
+    const target: Lang = nextLang ?? (lang === 'en' ? 'zh' : lang === 'zh' ? 'es' : 'en');
     setLangOverride(target);
     try {
       await api.updateSettings({ language: target });

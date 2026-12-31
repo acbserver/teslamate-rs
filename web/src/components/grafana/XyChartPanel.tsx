@@ -6,7 +6,7 @@ import {
   resolveFieldConfig,
   toFiniteNumber,
 } from '../../lib/grafanaTransforms';
-import { t, translateGrafanaLabel } from '../../lib/i18n';
+import { pickLang, t, translateGrafanaLabel } from '../../lib/i18n';
 import { LazyEChart } from '../LazyEChart';
 import {
   escHtml,
@@ -284,12 +284,14 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
           : refId && /^median$/i.test(refId)
           ? lang === 'zh'
             ? '中位数趋势线'
+            : lang === 'es'
+            ? 'Mediana'
             : 'Median'
           : resolveColLabel(yFc, yName, lang);
         const sName = builtSeries.some((s) => s.name === rawSName)
           ? lang === 'zh'
             ? `${rawSName} (${isLine ? '趋势' : refId || si + 1})`
-            : `${rawSName} (${isLine ? 'Trend' : refId || si + 1})`
+            : `${rawSName} (${isLine ? pickLang(lang, '趋势', 'Trend', 'Tendencia') : refId || si + 1})`
           : rawSName;
 
         builtSeries.push({
@@ -352,7 +354,7 @@ export function XyChartPanel({ ctx }: { ctx: GrafanaPanelBaseContext }) {
         const sName = builtSeries.some((s) => s.name === baseLbl)
           ? lang === 'zh'
             ? `${baseLbl} (${isLine ? '趋势' : f.ref_id || fi + 1})`
-            : `${baseLbl} (${isLine ? 'Trend' : f.ref_id || fi + 1})`
+            : `${baseLbl} (${isLine ? pickLang(lang, '趋势', 'Trend', 'Tendencia') : f.ref_id || fi + 1})`
           : baseLbl;
         builtSeries.push({
           name: sName,

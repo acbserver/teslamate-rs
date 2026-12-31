@@ -654,16 +654,18 @@ test('shareCard code-point truncation and polar route projection remain Unicode-
   assert.ok(Number.isFinite(px) && Number.isFinite(py));
 });
 
-test('fmtLen uses exact 1.609344 km/mi factor and UI dictionaries maintain 100% ZH/EN key and placeholder parity', () => {
+test('fmtLen uses exact 1.609344 km/mi factor and UI dictionaries maintain 100% ZH/EN/ES key and placeholder parity', () => {
   assert.equal(fmtLen(1609.344, 'mi', 3), '1,000.000 mi');
   assert.equal(fmtLen(Infinity, 'km', 1), '—');
   assert.equal(fmtTemp(-Infinity, 'C'), '—');
   assert.equal(fmtPress(Infinity, 'bar'), '—');
 
-  const { zh, en } = getUiDictionaries();
+  const { zh, en, es } = getUiDictionaries();
   const zhKeys = Object.keys(zh).sort();
   const enKeys = Object.keys(en).sort();
+  const esKeys = Object.keys(es).sort();
   assert.deepEqual(zhKeys, enKeys);
+  assert.deepEqual(esKeys, enKeys);
   const extractPlaceholders = (s: string) =>
     Array.from(s.matchAll(/\{([a-zA-Z0-9_]+)\}/g), (m) => m[1]).sort();
   for (const k of zhKeys) {
@@ -671,6 +673,11 @@ test('fmtLen uses exact 1.609344 km/mi factor and UI dictionaries maintain 100% 
       extractPlaceholders(zh[k]),
       extractPlaceholders(en[k]),
       `i18n placeholder mismatch on key ${k}`
+    );
+    assert.deepEqual(
+      extractPlaceholders(es[k]),
+      extractPlaceholders(en[k]),
+      `i18n ES placeholder mismatch on key ${k}`
     );
   }
 });

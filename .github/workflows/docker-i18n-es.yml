@@ -1,0 +1,245 @@
+name: Build Spanish Image
+
+on:
+  push:
+    branches: [i18n-es]
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: teslamate-rs
+
+concurrency:
+  group: "docker-es-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  build-web-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Test & build frontend bundle
+        run: cd web && npm ci --no-audit --no-fund && npm test && npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  build-app-image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve owner
+        id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & push native digest (${{ matrix.arch }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          tags: ghcr.io/${{ steps.meta.outputs.owner }}/${{ env.IMAGE_NAME }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=es-app-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=es-app-${{ matrix.arch }}
+
+      - name: Record image digest
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "$IMAGE_DIGEST" > "/tmp/digests/${{ matrix.arch }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}.txt
+          if-no-files-found: error
+
+  build-app-image-armv7:
+    needs: [build-web-dist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.101.0"
+          targets: armv7-unknown-linux-musleabihf
+
+      - name: Set up cross toolchain (armv7-unknown-linux-musleabihf)
+        uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: armv7-unknown-linux-musleabihf
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-armv7-es
+          shared-key: app-armv7-rust
+
+      - name: Build static ARMv7 binary
+        run: cargo build --release --locked --target armv7-unknown-linux-musleabihf --bin teslamate-rs
+
+      - name: Stage & verify static ARMv7 binary
+        run: |
+          install -Dm755 target/armv7-unknown-linux-musleabihf/release/teslamate-rs /tmp/stage-armv7/teslamate-rs
+          if readelf -l /tmp/stage-armv7/teslamate-rs | grep -q INTERP; then
+            echo "ERROR: ARMv7 binary is dynamically linked" >&2
+            exit 1
+          fi
+          cat <<'EOF' > /tmp/stage-armv7/Dockerfile
+          FROM alpine:3.21
+          RUN apk add --no-cache ca-certificates tzdata postgresql17-client \
+              && adduser -D -H -u 10001 teslamate \
+              && mkdir -p /backups /import /srtm /srtm_cache \
+              && chown -R teslamate:teslamate /backups /import /srtm /srtm_cache
+          COPY --chmod=0755 teslamate-rs /usr/local/bin/teslamate-rs
+          USER 10001:10001
+          EXPOSE 4000
+          HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+            CMD [ -n "$HTTP_UNIX_SOCKET" ] && [ -S "$HTTP_UNIX_SOCKET" ] || wget -qO- "http://127.0.0.1:${PORT:-4000}/health/ready" >/dev/null 2>&1 || exit 1
+          ENTRYPOINT ["/usr/local/bin/teslamate-rs"]
+          EOF
+          ls -lh /tmp/stage-armv7/teslamate-rs /tmp/stage-armv7/Dockerfile
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: |
+            image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve owner
+        id: meta
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "owner=${OWNER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & push linux/arm/v7 digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: /tmp/stage-armv7
+          file: /tmp/stage-armv7/Dockerfile
+          platforms: linux/arm/v7
+          tags: ghcr.io/${{ steps.meta.outputs.owner }}/${{ env.IMAGE_NAME }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=es-app-armv7
+          cache-to: type=gha,mode=max,scope=es-app-armv7
+
+      - name: Record image digest
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "$IMAGE_DIGEST" > /tmp/digests/armv7.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-armv7
+          path: /tmp/digests/armv7.txt
+          if-no-files-found: error
+
+  merge-app-manifest:
+    needs: [build-app-image, build-app-image-armv7]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: /tmp/digests
+
+      - name: Create multi-arch manifest list
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          OWNER=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          DIGEST_AMD64=$(cat /tmp/digests/amd64.txt)
+          DIGEST_ARM64=$(cat /tmp/digests/arm64.txt)
+          DIGEST_ARMV7=$(cat /tmp/digests/armv7.txt)
+
+          docker buildx imagetools create \
+            -t "ghcr.io/${OWNER}/${IMAGE_NAME}:es" \
+            -t "ghcr.io/${OWNER}/${IMAGE_NAME}:i18n-es" \
+            "ghcr.io/${OWNER}/${IMAGE_NAME}@${DIGEST_AMD64}" \
+            "ghcr.io/${OWNER}/${IMAGE_NAME}@${DIGEST_ARM64}" \
+            "ghcr.io/${OWNER}/${IMAGE_NAME}@${DIGEST_ARMV7}"

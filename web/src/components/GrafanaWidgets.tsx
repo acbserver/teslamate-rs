@@ -1,7 +1,7 @@
 import { ComponentType } from 'preact';
 import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import type { OverviewStateSpan, TimeRangeQuery, VehicleSummary } from '../lib/api';
-import { Lang, normalizeLang, t, translateVehicleState } from '../lib/i18n';
+import { Lang, normalizeLang, pickLang, t, translateVehicleState } from '../lib/i18n';
 import { createChunkLoader } from '../lib/lazyChunk';
 import { safeGetItem } from '../lib/storage';
 import {
@@ -303,7 +303,7 @@ export function StateTimelinePanel({
     }
     const mins = Math.max(1, Math.round((hit.end_ms - hit.start_ms) / 60_000));
     const stLbl = translateVehicleState(lang, hit.state).label;
-    const minUnit = lang === 'zh' ? '分钟' : 'min';
+    const minUnit = pickLang(lang, '分钟', 'min', 'min');
     setHoverInfo(`${stLbl} · ${new Date(hit.start_ms).toLocaleString()} (${mins} ${minUnit})`);
   }
 
@@ -408,6 +408,8 @@ export function TimeRangeBar({
   const reversedMsg =
     lang === 'zh'
       ? '开始时间不能晚于结束时间'
+      : lang === 'es'
+      ? 'La hora de inicio debe ser anterior a la de fin'
       : 'Start time must be before end time';
 
   const validatePair = (nextFrom: string, nextTo: string, showIfInvalid: boolean) => {
@@ -463,7 +465,7 @@ export function TimeRangeBar({
           onClick={() => setCustomOpen((v) => !v)}
         >
           <NavIcon name="calendar" size={13} />
-          <span>{lang === 'zh' ? '自定义' : 'Custom'}</span>
+          <span>{pickLang(lang, '自定义', 'Custom', 'Personalizado')}</span>
         </button>
       </div>
       <div id={panelId} class={`field has-addons mb-0 tm-range-custom ${customOpen ? 'is-open' : ''}`}>
@@ -473,7 +475,7 @@ export function TimeRangeBar({
             type="datetime-local"
             step={60}
             class={`input is-small tm-range-dt ${rangeErr ? 'is-danger' : ''}`}
-            aria-label={lang === 'zh' ? '开始时间' : 'Start time'}
+            aria-label={pickLang(lang, '开始时间', 'Start time', 'Hora de inicio')}
             aria-invalid={rangeErr ? 'true' : 'false'}
             aria-describedby={rangeErr ? errId : undefined}
             value={fromIn}
@@ -500,7 +502,7 @@ export function TimeRangeBar({
             type="datetime-local"
             step={60}
             class={`input is-small tm-range-dt ${rangeErr ? 'is-danger' : ''}`}
-            aria-label={lang === 'zh' ? '结束时间' : 'End time'}
+            aria-label={pickLang(lang, '结束时间', 'End time', 'Hora de fin')}
             aria-invalid={rangeErr ? 'true' : 'false'}
             aria-describedby={rangeErr ? errId : undefined}
             value={toIn}
@@ -538,7 +540,7 @@ export function TimeRangeBar({
               <button
                 type="button"
                 class="button is-small"
-                title={lang === 'zh' ? '重置时间范围' : 'Reset range'}
+                title={pickLang(lang, '重置时间范围', 'Reset range', 'Restablecer rango')}
                 onClick={() => {
                   setFromIn('');
                   setToIn('');

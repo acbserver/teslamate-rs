@@ -338,7 +338,7 @@ export function simplifyTrackPolyline(
  * Shortens verbose Grafana moving-average/percentile series labels for compact chart legends
  * while leaving full details for tooltips.
  */
-export function shortenLegendLabel(rawName: string, fullName: string, lang: 'zh' | 'en'): string {
+export function shortenLegendLabel(rawName: string, fullName: string, lang: 'zh' | 'en' | 'es'): string {
   const trimmedRaw = rawName.trim();
   const maPct = /^(\d+)\s+Day Moving\s+([\d.]+)%\s+Percentile\b/i.exec(trimmedRaw);
   if (maPct) {
@@ -346,17 +346,21 @@ export function shortenLegendLabel(rawName: string, fullName: string, lang: 'zh'
   }
   const maAvg = /^(\d+)\s+Day Moving\s+Average\b/i.exec(trimmedRaw);
   if (maAvg) {
-    return lang === 'zh' ? `${maAvg[1]}天均线` : `${maAvg[1]}d mean`;
+    if (lang === 'zh') return `${maAvg[1]}天均线`;
+    if (lang === 'es') return `${maAvg[1]} d med.`;
+    return `${maAvg[1]}d mean`;
   }
   const maMed = /^(\d+)\s+Day Moving\s+Median\b/i.exec(trimmedRaw);
   if (maMed) {
-    return lang === 'zh' ? `${maMed[1]}天中位数` : `${maMed[1]}d median`;
+    if (lang === 'zh') return `${maMed[1]}天中位数`;
+    if (lang === 'es') return `${maMed[1]} d mediana`;
+    return `${maMed[1]}d median`;
   }
   if (/^Battery Level$/i.test(trimmedRaw)) {
-    return lang === 'zh' ? '电池电量' : 'Battery';
+    return lang === 'zh' ? '电池电量' : lang === 'es' ? 'Batería' : 'Battery';
   }
   if (/^Usable Battery Level$/i.test(trimmedRaw)) {
-    return lang === 'zh' ? '可用电量' : 'Usable';
+    return lang === 'zh' ? '可用电量' : lang === 'es' ? 'Útil' : 'Usable';
   }
   return fullName
     .replace(/\s*（每[^）]+）/g, '')

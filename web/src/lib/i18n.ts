@@ -1,7 +1,10 @@
-export type Lang = 'en' | 'zh';
+export type Lang = 'en' | 'zh' | 'es';
 
 export function normalizeLang(raw?: string | null): Lang {
-  return raw && raw.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  const v = raw?.toLowerCase() ?? '';
+  if (v.startsWith('zh')) return 'zh';
+  if (v === 'es' || v.startsWith('es-') || v.startsWith('es_')) return 'es';
+  return 'en';
 }
 
 const ZH_UI: Record<string, string> = {
@@ -22,8 +25,8 @@ const ZH_UI: Record<string, string> = {
   'nav.theme_dark': '夜间深色',
   'nav.theme_light': '日间浅色',
   'nav.menu': '打开导航菜单',
-  'nav.lang_toggle': 'EN',
-  'nav.lang_title': '切换至英文 (Switch to English)',
+  'nav.lang_toggle': 'ES',
+  'nav.lang_title': '切换至西班牙语 (Cambiar a español)',
   'nav.ws_connected': '实时 WebSocket 已连接',
   'nav.ws_reconnecting': 'WebSocket 重连中',
   'footer.tagline': 'TeslaMate-RS · 原生 PostgreSQL 与内置 Grafana 引擎',
@@ -952,12 +955,481 @@ const EN_UI: Record<string, string> = {
   'map.exit_fullscreen': 'Exit Fullscreen',
 };
 
-export function getUiDictionaries(): { zh: Record<string, string>; en: Record<string, string> } {
-  return { zh: ZH_UI, en: EN_UI };
+const ES_UI: Record<string, string> = {
+  'nav.dashboards': 'Paneles',
+  'nav.geofences': 'Geocercas',
+  'nav.settings': 'Ajustes',
+  'nav.home': 'Panel del vehículo',
+  'nav.group_main': 'Panel',
+  'nav.group_driving': 'En directo y conducción',
+  'nav.group_charging': 'Carga y batería',
+  'nav.group_analytics': 'Eficiencia y lugares',
+  'nav.group_system': 'Sistema',
+  'nav.collapse': 'Contraer barra lateral',
+  'nav.expand': 'Expandir barra lateral',
+  'nav.theme_dark': 'Modo oscuro',
+  'nav.theme_light': 'Modo claro',
+  'nav.menu': 'Menú',
+  'dash.pg_stat_missing': 'La extensión pg_stat_statements no está habilitada en PostgreSQL.',
+  'home.rated_range': 'nominal',
+  'home.ideal_range': 'ideal',
+  'home.est_full': 'Est. 100 %',
+  'dm.prev_page': 'Anterior',
+  'dm.next_page': 'Siguiente',
+  'dm.page_of': 'Página {p} / {total} ({n} elementos)',
+  'dm.merge_selected': 'Combinar seleccionados',
+  'dm.ghost_drives_title': 'Trayectos cortos / fantasma',
+  'cloud.save_cfg': 'Guardar configuración de la nube',
+  'cloud.download': 'Descargar .sql.gz',
+  'cloud.delete': 'Eliminar',
+  'report.loading': 'Generando informe mensual…',
+  'report.year': 'Año',
+  'report.month': 'Mes',
+  'report.no_drives': 'No hay trayectos ni cargas registrados este mes.',
+  'nav.monthly_report': 'Informe mensual',
+  'nav.monthly_report_full': 'Informe mensual (huella)',
+  'nav.lang_toggle': 'EN',
+  'nav.lang_title': 'Cambiar a inglés',
+  'nav.ws_connected': 'WebSocket en directo conectado',
+  'nav.ws_reconnecting': 'Reconectando WebSocket',
+  'footer.tagline': 'TeslaMate-RS · PostgreSQL nativo y motor Grafana',
+  'common.loading': 'Cargando…',
+  'common.saving': 'Guardando…',
+  'common.apply': 'Aplicar',
+  'common.all': 'Todo',
+  'common.yes': 'Sí',
+  'common.no': 'No',
+  'common.close': 'Cerrar',
+  'common.cancel': 'Cancelar',
+  'common.save': 'Guardar',
+  'common.delete': 'Eliminar',
+  'common.edit': 'Editar',
+  'common.detail': 'Detalle',
+  'common.no_data': 'Sin datos',
+  'common.no_rows': 'Sin filas',
+  'common.collapsed': 'Contraído',
+  'common.section': 'Sección',
+  'common.querying': 'Consultando paneles…',
+  'common.cached': 'en caché',
+  'common.panels': 'paneles',
+  'common.rows': 'filas',
+  'common.drive': 'Trayecto',
+  'common.charge': 'Carga',
+  'common.disabled': 'Desactivado',
+  'common.retry': 'Reintentar',
+  'common.load_failed': 'Error al cargar',
+  'common.chunk_load_failed': 'No se pudo cargar el módulo de la vista (puede que la aplicación se haya actualizado). Pulsa Reintentar para recargar.',
+  'common.map_load_failed': 'No se pudo cargar el módulo del mapa',
+  'common.chart_load_failed': 'No se pudo cargar el módulo de gráficos',
+  'common.query_failed': 'Error en la consulta',
+  'common.partial_data': 'Datos parciales no disponibles',
+
+  'home.no_cars': 'No se han encontrado vehículos',
+  'home.no_cars_sub': 'Inicia sesión con tus tokens de la API de Tesla en Ajustes para empezar a registrar vehículos.',
+  'home.all_disabled': 'No hay ningún vehículo registrado',
+  'home.all_disabled_sub': 'La recogida de datos está desactivada para todos los vehículos conocidos. Vuelve a activar un vehículo en Ajustes → General y vehículo.',
+  'home.incomplete_title': 'Datos incompletos detectados: ',
+  'home.incomplete_drives': '{n} trayecto(s)',
+  'home.incomplete_charges': '{n} carga(s)',
+  'home.incomplete_hint': 'Reparar en Ajustes → Avanzado',
+  'home.waiting_gps': 'Esperando la posición GPS…',
+  'home.logging_disabled': ' · (registro desactivado)',
+  'home.connecting': 'Conectando telemetría…',
+  'home.status': 'Estado',
+  'home.for_duration': 'durante',
+  'home.range': 'Autonomía ({kind})',
+  'home.est_range': 'Autonomía estimada',
+  'home.soc': 'Estado de carga',
+  'home.usable': 'útil',
+  'home.at_100': 'al 100 %',
+  'home.charging': 'Cargando',
+  'home.added': 'Añadido',
+  'home.limit': 'Límite',
+  'home.remaining': 'Restante',
+  'home.outside_temp': 'Temperatura exterior',
+  'home.inside_temp': 'Temperatura interior',
+  'home.mileage': 'Kilometraje',
+  'home.tire_pressure': 'Presión de neumáticos',
+  'home.location': 'Ubicación',
+  'home.version': 'Versión',
+  'home.update': 'Actualización',
+  'home.btn_overview': 'Resumen',
+  'home.btn_drives': 'Trayectos',
+  'home.btn_charges': 'Cargas',
+  'home.btn_battery': 'Salud de la batería',
+  'home.btn_try_sleep': 'intentar dormir',
+  'home.btn_cancel_sleep': 'cancelar intento de reposo',
+  'home.kpi_30d_distance': 'Distancia en 30 días',
+  'home.kpi_30d_drives_sub': '{n} trayectos · {h} h',
+  'home.kpi_efficiency': 'Eficiencia en 30 días',
+  'home.kpi_eff_sub': '{kwh} kWh netos usados',
+  'home.kpi_30d_charge': 'Cargado en 30 días',
+  'home.kpi_charge_sub': 'Coste est. {cost}',
+  'home.kpi_battery': 'Salud de la batería',
+  'home.kpi_battery_sub': 'Útil: {kwh} kWh',
+  'home.recent_drives': 'Trayectos recientes',
+  'home.recent_charges': 'Cargas recientes',
+  'home.view_all': 'Ver todo →',
+  'home.no_recent': 'Sin registros en los últimos 30 días',
+
+  'state.driving': 'conduciendo',
+  'state.charging': 'cargando',
+  'state.asleep': 'dormido',
+  'state.suspended': 'entrando en reposo',
+  'state.offline': 'sin conexión',
+  'state.updating': 'actualizando',
+  'state.online': 'en línea',
+  'icon.preconditioning': 'Preacondicionando',
+  'icon.climate': 'Climatización activada',
+  'icon.sentry': 'Modo centinela',
+  'icon.plugged_open': 'Enchufado (puerto de carga abierto)',
+  'icon.plugged': 'Enchufado',
+  'icon.doors_open': 'Puertas abiertas',
+  'icon.windows_open': 'Ventanas abiertas',
+  'icon.trunk_open': 'Maletero abierto',
+  'icon.frunk_open': 'Capó abierto',
+  'icon.locked': 'Bloqueado',
+  'icon.unlocked': 'Desbloqueado',
+  'icon.update': 'Actualización de software disponible',
+  'icon.unhealthy': 'Aviso: error del registrador o conexión obsoleta',
+
+  'range.6h': '6 h',
+  'range.12h': '12 h',
+  'range.24h': '24 h',
+  'range.7d': '7 d',
+  'range.30d': '30 d',
+  'range.90d': '90 d',
+  'range.6M': '6 m',
+  'range.1y': '1 a',
+  'range.all': 'Todo',
+
+  'geo.title': 'Geocercas',
+  'geo.new_btn': '+ Nueva geocerca',
+  'geo.form_new': 'Nueva geocerca',
+  'geo.form_edit': 'Editar geocerca #{id}',
+  'geo.hint_click': 'Consejo: haz clic en el mapa de arriba para colocar una geocerca, ajusta el radio (m) o edítala abajo.',
+  'geo.name': 'Nombre',
+  'geo.name_ph': 'Casa / Trabajo / Supercargador',
+  'geo.lat': 'Latitud',
+  'geo.lon': 'Longitud',
+  'geo.radius': 'Radio ({r} m)',
+  'geo.billing': 'Tipo de facturación',
+  'geo.per_kwh': 'por kWh',
+  'geo.per_min': 'por minuto',
+  'geo.cost_unit': 'Coste por unidad',
+  'geo.session_fee': 'Cuota de sesión',
+  'geo.btn_create': 'Crear geocerca',
+  'geo.btn_save': 'Guardar cambios',
+  'geo.th_name': 'Nombre',
+  'geo.th_center': 'Coordenadas',
+  'geo.th_radius': 'Radio',
+  'geo.th_billing': 'Facturación',
+  'geo.th_actions': 'Acciones',
+  'geo.empty': 'No hay geocercas definidas.',
+  'geo.confirm_del': '¿Eliminar la geocerca «{name}»?',
+  'geo.req_name': 'El nombre de la geocerca es obligatorio.',
+  'geo.tou_title': 'Tarifas por tramos horarios (TOU)',
+  'geo.tou_desc': 'Horario de tarifas según la hora local de la muestra (admite tramos nocturnos como 22:00–08:00). Las horas sin tramo usan la tarifa fija de arriba.',
+  'geo.tou_preset_cn': 'Dos tramos valle/punta',
+  'geo.tou_preset_3': 'Tres tramos punta/llano/valle',
+  'geo.tou_clear': 'Borrar tramos',
+  'geo.tou_add': '+ Añadir tramo',
+  'geo.tou_label': 'Etiqueta',
+  'geo.tou_start': 'Inicio',
+  'geo.tou_end': 'Fin',
+  'geo.tou_rate': 'Tarifa (/kWh)',
+  'geo.tou_days_all': 'Diario',
+  'geo.tou_days_wk': 'Lun–Vie',
+  'geo.tou_days_we': 'Sáb–Dom',
+  'geo.tou_days_custom': 'Personalizado',
+  'geo.tou_recalc': 'Recalcular cargas pasadas de esta geocerca',
+  'geo.tou_save': 'Guardar tramos horarios',
+  'geo.tou_saved': 'Guardadas {n} regla(s) horaria(s) (recalculadas {r} carga(s)).',
+  'geo.tou_empty': 'No hay tramos configurados (se aplica la tarifa fija de arriba). Usa los preajustes de arriba para añadir tramos valle/punta.',
+  'geo.tou_badge': 'TOU ×{n}',
+  'geo.invalid_coords': 'Introduce coordenadas válidas (latitud -90..90, longitud -180..180).',
+  'geo.invalid_price': 'El coste por unidad y la cuota de sesión deben ser números no negativos (p. ej., 0,53).',
+  'geo.invalid_tou': 'La regla horaria #{i} no es válida: la tarifa debe ser >= 0 y el inicio y el fin deben ser distintos (00:00→00:00 significa 24 h).',
+  'geo.tou_overlap': 'La regla horaria #{i} se solapa con una anterior a las {time}; ajusta el tramo o los días.',
+  'geo.saved_with_tou': 'Guardada «{name}» ({n} regla(s) horaria(s), recalculadas {r} carga(s)).',
+  'geo.saved_flat': 'Guardada «{name}» (registros históricos vinculados, recalculadas {r} carga(s)).',
+  'geo.deleted': 'Eliminada la geocerca «{name}».',
+  'mqtt.title': 'Estado en directo de MQTT / Home Assistant',
+  'mqtt.connected': 'Conectado',
+  'mqtt.disconnected': 'Sin conexión',
+  'mqtt.disabled': 'Desactivado',
+  'mqtt.ha_on': 'Descubrimiento de HA activado',
+  'mqtt.ha_off': 'Descubrimiento de HA desactivado',
+  'mqtt.broker': 'Broker',
+  'mqtt.last_pub': 'Última publicación',
+  'mqtt.never': 'Aún no hay publicaciones',
+  'mqtt.err': 'Último error',
+  'acc.title': 'Gestor de cuentas OAuth de Tesla',
+  'acc.count': '{n} cuenta(s) configurada(s) (enrutamiento automático CN / Global)',
+  'acc.add_btn': '+ Añadir cuenta',
+  'acc.add_title': 'Añadir cuenta OAuth de Tesla',
+  'acc.label_ph': 'Etiqueta de la cuenta (p. ej., Principal / Familia)',
+  'acc.region_auto': 'Detectar región automáticamente (CN / Global)',
+  'acc.region_cn': 'China (CN)',
+  'acc.region_global': 'Global',
+  'acc.set_primary_opt': 'Establecer como cuenta principal (se sincroniza con private.tokens anterior)',
+  'acc.badge_cn': 'CN',
+  'acc.badge_global': 'Global',
+  'acc.primary': 'Principal',
+  'acc.enabled': 'Activada',
+  'acc.sync_cars': 'Sincronizar vehículos',
+  'acc.make_primary': 'Hacer principal',
+  'acc.enable': 'Activar',
+  'acc.disable': 'Desactivar',
+  'acc.expires': 'Caducidad del token de acceso',
+  'acc.last_sync': 'Última sincronización',
+  'acc.pinned': 'Fijada',
+  'acc.car_routing_title': 'Asignación de vehículo a cuenta',
+  'acc.route_auto': 'Automático (principal primero y con conmutación por error)',
+  'acc.added': 'Nueva cuenta de Tesla cifrada y guardada.',
+  'acc.tokens_updated': 'Tokens de la cuenta actualizados.',
+  'acc.refreshed': 'Token de acceso de la cuenta actualizado.',
+  'acc.synced': 'Sincronización completada: {n} vehículo(s) encontrado(s).',
+  'acc.deleted': 'Cuenta eliminada.',
+  'acc.delete_confirm': '¿Eliminar la cuenta de Tesla «{name}»?',
+
+  'set.tab_general': 'General y vehículo',
+  'set.tab_auth': 'Cuenta de Tesla e importación',
+  'set.tab_advanced': 'Avanzado · Datos y copia en la nube',
+  'set.saved': 'Ajustes actualizados.',
+  'set.col_sleep': 'Recogida de datos y modo de reposo',
+  'set.enabled': 'Activado',
+  'set.req': 'Requisitos',
+  'set.req_locked': 'El vehículo debe estar bloqueado',
+  'set.req_free_suc': 'Supercarga gratuita',
+  'set.req_stream': 'Usar API Streaming',
+  'set.req_lfp': 'Batería LFP',
+  'set.sleep_try': 'Tiempo antes de intentar dormir',
+  'set.sleep_idle': 'Tiempo inactivo antes de intentar dormir',
+  'set.usable_kwh': 'kWh útiles (nuevo)',
+  'set.auto_est': 'Estimación automática',
+  'set.general': 'Ajustes generales',
+  'set.lang_theme': 'Idioma y tema',
+  'set.lang_label': 'Idioma',
+  'set.theme_sys': 'Tema: sistema',
+  'set.theme_dark': 'Tema: oscuro',
+  'set.theme_light': 'Tema: claro',
+  'set.style_default': 'Predeterminado · Classic Blue',
+  'set.style_graphite': 'Grafito · Brushed Titanium',
+  'set.style_ocean': 'Océano · Sea Salt Mist',
+  'set.style_forest': 'Bosque · Matcha Mint',
+  'set.style_sunset': 'Atardecer · Peach Macaron',
+  'set.style_lavender': 'Lavanda · Macaron Lilac',
+  'set.appearance': 'Tema de color y preferencias de diseño',
+  'set.palette': 'Paleta de colores',
+  'set.density': 'Densidad del diseño',
+  'set.density_comfortable': 'Cómoda (predeterminada)',
+  'set.density_compact': 'Compacta (alta densidad)',
+  'set.density_large': 'Texto grande (lectura fácil)',
+  'set.nav_layout': 'Diseño de navegación',
+  'set.layout_sidebar': 'Barra lateral (todos los paneles)',
+  'set.layout_classic': 'Barra superior clásica',
+  'set.map_coord': 'Coordenadas del mapa predeterminadas',
+  'set.map_wgs': 'OSM libre (WGS-84)',
+  'set.map_gcj': 'Desplazamiento AutoNavi (GCJ-02)',
+  'set.base_url_label': 'URL base',
+  'set.pref_range': 'Autonomía preferida',
+  'set.range_ideal': 'ideal',
+  'set.range_rated': 'nominal',
+  'set.units': 'Unidades',
+  'set.base_url': 'URL base',
+  'set.grafana_url': 'URL de Grafana externo',
+  'set.save_general': 'Guardar ajustes generales',
+
+  'auth.title': 'Tokens de la cuenta de Tesla (Cloak AES.GCM.V1)',
+  'auth.signed_in': 'Sesión iniciada',
+  'auth.not_signed_in': 'Sin tokens',
+  'auth.vault_status': 'Almacén',
+  'auth.encrypted': 'Cifrado',
+  'auth.unconfigured': 'ENCRYPTION_KEY sin definir',
+  'auth.sub': 'Al migrar desde TeslaMate oficial se reutilizan automáticamente los encrypted_tokens existentes sin volver a iniciar sesión.',
+  'auth.access': 'Token de acceso',
+  'auth.refresh': 'Token de renovación',
+  'auth.paste_access': 'Pega el token de acceso OAuth de Tesla',
+  'auth.paste_refresh': 'Pega el token de renovación OAuth de Tesla',
+  'auth.save_btn': 'Guardar tokens',
+  'auth.refresh_now': 'Renovar ahora',
+  'auth.sign_out': 'Cerrar sesión',
+  'auth.sign_out_confirm': '¿Cerrar sesión y borrar los tokens guardados?',
+  'auth.import_title': 'Importación de CSV de TeslaFi',
+  'auth.import_dir': 'Directorio',
+  'auth.import_disabled': 'Desactivado (define IMPORT_DIR)',
+  'auth.import_checking': 'Comprobando el directorio de importación…',
+  'auth.import_status': 'Estado: {status} · Disponibles: {avail} · Completados: {done} · Pendientes: {pending}',
+  'auth.import_btn': 'Ejecutar importación de CSV',
+  'auth.import_running': 'Importando…',
+  'auth.refresh_list': 'Actualizar archivos',
+  'auth.import_selected': 'Importar archivos seleccionados',
+  'auth.tz': 'Zona horaria del CSV',
+  'cloud.saved': 'Guardado',
+  'cloud.oauth_client': 'ID de cliente OAuth',
+  'cloud.client_secret': 'Secreto de cliente',
+  'cloud.refresh_tok': 'Token de renovación',
+  'cloud.folder_id': 'ID de carpeta (opcional)',
+  'cloud.endpoint': 'URL del endpoint',
+  'cloud.region': 'Región',
+  'cloud.bucket': 'Bucket',
+  'cloud.access_key': 'Clave de acceso',
+  'cloud.secret_key': 'Secreto',
+  'cloud.webdav_url': 'URL de WebDAV',
+  'cloud.username': 'Usuario',
+  'cloud.password': 'Contraseña',
+  'cloud.kept': '•••• (conservado)',
+  'cloud.chunks_stat': 'Bloques: {total} ({reused} reutilizados, {up} subidos) · Deduplicación: {dedup} % · Delta: {bytes}',
+
+  'cloud.title': 'Copia incremental en la nube (deduplicación por contenido)',
+  'cloud.desc': 'FastCDC divide pg_dump en bloques SHA-256 direccionados por contenido, los cifra localmente con gzip + AES-256-GCM y solo sube los bloques nuevos a Google Cloud / Google Drive / S3 / WebDAV.',
+  'cloud.test': 'Probar conexión',
+  'cloud.run_now': 'Ejecutar instantánea incremental',
+  'cloud.provider': 'Proveedor',
+  'cloud.prefix': 'Prefijo / carpeta remota',
+  'cloud.encrypt': 'Cifrado de cliente AES-256-GCM (mediante ENCRYPTION_KEY)',
+  'cloud.save': 'Guardar configuración de la nube',
+  'cloud.prune': 'Purgar bloques huérfanos',
+  'cloud.th_id': 'ID de instantánea',
+  'cloud.th_created': 'Creada',
+  'cloud.th_raw': 'Tamaño original',
+  'cloud.th_delta': 'Delta subido',
+  'cloud.th_dedup': 'Deduplicación %',
+  'cloud.th_actions': 'Acciones',
+  'cloud.empty': 'Aún no hay instantáneas remotas listadas',
+  'cloud.verify': 'Verificar',
+  'cloud.restore_dl': 'Descargar .sql.gz',
+  'gf.engine_title': 'Motor genérico de paneles de Grafana',
+  'gf.engine_sub': '{n} definiciones JSON de Grafana cargadas (paneles oficiales integrados + JSON sincronizados o personalizados).',
+  'gf.sync_btn': 'Sincronizar los JSON de Grafana oficiales desde GitHub',
+  'gf.import_ph': 'Pega aquí el JSON de un panel de Grafana para importarlo como panel personalizado…',
+  'gf.import_btn': 'Importar JSON',
+
+  'dm.health_title': 'Salud de PostgreSQL y tamaño de las tablas',
+  'dm.refresh': 'Actualizar estadísticas',
+  'dm.th_table': 'Tabla',
+  'dm.th_rows': 'Filas estimadas',
+  'dm.th_size': 'Tamaño en disco',
+  'dm.local_title': 'Archivos locales de instantáneas (copia automática desactivada por defecto)',
+  'dm.run_local': 'Crear copia ahora (.sql.gz)',
+  'dm.empty_local': 'Aún no hay archivos de copia local.',
+  'dm.merge_title': 'Gestor de combinación de trayectos y cargas divididos',
+  'dm.merge_sub': 'Busca trayectos o cargas adyacentes divididos por desconexiones breves y recalcula la eficiencia con precisión.',
+  'dm.scan': 'Buscar candidatos a combinación',
+  'dm.repair_title': 'Inspección de registros incompletos / huérfanos',
+  'dm.repair_sub': 'Cierra trayectos o cargas con puntos registrados o elimina de forma segura registros vacíos sin puntos.',
+  'dm.repair_drives_btn': 'Reparar todos los trayectos ({n})',
+  'dm.repair_charges_btn': 'Reparar todas las cargas ({n})',
+  'dm.cleanup_ghost': 'Limpiar trayectos cortos fantasma (< 0,25 km)',
+  'dm.close_stale': 'Cerrar registros abiertos obsoletos',
+  'dm.th_file': 'Archivo',
+  'dm.th_created': 'Creado',
+  'dm.th_integrity': 'Integridad',
+  'dm.unverified': 'Sin verificar',
+  'dm.verifying': 'Verificando…',
+  'dm.cross_merge': 'Combinar perfiles de vehículos',
+  'dm.src_car': 'Vehículo de origen',
+  'dm.dst_car': 'Vehículo de destino',
+  'dm.del_src_car': 'Eliminar el perfil de origen tras combinar',
+  'dm.exec_merge': 'Ejecutar combinación',
+  'dm.confirm': 'Confirmar',
+  'detail.loading_drive': 'Cargando telemetría del trayecto #{id}…',
+  'detail.loading_charge': 'Cargando la carga #{id}…',
+  'detail.loading_chart': 'Cargando gráfico…',
+  'detail.chart_title': 'Velocidad, potencia, SoC y altitud (pasa el cursor para sincronizar el mapa)',
+  'detail.charge_curve_title': 'Curva de carga (potencia kW / tensión V / corriente A / SoC %)',
+
+  'detail.back': '← Volver',
+  'detail.drive_title': 'Trayecto #{id}',
+  'detail.charge_title': 'Carga #{id}',
+  'detail.gcj_on': 'Desplazamiento GCJ-02 activado',
+  'detail.gcj_off': 'WGS-84 sin procesar',
+  'detail.edit_cost': 'Editar coste de la carga',
+  'detail.cost_total': 'Coste total',
+  'detail.save_cost': 'Guardar coste',
+  'detail.clear_cost': 'Borrar coste',
+  'detail.cost_cleared': 'Coste manual borrado (tarificación automática reactivada)',
+  'report.title': 'Huella y resumen mensual',
+  'report.drives': 'Trayectos',
+  'report.distance': 'Distancia',
+  'report.energy': 'Energía consumida',
+  'report.charges': 'Cargas',
+  'report.added': 'Energía añadida',
+  'report.cost': 'Coste total',
+  'report.freq_places': 'Lugares más frecuentes',
+
+  // v0.9.0 new features
+  'nav.journeys': 'Trayectos largos',
+  'nav.year_review': 'Resumen anual',
+  'set.tab_features': 'Funciones',
+  'tl.title': 'Cronología de 24 h',
+  'tl.today': 'Hoy',
+  'tl.wakeups': 'Despertares',
+  'share.title': 'Vista previa de la tarjeta para compartir',
+  'share.download': 'Descargar PNG',
+  'share.native': 'Compartir',
+  'share.btn': 'Tarjeta',
+  'home.temp_card_title': 'Temperatura y eficiencia (90 d)',
+  'home.tpms_low_alert': 'Presión de neumáticos baja',
+  'home.customize': 'Reordenar',
+  'home.done': 'Listo',
+  'bat.forecast_title': 'Previsión de degradación',
+  'bat.loss_yr': 'Pérdida / año',
+  'bat.loss_10k': 'Pérdida / 10 000 km',
+  'bat.est_100k': 'Est. a 100 000 km',
+  'bat.est_200k': 'Est. a 200 000 km',
+  'bat.est_80pct': 'SoH 80 % est.',
+  'jrn.title': 'Trayectos largos',
+  'jrn.new': 'Nuevo trayecto',
+  'jrn.suggestions': 'Trayectos de varias etapas sugeridos',
+  'jrn.save_suggestion': 'Guardar trayecto',
+  'jrn.empty': 'Aún no hay trayectos guardados.',
+  'yr.title': 'Resumen anual',
+  'yr.active_days': 'Días activos',
+  'yr.streak': 'Racha más larga',
+  'yr.records': 'Récords anuales',
+  'yr.top_places': 'Lugares principales',
+  'yr.battery_snap': 'Instantánea de la batería',
+  'place.pin_home': 'Fijar como casa',
+  'place.unpin_home': 'Desfijar casa',
+  'place.hide': 'Ocultar',
+  'place.unhide': 'Mostrar',
+  'place.show_hidden': 'Mostrar lugares ocultos',
+  'place.home_badge': 'Casa',
+  'place.alias_ph': 'Alias / nombre combinado',
+  'feat.title': 'Módulos de funciones',
+  'feat.sub': 'Cada módulo opcional se puede activar o desactivar de forma independiente y se guarda en PostgreSQL.',
+  'feat.repark': 'Plegado de reposicionamientos / aparcamientos cortos',
+  'feat.repark_desc': 'Incluye pequeños movimientos tras aparcar en el trayecto anterior conservando los totales exactos.',
+  'feat.home_widgets': 'Widgets del panel de inicio',
+  'feat.mcp': 'Servidor MCP de solo lectura',
+  'feat.mcp_desc': 'Desactivado por defecto. Expone herramientas de solo lectura en POST /mcp eliminando el VIN y las coordenadas GPS.',
+  'feat.push': 'Notificaciones Web Push',
+  'feat.push_desc': 'Desactivado por defecto. Cifrado P-256 en Rust puro sin dependencia de OpenSSL.',
+  'feat.tokens': 'Tokens multidispositivo y códigos de emparejamiento',
+  'feat.tokens_desc': 'Tokens de solo lectura con hash SHA-256, revocación por dispositivo y códigos de emparejamiento de un solo uso.',
+  'feat.weather': 'Meteorología en caché (rejilla Open-Meteo ~0,1°)',
+  'feat.journeys': 'Trayectos de varias etapas',
+  'feat.year_review': 'Resumen anual',
+  'feat.places_custom': 'Lugares frecuentes: fijar / ocultar / combinar',
+  'feat.share_cards': 'Tarjetas PNG verticales para compartir',
+  'set.car_saved': 'Ajustes del vehículo actualizados.',
+  'cloud.cfg_saved': 'Configuración de copia en la nube cifrada y guardada.',
+  'gf.synced_msg': 'Sincronizados {n} paneles JSON oficiales de Grafana desde GitHub.',
+  'gf.imported_msg': 'Importado el panel personalizado de Grafana «{title}» ({uid}).',
+  'map.gcj_title': 'Desplazamiento AutoNavi (GCJ-02)',
+  'map.osm_title': 'Coordenadas WGS-84 originales (OSM)',
+  'map.fullscreen': 'Pantalla completa',
+  'map.exit_fullscreen': 'Salir de pantalla completa',
+};
+
+export function getUiDictionaries(): { zh: Record<string, string>; en: Record<string, string>; es: Record<string, string> } {
+  return { zh: ZH_UI, en: EN_UI, es: ES_UI };
 }
 
 export function t(lang: Lang, key: string, params?: Record<string, string | number>): string {
-  const dict = lang === 'zh' ? ZH_UI : EN_UI;
+  const dict = lang === 'zh' ? ZH_UI : lang === 'es' ? ES_UI : EN_UI;
   let s = dict[key] ?? EN_UI[key] ?? key;
   if (params) {
     for (const [k, v] of Object.entries(params)) {
@@ -965,6 +1437,10 @@ export function t(lang: Lang, key: string, params?: Record<string, string | numb
     }
   }
   return s;
+}
+
+export function pickLang<T>(lang: Lang, zh: T, en: T, es: T): T {
+  return lang === 'zh' ? zh : lang === 'es' ? es : en;
 }
 
 export function translateVehicleState(lang: Lang, state: string): { label: string; cls: string; tone: string } {
@@ -1016,7 +1492,36 @@ const DASH_TITLES_ZH: Record<string, string> = {
   Home: '首页座舱',
 };
 
+const DASH_TITLES_ES: Record<string, string> = {
+  Overview: 'Resumen',
+  Drives: 'Trayectos',
+  'Drive Details': 'Detalles del trayecto',
+  'Drive Stats': 'Estadísticas de trayectos',
+  Charges: 'Cargas',
+  'Charge Details': 'Detalles de la carga',
+  'Charging Stats': 'Estadísticas de carga',
+  'Charge Level': 'Nivel de carga',
+  'Battery Health': 'Salud y degradación de la batería',
+  Efficiency: 'Temperatura y eficiencia',
+  Trip: 'Colección de viajes',
+  Mileage: 'Evolución del kilometraje',
+  'Projected Range': 'Autonomía estimada al 100 %',
+  States: 'Estadísticas de estados',
+  Statistics: 'Resumen estadístico',
+  Temperatures: 'Estadísticas de temperatura',
+  'Tire Pressure': 'Presión de neumáticos',
+  Timeline: 'Cronología de eventos',
+  Locations: 'Mapa de lugares de estacionamiento',
+  Visited: 'Países y ciudades visitados',
+  Updates: 'Historial de actualizaciones OTA',
+  'Vampire Drain': 'Descarga en reposo',
+  'Database Information': 'Monitorización de la base de datos',
+  'Drives - Dutch tax': 'Informe fiscal neerlandés de trayectos',
+  Home: 'Panel de inicio',
+};
+
 export function translateDashboardTitle(lang: Lang, title: string): string {
+  if (lang === 'es') return DASH_TITLES_ES[title] || title;
   if (lang !== 'zh') return title;
   return DASH_TITLES_ZH[title] || title;
 }
@@ -1410,19 +1915,410 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   updating: '系统更新中',
 };
 
-export function translateGrafanaLabel(lang: Lang, raw: string): string {
-  if (lang !== 'zh' || !raw) return raw;
-  const trimmed = raw.trim();
-  if (GRAFANA_LABELS_ZH[raw]) return GRAFANA_LABELS_ZH[raw];
-  if (GRAFANA_LABELS_ZH[trimmed]) return GRAFANA_LABELS_ZH[trimmed];
+const GRAFANA_LABELS_ES: Record<string, string> = {
+  // Títulos de paneles y filas
+  Overview: 'Resumen',
+  'Summary of this period': 'Resumen de este periodo',
+  'General information (All charges)': 'Información general (todas las cargas)',
+  'General information (All drives)': 'Información general (todos los trayectos)',
+  'Incomplete Charges 🔋': 'Cargas incompletas 🔋',
+  'Incomplete Charges 🪫': 'Cargas incompletas 🪫',
+  'Incomplete Drives 🛣️': 'Trayectos incompletos 🛣️',
+  'Incomplete Data': 'Datos incompletos',
+  'Battery Level': 'Nivel de batería',
+  'Battery Level & Range': 'Nivel de batería y autonomía',
+  'AC Input Voltage': 'Tensión de entrada AC',
+  'Charging Power': 'Potencia de carga',
+  'Charge Level': 'Nivel de carga',
+  'Charge Details': 'Detalles de la carga',
+  'Charge Energy': 'Energía de carga',
+  'Charging Details': 'Detalles de la carga en curso',
+  'Charging curve': 'Curva de carga',
+  'DC Charging Curve': 'Curva de carga DC',
+  'Ø Outdoor Temperature': 'Temperatura exterior media',
+  'Ø Consumption (net)': 'Consumo neto medio',
+  'Ø Consumption (gross)': 'Consumo bruto medio',
+  'Ø Energy consumed (net) per day': 'Energía neta consumida al día',
+  'Ø Distance driven per day': 'Distancia diaria media',
+  'Total Energy consumed (net)': 'Energía neta total consumida',
+  'Total Distance logged': 'Distancia total registrada',
+  'Logged Distance': 'Distancia registrada',
+  Range: 'Autonomía actual',
+  Firmware: 'Versión de firmware',
+  Software: 'Versión de software',
+  Updates: 'Actualizaciones OTA',
+  Odometer: 'Odómetro',
+  'Driver Temp': 'Temperatura consigna',
+  'Outside Temp': 'Temperatura exterior',
+  'Inside Temp': 'Temperatura interior',
+  'Inside & Outside Temperature': 'Temperatura interior y exterior',
+  'Inside (range)': 'Rango interior',
+  'Outside (range)': 'Rango exterior',
+  'Temperature History': 'Historial de temperatura',
+  'Daily Ambient Envelope': 'Envolvente ambiental diaria',
+  'Daily Outside Temperature (min/max, p15–p85)': 'Temperatura exterior diaria (mín./máx., p15–p85)',
+  'Outside Temperature During Charging': 'Temperatura exterior durante la carga',
+  'Temperature – Driving Efficiency': 'Temperatura – Eficiencia de conducción',
+  'Battery Capacity': 'Capacidad de la batería',
+  'Battery Capacity by Mileage': 'Capacidad de la batería según kilometraje',
+  'Ranges [rated]': 'Autonomías [nominal]',
+  'Ranges [ideal]': 'Autonomías [ideal]',
+  'Derived rated efficiencies': 'Eficiencias nominales derivadas',
+  'Derived ideal efficiencies': 'Eficiencias ideales derivadas',
+  'Drive Stats': 'Estadísticas de trayectos',
+  'Charging Stats': 'Estadísticas de carga',
+  'Estimated Degradation': 'Degradación estimada',
+  'Battery Health': 'Salud de la batería',
+  'Current SOC': 'SoC actual',
+  'Current State': 'Estado actual',
+  'Last state change': 'Último cambio de estado',
+  'Last visited': 'Última visita',
+  'Current Stored Energy': 'Energía almacenada actual',
+  Efficiency: 'Factor de eficiencia',
+  'Efficiency Trend': 'Tendencia de eficiencia',
+  'Consumption by Speed': 'Consumo según velocidad',
+  'Max Speed': 'Velocidad máxima',
+  'Extrapolated annual mileage': 'Kilometraje anual extrapolado',
+  'Extrapolated monthly mileage': 'Kilometraje mensual extrapolado',
+  'Median distance of a drive': 'Distancia mediana por trayecto',
+  'Median time between updates': 'Tiempo mediano entre actualizaciones',
+  '# of Drives': 'N.º de trayectos',
+  '# of Charges': 'N.º de cargas',
+  '# of Charging cycles': 'N.º de ciclos de carga',
+  '# of Countries': 'N.º de países',
+  '# of Cities': 'N.º de ciudades',
+  '# of Addresses': 'N.º de direcciones',
+  '# of States': 'N.º de cambios de estado',
+  'Total Energy added': 'Energía total añadida',
+  'Total Energy used': 'Energía total consumida',
+  'Charging Efficiency': 'Eficiencia de carga',
+  'SuC Charging Cost': 'Coste en Supercargadores',
+  'Total Charging Cost': 'Coste total de carga',
+  'Ø Cost per kWh': 'Coste medio por kWh',
+  'Ø Cost per kWh DC': 'Coste medio por kWh DC',
+  'Ø Cost per kWh AC': 'Coste medio por kWh AC',
+  'Charge Heatmap': 'Mapa de calor de cargas',
+  'Charge Delta': 'Delta de carga',
+  'AC/DC - Energy Used': 'AC/DC - Energía consumida',
+  'AC/DC - Duration': 'AC/DC - Duración',
+  'Charging heat map by kWh': 'Mapa de calor de cargas por kWh',
+  'Top Charging Stations': 'Principales puntos de carga',
+  'Top Charging Stations (Charged)': 'Principales puntos de carga (energía)',
+  'Top Charging Stations (Cost)': 'Principales puntos de carga (coste)',
+  'Top 10 Destinations (in this period)': '10 destinos principales (periodo)',
+  'Projected Range - Battery Level': 'Autonomía estimada - Nivel de batería',
+  'Projected Range - Mileage': 'Autonomía estimada - Kilometraje',
+  'Projected Range - Outdoor Temp': 'Autonomía estimada - Temperatura exterior',
+  'Vampire Drain': 'Descarga en reposo',
+  'Energy Added': 'Energía añadida',
+  Elevation: 'Altitud',
+  Map: 'Mapa',
+  Countries: 'Países',
+  Cities: 'Ciudades',
+  Addresses: 'Direcciones',
+  'Days in selected city': 'Días en la ciudad seleccionada',
+  Drive: 'Trayecto',
+  Drives: 'Trayectos',
+  Charges: 'Cargas',
+  Locations: 'Lugares frecuentes',
+  'Front Left': 'Delantero izquierdo',
+  'Front Right': 'Delantero derecho',
+  'Rear Left': 'Trasero izquierdo',
+  'Rear Right': 'Trasero derecho',
+  Climate: 'Climatización',
+  'Fan status': 'Estado del ventilador',
+  Inside: 'Interior',
+  Outside: 'Exterior',
+  'Geo-fences': 'Geocercas',
+  Stats: 'Resumen estadístico',
+  States: 'Historial de estados',
+  Timeline: 'Cronología',
+  'Time spent': 'Tiempo por estado',
+  'parked (%)': 'estacionado (%)',
+  'Charge Stats': 'Estadísticas de carga',
+  'Discharge Stats': 'Estadísticas de descarga',
+  'Database Information': 'Información de la base de datos',
+  'Table Sizes': 'Tamaño de las tablas',
+  'Table Row Counts': 'Número de filas de las tablas',
+  'Database Total Size': 'Tamaño total de la base de datos',
+  Indexes: 'Índices',
+  'Shared Buffers': 'Búferes compartidos',
+  'PostgreSQL Version': 'Versión de PostgreSQL',
+  'Time at which all statistics in the pg_stat_statements view were last reset': 'Fecha del último reinicio de estadísticas de pg_stat_statements',
+  'Number of Statements tracked via pg_stat_statements': 'Número de sentencias registradas por pg_stat_statements',
+  'About pg_stat_statements (track statistics of SQL planning and execution)': 'Acerca de pg_stat_statements (estadísticas de planificación y ejecución SQL)',
+  'Statistics of SQL planning and execution': 'Estadísticas de planificación y ejecución SQL',
+  'Top 20 Statements (by mean time spent executing the statement)': '20 sentencias principales (por tiempo medio de ejecución)',
+  'Top 20 Statements (by total time spent executing the statement)': '20 sentencias principales (por tiempo total de ejecución)',
 
-  // Handle trailing [unit] suffix cleanly, e.g. "Outside [°C]" -> "车外温度 [°C]"
+  // Etiquetas comunes de métricas, columnas, variables y anulaciones
+  'Usable (new)': 'Útil (nueva)',
+  'Usable (now)': 'Útil (actual)',
+  Difference: 'Diferencia',
+  Logged: 'Registrado',
+  Mileage: 'Kilometraje',
+  'Data lost (not logged)': 'Datos perdidos (sin registrar)',
+  'Max Range': 'Autonomía máxima',
+  'Current Range': 'Autonomía actual',
+  'Range lost': 'Autonomía perdida',
+  'Range loss': 'Pérdida de autonomía',
+  'Range gained': 'Autonomía ganada',
+  'Range Diff': 'Diferencia de autonomía',
+  'Range (rated)': 'Autonomía (nominal)',
+  'Range (ideal)': 'Autonomía (ideal)',
+  'Max range (new)': 'Autonomía máx. (nueva)',
+  'Max range (now)': 'Autonomía máx. (actual)',
+  'Total Energy added (DC)': 'Energía total añadida (DC)',
+  'Total Energy added (AC)': 'Energía total añadida (AC)',
+  'Total Energy consumed (gross)': 'Energía total consumida (bruta)',
+  'Total Cost': 'Coste total',
+  'Estimated Range': 'Autonomía estimada',
+  'Total Energy added:': 'Energía total añadida:',
+  'Total Energy used:': 'Energía total consumida:',
+  'Total Energy consumed (net):': 'Energía total consumida (neta):',
+  'Total Distance logged:': 'Distancia total registrada:',
+  'Total Duration:': 'Duración total:',
+  'Total Charging Cost:': 'Coste total de carga:',
+  'Ø Duration:': 'Duración media:',
+  'Ø Consumption (net):': 'Consumo neto medio:',
+  'Period Average': 'Media del periodo',
+  Date: 'Fecha',
+  Time: 'Hora',
+  Start: 'Inicio',
+  End: 'Fin',
+  Destination: 'Destino',
+  Duration: 'Duración',
+  Distance: 'Distancia',
+  Cost: 'Coste',
+  'Cost / kWh': 'Coste / kWh',
+  'Battery Health (%)': 'Salud de la batería (%)',
+  '% of Usable (new)': '% de útil (nueva)',
+  'Current Car Firmware': 'Firmware actual del vehículo',
+  'Nº Car Updates': 'N.º de actualizaciones OTA',
+  'Drives not closed': 'Trayectos sin cerrar',
+  'Charges not closed': 'Cargas sin cerrar',
+  'Start Address': 'Dirección de inicio',
+  'End Address': 'Dirección de fin',
+  'Start SOC': 'SoC inicial',
+  'End SOC': 'SoC final',
+  'Odometer (From - To)': 'Odómetro (desde - hasta)',
+  'Range (est.)': 'Autonomía (est.)',
+  'Usable SOC': 'SoC útil',
+  'Battery Heater': 'Calentador de batería',
+  'Usable Battery Level': 'Nivel de batería útil',
+  usable_battery_level: 'nivel de batería útil',
+  battery_level: 'nivel de batería',
+  kwh: 'energía almacenada',
+  kWh: 'energía útil',
+  AC: 'AC',
+  DC: 'DC',
+  'Driver setpoint (reported)': 'Consigna del conductor (notificada)',
+  'Outside (charging)': 'Exterior (cargando)',
+  'Avg Inside': 'Media interior',
+  'Avg Outside': 'Media exterior',
+  'Max Inside': 'Máximo interior',
+  'Max Outside': 'Máximo exterior',
+  'Min Inside': 'Mínimo interior',
+  'Min Outside': 'Mínimo exterior',
+  'Coverage Inside': 'Cobertura interior',
+  'Coverage Outside': 'Cobertura exterior',
+  '15th Percentile': 'Percentil 15',
+  '85th Percentile': 'Percentil 85',
+  'Max Temp': 'Temperatura máx.',
+  'Min Temp': 'Temperatura mín.',
+  'Outdoor Temperature': 'Temperatura exterior',
+  Table: 'Tabla',
+  'Table Name': 'Nombre de la tabla',
+  Index: 'Índice',
+  'Index Size': 'Tamaño del índice',
+  'Index Scans': 'Escaneos del índice',
+  'Row Count': 'Número de filas',
+  'Tuples Read': 'Tuplas leídas',
+  'Tuples Fetched': 'Tuplas obtenidas',
+  Size: 'Tamaño',
+  Elapsed: 'Tiempo transcurrido',
+  From: 'Desde',
+  To: 'Hasta',
+  Total: 'Total',
+  Added: 'Añadido',
+  Used: 'Usado',
+  Charge: 'Carga',
+  Speed: 'Velocidad',
+  Data: 'Datos',
+  Coverage: 'Cobertura',
+  UP: 'SUBIDA',
+  DOWN: 'BAJADA',
+  TimeZone: 'Zona horaria',
+  'N/A': 'N/D',
+  'AC Input Voltage [V]': 'Tensión de entrada AC [V]',
+  'Battery Level [%]': 'Nivel de batería [%]',
+  'Coverage Inside [%]': 'Cobertura interior [%]',
+  'Coverage Outside [%]': 'Cobertura exterior [%]',
+  'Current (pilot)': 'Corriente (piloto)',
+  Phases: 'Fases',
+  'Projected Range': 'Autonomía estimada',
+  'Projected rated range [km]': 'Autonomía nominal estimada [km]',
+  'Projected rated range [mi]': 'Autonomía nominal estimada [mi]',
+  'Projected ideal range [km]': 'Autonomía ideal estimada [km]',
+  'Projected ideal range [mi]': 'Autonomía ideal estimada [mi]',
+  'Projected Range (using battery_level)': 'Autonomía estimada (con nivel de batería)',
+  'Projected Range (using usable_battery_level)': 'Autonomía estimada (con nivel de batería útil)',
+  'Cost per kWh': 'Coste por kWh',
+  'Energy added': 'Energía añadida',
+  'Energy used': 'Energía consumida',
+  'Energy Used': 'Energía consumida',
+  'Energy consumed (net)': 'Energía consumida (neta)',
+  'Energy drained': 'Energía descargada',
+  'Energy Diff': 'Diferencia de energía',
+  Temp: 'Temperatura',
+  Temperature: 'Temperatura',
+  Power: 'Potencia',
+  'max Power': 'Potencia máxima',
+  'Ø Power': 'Potencia media',
+  'Ø Temp': 'Temperatura media',
+  'Ø Speed': 'Velocidad media',
+  'Ø Speed (km/h)': 'Velocidad media (km/h)',
+  'Ø Speed (mph)': 'Velocidad media (mph)',
+  'Ø Speed excl. breaks': 'Velocidad media sin pausas',
+  'Ø Speed incl. DC charging': 'Velocidad media con carga DC',
+  'max Speed': 'Velocidad máxima',
+  'Ø Charge rate': 'Potencia media de carga',
+  'Ø Rated range': 'Autonomía nominal media',
+  'Ø Ideal range': 'Autonomía ideal media',
+  'Ø Range loss / h': 'Pérdida de autonomía media / h',
+  'Driving Efficiency': 'Eficiencia de conducción',
+  'AC Input Current': 'Corriente de entrada AC',
+  'Battery heater': 'Calentador de batería',
+  Charged: 'Cargado',
+  'SoC Diff': 'Diferencia de SoC',
+  '% Start': '% inicial',
+  '% End': '% final',
+  SOC: 'SoC %',
+  SoC: 'SoC %',
+  'Charging Process ID': 'ID de carga',
+  'Drive ID': 'ID de trayecto',
+  start_date: 'fecha de inicio',
+  end_date: 'fecha de fin',
+  charge_energy_added: 'energía añadida',
+  charge_energy_used: 'energía consumida',
+  start_battery_level: 'nivel inicial de batería',
+  end_battery_level: 'nivel final de batería',
+  duration_min: 'duración (min)',
+  distance: 'distancia',
+  Calls: 'Llamadas',
+  'Mean Exec Time': 'Tiempo medio de ejecución',
+  'Total Exec Time': 'Tiempo total de ejecución',
+  Query: 'Consulta SQL',
+  count: 'recuento',
+  ID: 'ID',
+  'Start Time': 'Hora de inicio',
+  'End Time': 'Hora de fin',
+  'Start Odometer': 'Odómetro inicial',
+  'End Odometer': 'Odómetro final',
+  'First seen': 'Primera aparición',
+  'Last seen': 'Última aparición',
+  Places: 'Lugares',
+  Title: 'Título',
+  'View drive details': 'Ver detalles del trayecto',
+  'View charge details': 'Ver detalles de la carga',
+  'Set Cost': 'Establecer coste',
+  'Create or edit geo-fence': 'Crear o editar geocerca',
+  'Slot details': 'Detalles del tramo',
+  'Open the drives of this day': 'Abrir los trayectos de este día',
+  '🚗 Driving': '🚗 Conducción',
+  '🔋 Charging': '🔋 Carga',
+  '🅿️ Parking': '🅿️ Estacionado',
+  '❓ Missing': '❓ Faltante',
+  '💾 Updating': '💾 Actualizando',
+  '# of Discharges': 'N.º de descargas',
+  Standby: 'En espera',
+  Days: 'Días',
+  Country: 'País',
+  Region: 'Región',
+  'Time driven': 'Tiempo de conducción',
+  Costs: 'Costes',
+  'Ø Cost / kWh': 'Coste medio / kWh',
+  'Ø Energy used / Charge': 'Energía media usada / carga',
+  'Consumption OH': 'Consumo OH',
+  'Data Complete': 'Datos completos',
+  City: 'Ciudad',
+  Neighbourhood: 'Barrio',
+  Name: 'Nombre',
+  State: 'Estado',
+  'Installed Version': 'Versión instalada',
+  'Updated at': 'Actualizado el',
+  'Since Previous Update': 'Desde la actualización anterior',
+  'First visit': 'Primera visita',
+  'Last visit': 'Última visita',
+  Type: 'Tipo',
+  Geofence: 'Geocerca',
+  Location: 'Ubicación',
+  Address: 'Dirección',
+  'Address Filter': 'Filtro de direcciones',
+  'Exclude locations': 'Excluir ubicaciones',
+  Action: 'Acción',
+  'Cost >=': 'Coste >=',
+  'Distance >=': 'Distancia >=',
+  'Duration >=': 'Duración >=',
+  'Duration (minutes) >=': 'Duración (minutos) >=',
+  'Speed >=': 'Velocidad >=',
+  'min. Idle Time (h)': 'Tiempo mín. inactivo (h)',
+  'min. distance per drive': 'distancia mín. por trayecto',
+  'Bucket Width': 'Ancho del intervalo',
+  'High Precision': 'Alta precisión',
+  'Include Moving Average / Percentiles': 'Incluir media móvil / percentiles',
+  'Moving Average / Percentiles Width': 'Ancho de media móvil / percentiles',
+  'Time Resolution': 'Resolución temporal',
+  'Show cities': 'Mostrar ciudades',
+  Period: 'Periodo',
+  Timezone: 'Zona horaria',
+  Temperatures: 'Temperaturas',
+  'Outside Temperature': 'Temperatura exterior',
+  'Inside Temperature': 'Temperatura interior',
+  'Driver Temperature': 'Temperatura del conductor',
+  'Passenger Temperature': 'Temperatura del pasajero',
+  'Tire Pressure': 'Presión de neumáticos',
+  'Cold Pressure at 20 °C': 'Presión en frío a 20 °C',
+  'Pressure Imbalance': 'Desequilibrio de presión',
+  'Pressure vs Outside Temperature': 'Presión frente a temperatura exterior',
+  'Max - Min': 'Máx. - Mín.',
+  'Front L - R': 'Delanteros izq. - der.',
+  'Rear L - R': 'Traseros izq. - der.',
+  Average: 'Media',
+  '▾ More Details': '▾ Más detalles',
+  'More Details': 'Más detalles',
+  'Drive Duration': 'Duración del trayecto',
+  'Selected Duration': 'Duración seleccionada',
+  'Distance driven': 'Distancia recorrida',
+  'Elevation Summary': 'Resumen de altitud',
+  'Energy recovered': 'Energía recuperada',
+  'Consumption (net)': 'Consumo (neto)',
+  'Consumption (gross)': 'Consumo (bruto)',
+  'charging (AC)': 'cargando (AC)',
+  'charging (DC)': 'cargando (DC)',
+  online: 'en línea',
+  asleep: 'dormido',
+  charging: 'cargando',
+  driving: 'conduciendo',
+  offline: 'sin conexión',
+  updating: 'actualizando',
+};
+
+export function translateGrafanaLabel(lang: Lang, raw: string): string {
+  if (!raw || (lang !== 'zh' && lang !== 'es')) return raw;
+  const isEs = lang === 'es';
+  const labels = isEs ? GRAFANA_LABELS_ES : GRAFANA_LABELS_ZH;
+  const trimmed = raw.trim();
+  if (labels[raw]) return labels[raw];
+  if (labels[trimmed]) return labels[trimmed];
+
+  // Handle trailing [unit] suffix cleanly, e.g. "Outside [°C]" -> "Temperatura exterior [°C]"
   const unitMatch = /^(.*?)\s+(\[[^\]]+\])$/.exec(trimmed);
   if (unitMatch) {
     const base = unitMatch[1].trim();
     const unit = unitMatch[2];
-    const baseZh = translateGrafanaLabel(lang, base);
-    if (baseZh !== base) return `${baseZh} ${unit}`;
+    const baseTranslated = translateGrafanaLabel(lang, base);
+    if (baseTranslated !== base) return `${baseTranslated} ${unit}`;
   }
 
   // Handle "30 Day Moving Average (2h buckets)" or legacy numeric seconds "(7200 buckets)"
@@ -1432,34 +2328,60 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
     );
   if (maMatch) {
     const days = maMatch[1];
-    const kind =
-      maMatch[2].toLowerCase() === 'average'
-        ? '均线'
-        : maMatch[2].toLowerCase() === 'median'
-        ? '中位数线'
-        : maMatch[2].replace(/\s*Percentile/i, ' 分位数');
-    let bkt = '';
-    if (maMatch[3]) {
-      const rawB = maMatch[3].trim().toLowerCase();
-      const secMap: Record<string, string> = {
-        '1800': '30分钟',
-        '3600': '1小时',
-        '7200': '2小时',
-        '14400': '4小时',
-        '21600': '6小时',
-        '43200': '12小时',
-        '86400': '1天',
-        '30m': '30分钟',
-        '1h': '1小时',
-        '2h': '2小时',
-        '4h': '4小时',
-        '6h': '6小时',
-        '12h': '12小时',
-        '1d': '1天',
-      };
-      const readable = secMap[rawB] || (/^\d+$/.test(rawB) ? `${Math.round(Number(rawB) / 3600)}小时` : rawB);
-      bkt = `（每${readable}）`;
+    const rawKind = maMatch[2];
+    const secMap: Record<string, string> = isEs
+      ? {
+          '1800': '30 minutos',
+          '3600': '1 hora',
+          '7200': '2 horas',
+          '14400': '4 horas',
+          '21600': '6 horas',
+          '43200': '12 horas',
+          '86400': '1 día',
+          '30m': '30 minutos',
+          '1h': '1 hora',
+          '2h': '2 horas',
+          '4h': '4 horas',
+          '6h': '6 horas',
+          '12h': '12 horas',
+          '1d': '1 día',
+        }
+      : {
+          '1800': '30分钟',
+          '3600': '1小时',
+          '7200': '2小时',
+          '14400': '4小时',
+          '21600': '6小时',
+          '43200': '12小时',
+          '86400': '1天',
+          '30m': '30分钟',
+          '1h': '1小时',
+          '2h': '2小时',
+          '4h': '4小时',
+          '6h': '6小时',
+          '12h': '12小时',
+          '1d': '1天',
+        };
+    const rawB = maMatch[3]?.trim().toLowerCase();
+    if (isEs) {
+      const kind =
+        rawKind.toLowerCase() === 'average'
+          ? 'Media móvil'
+          : rawKind.toLowerCase() === 'median'
+          ? 'Mediana móvil'
+          : rawKind.replace(/\s*Percentile/i, ' percentil');
+      const bkt = rawB
+        ? ` (cada ${secMap[rawB] || (/^\d+$/.test(rawB) ? `${Math.round(Number(rawB) / 3600)} horas` : rawB)})`
+        : '';
+      return `${days} días · ${kind}${bkt}`;
     }
+    const kind =
+      rawKind.toLowerCase() === 'average'
+        ? '均线'
+        : rawKind.toLowerCase() === 'median'
+        ? '中位数线'
+        : rawKind.replace(/\s*Percentile/i, ' 分位数');
+    const bkt = rawB ? `（每${secMap[rawB] || (/^\d+$/.test(rawB) ? `${Math.round(Number(rawB) / 3600)}小时` : rawB)}）` : '';
     return `${days}天${kind}${bkt}`;
   }
 
@@ -1468,19 +2390,23 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
     january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
     july: 7, august: 8, september: 9, october: 10, november: 11, december: 12,
   };
+  const monthNamesEs = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
   const mYm = /^(\d{4})\s+([A-Za-z]+)$/.exec(trimmed);
   if (mYm && monthNames[mYm[2].toLowerCase()]) {
-    return `${mYm[1]}年${monthNames[mYm[2].toLowerCase()]}月`;
+    const n = monthNames[mYm[2].toLowerCase()];
+    return isEs ? `${monthNamesEs[n - 1]} de ${mYm[1]}` : `${mYm[1]}年${n}月`;
   }
   const mWk = /^(\d{4})\s+Week\s+(\d+)$/i.exec(trimmed);
-  if (mWk) {
-    return `${mWk[1]}年第${mWk[2]}周`;
-  }
+  if (mWk) return isEs ? `Semana ${mWk[2]} de ${mWk[1]}` : `${mWk[1]}年第${mWk[2]}周`;
   const mWeekStart = /^week\s+(\d+)\s+starting\s+(\d{4}-\d{2}-\d{2})$/i.exec(trimmed);
-  if (mWeekStart) {
-    return `第${mWeekStart[1]}周（${mWeekStart[2]}起）`;
-  }
+  if (mWeekStart) return isEs ? `Semana ${mWeekStart[1]} (desde ${mWeekStart[2]})` : `第${mWeekStart[1]}周（${mWeekStart[2]}起）`;
   if (/\b(?:year|years|mon|mons|day|days)\b/i.test(trimmed) && /\d/.test(trimmed)) {
+    if (isEs) {
+      return trimmed
+        .replace(/(\d+)\s+years?/gi, '$1 años')
+        .replace(/(\d+)\s+mons?/gi, '$1 meses')
+        .replace(/(\d+)\s+days?/gi, '$1 días');
+    }
     return trimmed
       .replace(/(\d+)\s+years?/gi, '$1年')
       .replace(/(\d+)\s+mons?/gi, '$1个月')
@@ -1488,6 +2414,11 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
   }
 
   if (trimmed.startsWith('Projected Range (')) {
+    if (isEs) {
+      return trimmed
+        .replace('Projected Range (using battery_level)', 'Autonomía estimada (con nivel de batería)')
+        .replace('Projected Range (using usable_battery_level)', 'Autonomía estimada (con nivel de batería útil)');
+    }
     return trimmed
       .replace('Projected Range (using battery_level)', '预测续航（按表显电量）')
       .replace('Projected Range (using usable_battery_level)', '预测续航（按可用电量）');
@@ -1496,17 +2427,31 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
     const rawRest = trimmed.slice('Charger type:'.length).trim();
     const mappedRest = rawRest
       .split(',')
-      .map((s) => {
-        const part = s.trim();
+      .map((sPart) => {
+        const part = sPart.trim();
+        if (isEs) {
+          if (/^all$/i.test(part)) return 'Todos';
+          if (part === 'AC') return 'AC';
+          if (part === 'DC') return 'DC';
+          return part;
+        }
         if (/^all$/i.test(part)) return '全部';
         if (part === 'AC') return '交流 AC';
         if (part === 'DC') return '直流 DC';
         return part;
       })
-      .join('、');
-    return `充电类型：${mappedRest}`;
+      .join(isEs ? ', ' : '、');
+    return isEs ? `Tipo de cargador: ${mappedRest}` : `充电类型：${mappedRest}`;
   }
   if (trimmed.startsWith('Ranges [') || trimmed.startsWith('Ranges (')) {
+    if (isEs) {
+      return trimmed
+        .replace('Ranges ', 'Autonomías ')
+        .replace('[rated]', '[nominal]')
+        .replace('[ideal]', '[ideal]')
+        .replace('(rated)', '(nominal)')
+        .replace('(ideal)', '(ideal)');
+    }
     return trimmed
       .replace('Ranges ', '续航基准 ')
       .replace('[rated]', '[额定]')
@@ -1515,22 +2460,33 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
       .replace('(ideal)', '(理想)');
   }
   if (trimmed.startsWith('Speed Histogram')) {
-    return trimmed.replace('Speed Histogram', '速度分布直方图');
+    return trimmed.replace('Speed Histogram', isEs ? 'Histograma de velocidad' : '速度分布直方图');
   }
   if (trimmed.startsWith('Current ') && trimmed.endsWith(' efficiency')) {
+    if (isEs) {
+      return `Eficiencia actual ${trimmed.slice(8, -11).replace('rated', 'nominal').replace('ideal', 'ideal')}`;
+    }
     return `当前 ${trimmed.slice(8, -11).replace('rated', '额定').replace('ideal', '理想')} 基准能效`;
   }
-  if (trimmed === 'Ø Cost per 100 km') return '每百公里平均电费';
-  if (trimmed === 'Ø Cost per 100 mi') return '每百英里平均电费';
+  if (trimmed === 'Ø Cost per 100 km') return isEs ? 'Coste medio por 100 km' : '每百公里平均电费';
+  if (trimmed === 'Ø Cost per 100 mi') return isEs ? 'Coste medio por 100 mi' : '每百英里平均电费';
   if (trimmed.startsWith('Ø Cost per 100 ')) {
-    return trimmed.replace('Ø Cost per 100 ', '每百公里平均电费 · ');
+    return trimmed.replace('Ø Cost per 100 ', isEs ? 'Coste medio por 100 ' : '每百公里平均电费 · ');
   }
   if (trimmed.startsWith('Ø Cost / ')) {
-    return trimmed.replace('Ø Cost / ', '每 ') + ' 均价';
+    return isEs ? `Coste medio / ${trimmed.slice('Ø Cost / '.length).trim()}` : trimmed.replace('Ø Cost / ', '每 ') + ' 均价';
   }
   if (trimmed.startsWith('per ')) {
     const unit = trimmed.slice(4).trim();
-    const uMap: Record<string, string> = {
+    const uMapEs: Record<string, string> = {
+      day: 'Diario',
+      week: 'Semanal',
+      month: 'Mensual',
+      quarter: 'Trimestral',
+      year: 'Anual',
+      total: 'Total acumulado',
+    };
+    const uMapZh: Record<string, string> = {
       day: '按日',
       week: '按周',
       month: '按月',
@@ -1538,7 +2494,8 @@ export function translateGrafanaLabel(lang: Lang, raw: string): string {
       year: '按年',
       total: '累计总计',
     };
-    return uMap[unit.toLowerCase()] ? `${uMap[unit.toLowerCase()]}统计` : trimmed.replace('per ', '按 ') + ' 统计';
+    if (isEs) return uMapEs[unit.toLowerCase()] || `Por ${unit}`;
+    return uMapZh[unit.toLowerCase()] ? `${uMapZh[unit.toLowerCase()]}统计` : trimmed.replace('per ', '按 ') + ' 统计';
   }
   return raw;
 }
@@ -1581,28 +2538,80 @@ const GRAFANA_OPTIONS_ZH: Record<string, string> = {
   '💾 Updating': '💾 更新',
 };
 
+const GRAFANA_OPTIONS_ES: Record<string, string> = {
+  true: 'Sí',
+  false: 'No',
+  yes: 'Sí',
+  no: 'No',
+  all: 'Todo',
+  All: 'Todo',
+  total: 'Total',
+  Total: 'Total',
+  Day: 'Diario',
+  day: 'Diario',
+  Week: 'Semanal',
+  week: 'Semanal',
+  Month: 'Mensual',
+  month: 'Mensual',
+  Quarter: 'Trimestral',
+  quarter: 'Trimestral',
+  Year: 'Anual',
+  year: 'Anual',
+  AC: 'AC',
+  DC: 'DC',
+  rated: 'nominal',
+  ideal: 'ideal',
+  '5m': '5 min',
+  '15m': '15 min',
+  '30m': '30 min',
+  '1h': '1 h',
+  '3h': '3 h',
+  '6h': '6 h',
+  'slope-adjusted': 'Ajustado por pendiente',
+  'by distance': 'Por distancia',
+  '🚗 Driving': '🚗 Conducción',
+  '🔋 Charging': '🔋 Carga',
+  '🅿️ Parking': '🅿️ Estacionado',
+  '❓ Missing': '❓ Faltante',
+  '💾 Updating': '💾 Actualizando',
+};
+
 export function translateGrafanaOption(lang: Lang, raw: string): string {
-  if (lang !== 'zh' || !raw) return raw;
+  if ((lang !== 'zh' && lang !== 'es') || !raw) return raw;
   const iv = /^(\d+\/\d+)\s+of\s+interval$/i.exec(raw.trim());
-  if (iv) return `窗口 ${iv[1]}`;
-  return GRAFANA_OPTIONS_ZH[raw] || translateGrafanaLabel(lang, raw);
+  if (iv) return lang === 'es' ? `Intervalo ${iv[1]}` : `窗口 ${iv[1]}`;
+  const dict = lang === 'es' ? GRAFANA_OPTIONS_ES : GRAFANA_OPTIONS_ZH;
+  return dict[raw] || translateGrafanaLabel(lang, raw);
 }
 
 export function translateTimeFromBadge(lang: Lang, tf?: string | null): string {
   if (!tf) return '';
-  if (lang !== 'zh') return tf;
+  if (lang !== 'zh' && lang !== 'es') return tf;
   const r = tf.replace(/^now-/, '').trim();
-  const map: Record<string, string> = {
-    '6h': '近6小时',
-    '24h': '近24小时',
-    '7d': '近7天',
-    '30d': '近30天',
-    '90d': '近90天',
-    '3M': '近3个月',
-    '6M': '近6个月',
-    '1y': '近1年',
-    '10y': '全部历史',
-  };
+  const map: Record<string, string> =
+    lang === 'es'
+      ? {
+          '6h': 'Últimas 6 h',
+          '24h': 'Últimas 24 h',
+          '7d': 'Últimos 7 días',
+          '30d': 'Últimos 30 días',
+          '90d': 'Últimos 90 días',
+          '3M': 'Últimos 3 meses',
+          '6M': 'Últimos 6 meses',
+          '1y': 'Último año',
+          '10y': 'Todo el historial',
+        }
+      : {
+          '6h': '近6小时',
+          '24h': '近24小时',
+          '7d': '近7天',
+          '30d': '近30天',
+          '90d': '近90天',
+          '3M': '近3个月',
+          '6M': '近6个月',
+          '1y': '近1年',
+          '10y': '全部历史',
+        };
   return map[r] || tf;
 }
 
@@ -1641,10 +2650,46 @@ const DESC_PHRASES_ZH: [RegExp, string][] = [
   [/The battery capacity is estimated based on.*$/is, '电池可用容量根据单次较长充电过程充入电量与续航变化动态估算。'],
 ];
 
+const DESC_PHRASES_ES: [RegExp, string][] = [
+  [/\*\*Usable \(now\)\*\* is the estimated current battery capacity.*$/is, '**Útil (actual)** es la capacidad actual estimada de la batería a partir de las últimas 10 cargas largas; **Útil (nueva)** es la capacidad inicial estimada desde que se empezó a registrar. Puedes indicar en Ajustes la capacidad útil conocida de la batería nueva para mejorar la estimación de degradación.'],
+  [/"Logged" is the distance traveled that is saved on TeslaMate database\..*$/is, '«Registrado» es la distancia recorrida guardada en la base de datos de TeslaMate; «Kilometraje» es el incremento real del odómetro del vehículo. La diferencia representa los tramos que no se pudieron registrar por desconexión, reinicio o falta de cobertura.'],
+  [/If there are too many incomplete charges.*$/is, 'Si hay demasiadas cargas sin finalizar que llevan tiempo abiertas, puedes completarlas o limpiarlas desde Ajustes → Avanzado.'],
+  [/If there are too many incomplete drives.*$/is, 'Si hay demasiados trayectos sin finalizar que llevan tiempo abiertos, puedes cerrarlos o limpiarlos desde Ajustes → Avanzado.'],
+  [/From here you can check if you have\s+incomplete data of \*\*Drives\*\*/is, 'Desde aquí puedes comprobar si hay **trayectos** incompletos (sin hora de fin). Si hay registros sin cerrar, puedes repararlos desde Ajustes → Avanzado → Mantenimiento de datos o consultar la [guía oficial de reparación manual](https://docs.teslamate.org/docs/maintenance/manually_fixing_data).'],
+  [/From here you can check if you have\s+incomplete data of \*\*Charges\*\*/is, 'Desde aquí puedes comprobar si hay **cargas** incompletas (sin hora de fin). Si hay registros sin cerrar, puedes repararlos desde Ajustes → Avanzado → Mantenimiento de datos o consultar la [guía oficial de reparación manual](https://docs.teslamate.org/docs/maintenance/manually_fixing_data).'],
+  [/enable tracking planning and execution statistics/is, 'Para activar las estadísticas de planificación y ejecución SQL, consulta la [documentación oficial de pg_stat_statements](https://docs.teslamate.org/docs/development#enable-pg_stat_statements-to-collect-query-statistics).'],
+  [/This dashboard is meant to have a look of the Battery health/is, 'Este panel evalúa el estado de salud de la batería a partir del historial registrado por TeslaMate; cuantos más datos haya, más precisas serán las estimaciones de degradación y capacidad.'],
+  [/# of Charging cycles" is estimated by dividing/is, 'El número de ciclos equivalentes se estima dividiendo la energía total añadida entre la capacidad útil de la batería nueva; el consumo real (en marcha y estacionado) y la eficiencia de autonomía reflejan la salud a largo plazo.'],
+  [/Derived Rated Efficiency that TeslaMate calculates/is, 'Eficiencia nominal derivada que TeslaMate calcula a partir del historial de cargas; con más datos, la conversión es más precisa y permite estimar la capacidad máxima y la autonomía actual.'],
+  [/Browse your charges by Geofence, Location, Type, Cost and Duration/is, 'Filtra las cargas por geocerca, ubicación, tipo, coste y duración para obtener la energía añadida, el gasto y el coste medio por kWh.'],
+  [/Only End Battery Level of last Charging Process considered/is, 'En cargas contiguas solo se tiene en cuenta el nivel final de la última carga para analizar la distribución de niveles de batería.'],
+  [/Only Start Battery Level of first Charging Process considered/is, 'En cargas contiguas solo se tiene en cuenta el nivel inicial de la primera carga para analizar la distribución de niveles bajos previos a la carga.'],
+  [/Open \*\*Drives\*\* or \*\*Charges\*\* can be active sessions/is, 'Los **trayectos** o **cargas** abiertos pueden corresponder a sesiones en curso; si son restos anómalos, repáralos desde Ajustes → Avanzado → Mantenimiento de datos.'],
+  [/These statistics can help you evaluate the efficiency of your indexes/is, 'Estas estadísticas ayudan a evaluar la eficiencia de los índices de PostgreSQL; revisa esta tabla si hay fragmentación o escaneos secuenciales frecuentes.'],
+  [/Shared Buffers:.*amount of memory PostgreSQL/is, 'Búferes compartidos: memoria que PostgreSQL usa para almacenar en caché páginas de datos e índices de acceso frecuente.'],
+  [/^\(Range lost while driving \* Efficiency\)/is, '(Autonomía perdida en conducción × eficiencia de referencia del vehículo) / distancia registrada'],
+  [/^\(Range lost \* Efficiency\)/is, '(Autonomía total perdida × eficiencia de referencia del vehículo) / distancia registrada'],
+  [/^Distance of all logged drives$/is, 'Distancia total de todos los trayectos registrados en el periodo seleccionado'],
+  [/^Average consumption over time grouped by time interval$/is, 'Evolución del consumo neto medio agrupado por intervalo temporal'],
+  [/^Net consumption grouped by the average speed/is, 'Distribución del consumo neto agrupado por tramos de velocidad media de cada trayecto'],
+  [/Shows how much energy has been recovered through regenerative braking/is, 'Muestra la energía recuperada mediante el frenado regenerativo; esa energía ya se descuenta en el consumo neto.'],
+  [/^Only distinguishes between online, offline and asleep\.$/is, 'Solo distingue entre los estados básicos en línea, sin conexión y dormido.'],
+  [/^based on any data ever recorded\.$/is, 'Calculado con todos los datos de estado disponibles en la base de datos.'],
+  [/^The average is calculated from 15-minute buckets/is, 'La media se calcula con intervalos de 15 minutos; la cobertura indica la proporción del periodo con datos de temperatura registrados.'],
+  [/^For each day the thin line runs from the lowest/is, 'La línea fina de cada día va del valor mínimo al máximo y la barra gruesa cubre del percentil 15 al 85 (70 % de las muestras); la línea roja indica la cobertura de muestras del día.'],
+  [/^Shared visit data for this car and the selected time range/is, 'Fuente común de visitas del vehículo y periodo seleccionados, reutilizada por los paneles de resumen, países y ciudades.'],
+  [/^Blue: route driven in the selected time range/is, 'En azul, la ruta recorrida en el periodo seleccionado; los puntos naranjas marcan inicios, fines o ciudades visitadas. Pasa el cursor para ver los días de estancia.'],
+  [/^Click a city to list every day you were there\.$/is, 'Haz clic en una ciudad de la tabla para desplegar todos los días en que estuviste allí.'],
+  [/^Days in the selected city for the car/is, 'Muestra cada día en que el vehículo estuvo en la ciudad seleccionada; haz clic en una fecha para ver los trayectos de ese día.'],
+  [/Based on the actual consumption divided by.*$/is, 'Eficiencia de conducción calculada a partir del consumo real dividido por el cambio neto de energía de la batería.'],
+  [/The battery capacity is estimated based on.*$/is, 'La capacidad útil de la batería se estima dinámicamente a partir de la energía añadida y el cambio de autonomía en cargas largas.'],
+];
+
 export function translatePanelDescription(lang: Lang, raw: string): string {
-  if (lang !== 'zh' || !raw) return raw;
-  for (const [re, zh] of DESC_PHRASES_ZH) {
-    if (re.test(raw)) return zh;
+  if ((lang !== 'zh' && lang !== 'es') || !raw) return raw;
+  const phrases = lang === 'es' ? DESC_PHRASES_ES : DESC_PHRASES_ZH;
+  for (const [re, text] of phrases) {
+    if (re.test(raw)) return text;
   }
   return raw;
 }

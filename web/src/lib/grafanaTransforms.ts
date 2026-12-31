@@ -956,7 +956,7 @@ export function formatGrafanaValue(
   decimals?: number,
   settings?: GlobalSettings,
   mappings?: any[],
-  lang?: 'en' | 'zh'
+  lang?: 'en' | 'zh' | 'es'
 ): string {
   const mapped = applyValueMappings(val, mappings);
   if (mapped) return mapped.text;
@@ -969,7 +969,9 @@ export function formatGrafanaValue(
       val === 'true' ||
       val === 'on' ||
       (typeof val === 'number' ? val !== 0 : Number(val) > 0);
-    return lang === 'zh' ? (b ? '开' : '关') : b ? 'On' : 'Off';
+    if (lang === 'zh') return b ? '开' : '关';
+    if (lang === 'es') return b ? 'Sí' : 'No';
+    return b ? 'On' : 'Off';
   }
 
   if (typeof val === 'string') {
@@ -1032,12 +1034,17 @@ export function formatGrafanaValue(
       const abs = Math.abs(num);
       if (abs > 0 && abs < 1) {
         const subSecs = Math.max(1, Math.round(abs * 60));
-        return lang === 'zh' ? `${sign}${subSecs} 秒` : `${sign}${subSecs} s`;
+        if (lang === 'zh') return `${sign}${subSecs} 秒`;
+        return `${sign}${subSecs} s`;
       }
       const mins = Math.round(abs);
       if (lang === 'zh') {
         if (mins >= 60) return `${sign}${Math.floor(mins / 60)}时 ${mins % 60}分`;
         return `${sign}${mins} 分`;
+      }
+      if (lang === 'es') {
+        if (mins >= 60) return `${sign}${Math.floor(mins / 60)} h ${mins % 60} min`;
+        return `${sign}${mins} min`;
       }
       if (mins >= 60) return `${sign}${Math.floor(mins / 60)}h ${mins % 60}m`;
       return `${sign}${mins} min`;
@@ -1074,6 +1081,12 @@ export function formatGrafanaValue(
         if (h > 0) return `${sign}${h}时 ${m}分`;
         if (secs < 60) return `${sign}${secs}秒`;
         return `${sign}${m}分`;
+      }
+      if (lang === 'es') {
+        if (d > 0) return `${sign}${d} d ${h} h`;
+        if (h > 0) return `${sign}${h} h ${m} min`;
+        if (secs < 60) return `${sign}${secs} s`;
+        return `${sign}${m} min`;
       }
       if (d > 0) return `${sign}${d}d ${h}h`;
       if (h > 0) return `${sign}${h}h ${m}m`;

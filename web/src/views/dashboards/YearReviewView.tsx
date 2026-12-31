@@ -14,7 +14,7 @@ import { StatPanel } from '../../components/GrafanaWidgets';
 import { useThemeColors } from '../../lib/themeStore';
 import { ShareCardModal } from '../../components/ShareCardModal';
 import { ShareCardData } from '../../lib/shareCard';
-import { Lang, t } from '../../lib/i18n';
+import { Lang, pickLang, t } from '../../lib/i18n';
 import { persistReviewYear, resolveSavedReviewYear } from '../../lib/timeRangePrefs';
 
 interface Props {
@@ -93,7 +93,7 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
       ],
       series: [
         {
-          name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`,
+          name: pickLang(lang, `里程 (${uLen})`, `Dist (${uLen})`, `Distancia (${uLen})`),
           type: 'bar',
           barMaxWidth: 26,
           itemStyle: { color: c.palette[0], borderRadius: [4, 4, 0, 0] },
@@ -114,9 +114,9 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
   const splitChartOption = useMemo(() => {
     if (!rep) return {};
     const labelMap: Record<string, string> = {
-      home: lang === 'zh' ? '家充' : 'Home',
-      supercharger: lang === 'zh' ? '超充' : 'Supercharger',
-      other: lang === 'zh' ? '其他' : 'Other',
+      home: pickLang(lang, '家充', 'Home', 'En casa'),
+      supercharger: pickLang(lang, '超充', 'Supercharger', 'Supercargador'),
+      other: pickLang(lang, '其他', 'Other', 'Otro'),
     };
     return {
       tooltip: { trigger: 'item' },
@@ -138,21 +138,21 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
   const shareData = useMemo<ShareCardData | null>(() => {
     if (!rep) return null;
     return {
-      eyebrow: lang === 'zh' ? `${rep.year} 年度出行回顾` : `${rep.year} Year in Review`,
+      eyebrow: pickLang(lang, `${rep.year} 年度出行回顾`, `${rep.year} Year in Review`, `Resumen anual ${rep.year}`),
       title: carName,
-      subtitle: `${rep.overview.active_days} ${lang === 'zh' ? '天出行' : 'active days'} · ${rep.overview.longest_streak_days} ${lang === 'zh' ? '天连续' : 'day streak'}`,
+      subtitle: `${rep.overview.active_days} ${pickLang(lang, '天出行', 'active days', 'días activos')} · ${rep.overview.longest_streak_days} ${pickLang(lang, '天连续', 'day streak', 'días seguidos')}`,
       badge: String(rep.year),
       bars: rep.monthly.map((m) => ({
         label: m.month.slice(5),
         value: uLen === 'mi' ? m.distance_km / 1.609344 : m.distance_km,
       })),
       stats: [
-        { label: lang === 'zh' ? '全年里程' : 'Distance', value: fmtLen(rep.overview.distance_km, uLen, 0), accent: true },
-        { label: lang === 'zh' ? '总行程数' : 'Drives', value: String(rep.overview.drive_count) },
-        { label: lang === 'zh' ? '平均能耗' : 'Efficiency', value: `${(uLen === 'mi' ? rep.overview.efficiency_wh_km * 1.609344 : rep.overview.efficiency_wh_km).toFixed(0)} Wh/${uLen}` },
-        { label: lang === 'zh' ? '充入电量' : 'Added', value: `${rep.overview.energy_added_kwh.toFixed(0)} kWh` },
-        { label: lang === 'zh' ? '电费总计' : 'Charge Cost', value: rep.overview.total_cost.toFixed(2) },
-        { label: lang === 'zh' ? '电池健康' : 'Battery SoH', value: rep.battery_snapshot.health_pct != null ? `${rep.battery_snapshot.health_pct.toFixed(1)}%` : '—' },
+        { label: pickLang(lang, '全年里程', 'Distance', 'Distancia anual'), value: fmtLen(rep.overview.distance_km, uLen, 0), accent: true },
+        { label: pickLang(lang, '总行程数', 'Drives', 'Trayectos'), value: String(rep.overview.drive_count) },
+        { label: pickLang(lang, '平均能耗', 'Efficiency', 'Eficiencia'), value: `${(uLen === 'mi' ? rep.overview.efficiency_wh_km * 1.609344 : rep.overview.efficiency_wh_km).toFixed(0)} Wh/${uLen}` },
+        { label: pickLang(lang, '充入电量', 'Added', 'Añadido'), value: `${rep.overview.energy_added_kwh.toFixed(0)} kWh` },
+        { label: pickLang(lang, '电费总计', 'Charge Cost', 'Coste de carga'), value: rep.overview.total_cost.toFixed(2) },
+        { label: pickLang(lang, '电池健康', 'Battery SoH', 'SoH de batería'), value: rep.battery_snapshot.health_pct != null ? `${rep.battery_snapshot.health_pct.toFixed(1)}%` : '—' },
       ],
       footerLeft: 'TeslaMate-RS',
       footerRight: `${rep.year} Annual Recap`,
@@ -162,7 +162,7 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
   if (!prefs.year_review_enabled) {
     return (
       <div class="notification is-info is-light is-size-7">
-        {lang === 'zh' ? '年度回顾功能已在设置中关闭。' : 'Year in Review is disabled in Settings.'}
+        {pickLang(lang, '年度回顾功能已在设置中关闭。', 'Year in Review is disabled in Settings.', 'El resumen anual está desactivado en Ajustes.')}
       </div>
     );
   }
@@ -204,7 +204,7 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
         <>
           <div class="columns is-mobile is-multiline mb-0" style={{ marginLeft: 0, marginRight: 0 }}>
             <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.distance')} value={fmtLen(rep.overview.distance_km, uLen, 0)} color={c.palette[0]} /></div>
-            <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.drives')} value={`${rep.overview.drive_count}`} sub={lang === 'zh' ? `累计 ${Math.round(rep.overview.drive_duration_min / 60)} 小时` : `${Math.round(rep.overview.drive_duration_min / 60)} h`} /></div>
+            <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.drives')} value={`${rep.overview.drive_count}`} sub={pickLang(lang, `累计 ${Math.round(rep.overview.drive_duration_min / 60)} 小时`, `${Math.round(rep.overview.drive_duration_min / 60)} h`, `${Math.round(rep.overview.drive_duration_min / 60)} h`)} /></div>
             <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'yr.active_days')} value={`${rep.overview.active_days}`} sub={`${t(lang, 'yr.streak')}: ${rep.overview.longest_streak_days}d`} /></div>
             <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.energy')} value={`${(uLen === 'mi' ? rep.overview.efficiency_wh_km * 1.609344 : rep.overview.efficiency_wh_km).toFixed(0)} Wh/${uLen}`} color={c.palette[1]} /></div>
             <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.added')} value={`${rep.overview.energy_added_kwh.toFixed(0)} kWh`} sub={`${rep.overview.charge_count}×`} /></div>
@@ -214,13 +214,13 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
           <div class="columns mb-0" style={{ marginLeft: 0, marginRight: 0 }}>
             <div class="column is-7" style={{ minWidth: 0 }}>
               <div class="gf-panel" style={{ height: '100%' }}>
-                <div class="gf-panel-title">{lang === 'zh' ? '各月里程与能耗' : 'Monthly Distance & Efficiency'}</div>
+                <div class="gf-panel-title">{pickLang(lang, '各月里程与能耗', 'Monthly Distance & Efficiency', 'Distancia y eficiencia mensual')}</div>
                 <LazyEChart height={250} lang={lang} option={monthChartOption} />
               </div>
             </div>
             <div class="column is-5" style={{ minWidth: 0 }}>
               <div class="gf-panel" style={{ height: '100%' }}>
-                <div class="gf-panel-title">{lang === 'zh' ? '充电渠道分布' : 'Charging Split'}</div>
+                <div class="gf-panel-title">{pickLang(lang, '充电渠道分布', 'Charging Split', 'Distribución de cargas')}</div>
                 <LazyEChart height={250} lang={lang} option={splitChartOption} />
               </div>
             </div>
@@ -233,7 +233,7 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
                 <table class="table is-narrow is-fullwidth is-size-7 mb-0">
                   <tbody>
                     <tr>
-                      <th>{lang === 'zh' ? '单次最长行程' : 'Longest Drive'}</th>
+                      <th>{pickLang(lang, '单次最长行程', 'Longest Drive', 'Trayecto más largo')}</th>
                       <td class="is-tabular">
                         {rep.records.longest_drive_km != null ? (
                           rep.records.longest_drive_id ? (
@@ -247,27 +247,27 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
                       </td>
                     </tr>
                     <tr>
-                      <th>{lang === 'zh' ? '最多里程月份' : 'Busiest Month'}</th>
+                      <th>{pickLang(lang, '最多里程月份', 'Busiest Month', 'Mes con más distancia')}</th>
                       <td class="is-tabular">
                         {rep.records.busiest_month ? `${rep.records.busiest_month} (${fmtLen(rep.records.busiest_month_km, uLen, 0)})` : '—'}
                       </td>
                     </tr>
                     <tr>
-                      <th>{lang === 'zh' ? '最多里程日期' : 'Busiest Day'}</th>
+                      <th>{pickLang(lang, '最多里程日期', 'Busiest Day', 'Día con más distancia')}</th>
                       <td class="is-tabular">
                         {rep.records.busiest_day ? `${rep.records.busiest_day} (${fmtLen(rep.records.busiest_day_km, uLen, 0)})` : '—'}
                       </td>
                     </tr>
                     <tr>
-                      <th>{lang === 'zh' ? '最高车速' : 'Top Speed'}</th>
+                      <th>{pickLang(lang, '最高车速', 'Top Speed', 'Velocidad máxima')}</th>
                       <td class="is-tabular">{rep.records.top_speed_kmh != null ? `${fmtLen(rep.records.top_speed_kmh, uLen, 0)}/h` : '—'}</td>
                     </tr>
                     <tr>
-                      <th>{lang === 'zh' ? '最快充电峰值' : 'Fastest Charge'}</th>
+                      <th>{pickLang(lang, '最快充电峰值', 'Fastest Charge', 'Carga más rápida')}</th>
                       <td class="is-tabular">{rep.records.fastest_charge_kw != null ? `${rep.records.fastest_charge_kw} kW` : '—'}</td>
                     </tr>
                     <tr>
-                      <th>{lang === 'zh' ? '温差范围' : 'Temperature Span'}</th>
+                      <th>{pickLang(lang, '温差范围', 'Temperature Span', 'Rango de temperatura')}</th>
                       <td class="is-tabular">
                         {fmtTemp(rep.records.coldest_temp_c, uTemp)} ~ {fmtTemp(rep.records.hottest_temp_c, uTemp)}
                       </td>
@@ -283,13 +283,13 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
                 <table class="table is-narrow is-fullwidth is-size-7 mb-0">
                   <tbody>
                     <tr>
-                      <th>{lang === 'zh' ? '年内可用容量' : 'Year Capacity'}</th>
+                      <th>{pickLang(lang, '年内可用容量', 'Year Capacity', 'Capacidad del año')}</th>
                       <td class="is-tabular">
                         {rep.battery_snapshot.start_kwh != null ? `${rep.battery_snapshot.start_kwh.toFixed(1)}` : '—'} → {rep.battery_snapshot.end_kwh != null ? `${rep.battery_snapshot.end_kwh.toFixed(1)} kWh` : '—'}
                       </td>
                     </tr>
                     <tr>
-                      <th>{lang === 'zh' ? '当前健康度' : 'Current SoH'}</th>
+                      <th>{pickLang(lang, '当前健康度', 'Current SoH', 'SoH actual')}</th>
                       <td class="is-tabular">{rep.battery_snapshot.health_pct != null ? `${rep.battery_snapshot.health_pct.toFixed(1)}%` : '—'}</td>
                     </tr>
                     <tr>
@@ -320,22 +320,22 @@ export function YearReviewView({ carId, carName, settings, prefs, lang, onOpenDr
               <table class="table is-narrow is-striped is-fullwidth is-size-7 mb-0 tm-resp-table">
                 <thead>
                   <tr>
-                    <th>{lang === 'zh' ? '地点' : 'Place'}</th>
-                    <th>{lang === 'zh' ? '到达次数' : 'Arrivals'}</th>
-                    <th>{lang === 'zh' ? '累计停留' : 'Stay'}</th>
-                    <th>{lang === 'zh' ? '充电量' : 'Energy'}</th>
+                    <th>{pickLang(lang, '地点', 'Place', 'Lugar')}</th>
+                    <th>{pickLang(lang, '到达次数', 'Arrivals', 'Llegadas')}</th>
+                    <th>{pickLang(lang, '累计停留', 'Stay', 'Estancia')}</th>
+                    <th>{pickLang(lang, '充电量', 'Energy', 'Energía')}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {rep.top_places.map((p, i) => (
                     <tr key={i}>
-                      <td data-label={lang === 'zh' ? '地点' : 'Place'}>
+                      <td data-label={pickLang(lang, '地点', 'Place', 'Lugar')}>
                         {p.pinned_home && <span class="tag is-link is-light is-small mr-1">{t(lang, 'place.home_badge')}</span>}
                         {p.name}
                       </td>
-                      <td data-label={lang === 'zh' ? '到达次数' : 'Arrivals'} class="is-tabular">{p.arrivals}</td>
-                      <td data-label={lang === 'zh' ? '累计停留' : 'Stay'} class="is-tabular">{p.total_stay_hours.toFixed(1)} h</td>
-                      <td data-label={lang === 'zh' ? '充电量' : 'Energy'} class="is-tabular">{p.charge_energy_kwh.toFixed(1)} kWh</td>
+                      <td data-label={pickLang(lang, '到达次数', 'Arrivals', 'Llegadas')} class="is-tabular">{p.arrivals}</td>
+                      <td data-label={pickLang(lang, '累计停留', 'Stay', 'Estancia')} class="is-tabular">{p.total_stay_hours.toFixed(1)} h</td>
+                      <td data-label={pickLang(lang, '充电量', 'Energy', 'Energía')} class="is-tabular">{p.charge_energy_kwh.toFixed(1)} kWh</td>
                     </tr>
                   ))}
                 </tbody>

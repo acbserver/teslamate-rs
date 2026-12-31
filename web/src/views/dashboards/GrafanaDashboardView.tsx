@@ -16,7 +16,7 @@ import {
   reduceColumnValues,
   resolveFieldConfig,
 } from '../../lib/grafanaTransforms';
-import { Lang, t, translateGrafanaLabel, translateGrafanaOption } from '../../lib/i18n';
+import { Lang, pickLang, t, translateGrafanaLabel, translateGrafanaOption } from '../../lib/i18n';
 import {
   formatTimeRangeLabel,
   persistDashboardVars,
@@ -849,7 +849,7 @@ export function GrafanaDashboardView({
         <span>
           {visiblePanelCount} {t(lang, 'common.panels')} ·{' '}
           {activeQres.cached
-            ? `${activeQState.clientMs} ms · ${t(lang, 'common.cached')} (${lang === 'zh' ? '原' : 'orig'} ${activeQres.elapsed_ms} ms)`
+            ? `${activeQState.clientMs} ms · ${t(lang, 'common.cached')} (${pickLang(lang, '原', 'orig', 'orig')} ${activeQres.elapsed_ms} ms)`
             : `${activeQres.elapsed_ms} ms`}
         </span>
       );
@@ -878,7 +878,7 @@ export function GrafanaDashboardView({
             style={{ gap: '0.65rem' }}
           >
             {isDriveDetail && (
-              <div class="gf-mode-switch" role="tablist" aria-label={lang === 'zh' ? '行程分析模式' : 'Drive mode'}>
+              <div class="gf-mode-switch" role="tablist" aria-label={pickLang(lang, '行程分析模式', 'Drive mode', 'Modo de trayecto')}>
                 <button
                   type="button"
                   role="tab"
@@ -895,7 +895,7 @@ export function GrafanaDashboardView({
                     }
                   }}
                 >
-                  {lang === 'zh' ? '单次行程' : 'Single Drive'}
+                  {pickLang(lang, '单次行程', 'Single Drive', 'Trayecto individual')}
                 </button>
                 <button
                   type="button"
@@ -904,7 +904,7 @@ export function GrafanaDashboardView({
                   class={`gf-mode-tab ${isAggregateDriveMode ? 'is-active' : ''}`}
                   onClick={() => setVars((prev) => ({ ...prev, drive_id: 'all' }))}
                 >
-                  {lang === 'zh' ? '时段合并合计' : 'Period Aggregate'}
+                  {pickLang(lang, '时段合并合计', 'Period Aggregate', 'Agregado del periodo')}
                 </button>
               </div>
             )}
@@ -915,6 +915,10 @@ export function GrafanaDashboardView({
                     ? isDriveDetail
                       ? `选择行程 (${detailOptions.length}):`
                       : `选择充电 (${detailOptions.length}):`
+                    : lang === 'es'
+                    ? isDriveDetail
+                      ? `Trayecto (${detailOptions.length}):`
+                      : `Carga (${detailOptions.length}):`
                     : isDriveDetail
                     ? `Drive (${detailOptions.length}):`
                     : `Charge (${detailOptions.length}):`}
@@ -923,6 +927,8 @@ export function GrafanaDashboardView({
                   <span class="tag is-link is-light is-size-7 is-tabular">
                     {lang === 'zh'
                       ? `已合并所选时间段全部 ${detailOptions.length} 次行程`
+                      : lang === 'es'
+                      ? `Agregando ${detailOptions.length} trayectos del periodo`
                       : `Aggregating ${detailOptions.length} drives in range`}
                   </span>
                 ) : (
@@ -930,7 +936,7 @@ export function GrafanaDashboardView({
                   <button
                     type="button"
                     class="button is-small mb-0"
-                    aria-label={lang === 'zh' ? '上一条' : 'Previous'}
+                    aria-label={pickLang(lang, '上一条', 'Previous', 'Anterior')}
                     disabled={detailLoading || curDetailIdx <= 0}
                     onClick={() => {
                       if (curDetailIdx > 0) {
@@ -955,9 +961,7 @@ export function GrafanaDashboardView({
                         <option value="">
                           {detailLoading
                             ? t(lang, 'common.loading')
-                            : lang === 'zh'
-                            ? '该时间段无记录'
-                            : 'No records'}
+                            : pickLang(lang, '该时间段无记录', 'No records', 'Sin registros')}
                         </option>
                       ) : (
                         detailOptions.map((o) => (
@@ -983,7 +987,7 @@ export function GrafanaDashboardView({
                   <button
                     type="button"
                     class="button is-small mb-0"
-                    aria-label={lang === 'zh' ? '下一条' : 'Next'}
+                    aria-label={pickLang(lang, '下一条', 'Next', 'Siguiente')}
                     disabled={detailLoading || curDetailIdx < 0 || curDetailIdx >= detailOptions.length - 1}
                     onClick={() => {
                       if (curDetailIdx >= 0 && curDetailIdx < detailOptions.length - 1) {
@@ -1000,7 +1004,7 @@ export function GrafanaDashboardView({
                         class="button is-small mb-0"
                         href={apiUrl(`/api/drives/${encodeURIComponent(activeDriveId)}/gpx`)}
                         download={`teslamate-drive-${activeDriveId}.gpx`}
-                        title={lang === 'zh' ? '导出本次行程 GPX 轨迹 (WGS-84)' : 'Export this drive as GPX track (WGS-84)'}
+                        title={pickLang(lang, '导出本次行程 GPX 轨迹 (WGS-84)', 'Export this drive as GPX track (WGS-84)', 'Exportar este trayecto como GPX (WGS-84)')}
                         style={{ gap: '0.25rem' }}
                       >
                         <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -1101,6 +1105,10 @@ export function GrafanaDashboardView({
                     ? uid === 'Y8upc6ZRk'
                       ? `导出当前范围及筛选行程 CSV (${csvRangeLabel})`
                       : `导出当前范围及筛选充电 CSV (${csvRangeLabel})`
+                    : lang === 'es'
+                    ? uid === 'Y8upc6ZRk'
+                      ? `Exportar trayectos filtrados como CSV (${csvRangeLabel})`
+                      : `Exportar cargas filtradas como CSV (${csvRangeLabel})`
                     : uid === 'Y8upc6ZRk'
                     ? `Export filtered drives as CSV (${csvRangeLabel})`
                     : `Export filtered charges as CSV (${csvRangeLabel})`
@@ -1154,6 +1162,10 @@ export function GrafanaDashboardView({
             ? isDriveDetail
               ? '所选时间范围内暂无行程记录，请尝试切换更长的时间范围。'
               : '所选时间范围内暂无充电记录，请尝试切换更长的时间范围。'
+            : lang === 'es'
+            ? isDriveDetail
+              ? 'No hay trayectos en el intervalo seleccionado.'
+              : 'No hay cargas en el intervalo seleccionado.'
             : isDriveDetail
             ? 'No drives in the selected time range.'
             : 'No charges in the selected time range.'}

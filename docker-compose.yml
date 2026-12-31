@@ -42,7 +42,7 @@ services:
     mem_limit: 192m
 
   teslamate-rs:
-    image: ghcr.io/elvin-li/teslamate-rs:latest
+    image: ghcr.io/acbserver/teslamate-rs:es
     build: .
     container_name: teslamate-rs
     restart: unless-stopped

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { DayTimeline, featureApi, isAbortError, localTzOffsetMins } from '../lib/api';
-import { Lang, t } from '../lib/i18n';
+import { Lang, pickLang, t } from '../lib/i18n';
 import { useEscapeKey } from '../lib/a11y';
 
 interface Props {
@@ -42,6 +42,7 @@ function fmtDur(min: number, lang: Lang): string {
   const h = Math.floor(total / 60);
   const m = total % 60;
   if (lang === 'zh') return h > 0 ? `${h}小时${m}分` : `${m}分`;
+  if (lang === 'es') return h > 0 ? `${h} h ${m} min` : `${m} min`;
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
@@ -88,11 +89,11 @@ export function DayTimelineDrawer({
   }, [carId, date]);
 
   const kindLabel = (k: string) => {
-    if (k === 'driving') return lang === 'zh' ? '行驶' : 'Driving';
-    if (k === 'charging') return lang === 'zh' ? '充电' : 'Charging';
-    if (k === 'online') return lang === 'zh' ? '在线待机' : 'Online';
-    if (k === 'asleep') return lang === 'zh' ? '休眠' : 'Asleep';
-    return lang === 'zh' ? '离线' : 'Offline';
+    if (k === 'driving') return pickLang(lang, '行驶', 'Driving', 'Conduciendo');
+    if (k === 'charging') return pickLang(lang, '充电', 'Charging', 'Cargando');
+    if (k === 'online') return pickLang(lang, '在线待机', 'Online', 'En línea');
+    if (k === 'asleep') return pickLang(lang, '休眠', 'Asleep', 'Dormido');
+    return pickLang(lang, '离线', 'Offline', 'Sin conexión');
   };
 
   return (
@@ -111,7 +112,7 @@ export function DayTimelineDrawer({
               <button
                 type="button"
                 class="button is-small"
-                aria-label={lang === 'zh' ? '前一天' : 'Previous day'}
+                aria-label={pickLang(lang, '前一天', 'Previous day', 'Día anterior')}
                 onClick={() => setDate((d) => shiftDate(d, -1))}
               >
                 ‹
@@ -129,7 +130,7 @@ export function DayTimelineDrawer({
               <button
                 type="button"
                 class="button is-small"
-                aria-label={lang === 'zh' ? '后一天' : 'Next day'}
+                aria-label={pickLang(lang, '后一天', 'Next day', 'Día siguiente')}
                 onClick={() => setDate((d) => shiftDate(d, 1))}
               >
                 ›

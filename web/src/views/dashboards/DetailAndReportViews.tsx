@@ -29,7 +29,7 @@ import { OsmMap, StatPanel } from '../../components/GrafanaWidgets';
 import { ShareCardModal } from '../../components/ShareCardModal';
 import { ShareCardData } from '../../lib/shareCard';
 import { TpmsChassisWidget } from '../../components/TeslaIcons';
-import { Lang, t } from '../../lib/i18n';
+import { Lang, pickLang, t } from '../../lib/i18n';
 import { useEscapeKey } from '../../lib/a11y';
 import { persistReportMonth, resolveSavedReportMonth } from '../../lib/timeRangePrefs';
 
@@ -230,7 +230,7 @@ export function DriveDetailPanel({
       ],
       series: [
         {
-          name: lang === 'zh' ? `车速 (${uLen}/h)` : `Speed (${uLen}/h)`,
+          name: pickLang(lang, `车速 (${uLen}/h)`, `Speed (${uLen}/h)`, `Velocidad (${uLen}/h)`),
           type: 'line',
           xAxisIndex: 0,
           yAxisIndex: 0,
@@ -239,7 +239,7 @@ export function DriveDetailPanel({
           data: detail.ts.map((ts, i) => [ts, toLen(detail.speed[i], uLen)]),
         },
         {
-          name: lang === 'zh' ? '功率 (kW)' : 'Power (kW)',
+          name: pickLang(lang, '功率 (kW)', 'Power (kW)', 'Potencia (kW)'),
           type: 'line',
           xAxisIndex: 0,
           yAxisIndex: 1,
@@ -248,7 +248,7 @@ export function DriveDetailPanel({
           data: detail.ts.map((ts, i) => [ts, detail.power[i] ?? null]),
         },
         {
-          name: lang === 'zh' ? '电量 (%)' : 'SoC (%)',
+          name: pickLang(lang, '电量 (%)', 'SoC (%)', 'SoC (%)'),
           type: 'line',
           xAxisIndex: 1,
           yAxisIndex: 2,
@@ -257,10 +257,12 @@ export function DriveDetailPanel({
           data: detail.ts.map((ts, i) => [ts, detail.soc[i] ?? null]),
         },
         {
-          name:
-            lang === 'zh'
-              ? `海拔 (${uLen === 'mi' ? 'ft' : 'm'})`
-              : `Elevation (${uLen === 'mi' ? 'ft' : 'm'})`,
+          name: pickLang(
+            lang,
+            `海拔 (${uLen === 'mi' ? 'ft' : 'm'})`,
+            `Elevation (${uLen === 'mi' ? 'ft' : 'm'})`,
+            `Altitud (${uLen === 'mi' ? 'ft' : 'm'})`
+          ),
           type: 'line',
           xAxisIndex: 2,
           yAxisIndex: 3,
@@ -294,7 +296,7 @@ export function DriveDetailPanel({
       },
       series: [
         {
-          name: lang === 'zh' ? '车外' : 'Outside',
+          name: pickLang(lang, '车外', 'Outside', 'Exterior'),
           type: 'line',
           connectNulls: true,
           showSymbol: false,
@@ -302,7 +304,7 @@ export function DriveDetailPanel({
           data: detail.ts.map((ts, i) => [ts, toTemp(detail.outside_temp[i], uTemp)]),
         },
         {
-          name: lang === 'zh' ? '车内' : 'Inside',
+          name: pickLang(lang, '车内', 'Inside', 'Interior'),
           type: 'line',
           connectNulls: true,
           showSymbol: false,
@@ -327,10 +329,12 @@ export function DriveDetailPanel({
         splitLine: { lineStyle: { color: c.grid } },
       },
       series: (['fl', 'fr', 'rl', 'rr'] as const).map((pos, idx) => ({
-        name:
-          lang === 'zh'
-            ? { fl: '左前', fr: '右前', rl: '左后', rr: '右后' }[pos]
-            : pos.toUpperCase(),
+        name: pickLang(
+          lang,
+          { fl: '左前', fr: '右前', rl: '左后', rr: '右后' }[pos],
+          pos.toUpperCase(),
+          { fl: 'DI', fr: 'DD', rl: 'TI', rr: 'TD' }[pos]
+        ),
         type: 'line',
         connectNulls: true,
         showSymbol: true,
@@ -389,10 +393,13 @@ export function DriveDetailPanel({
           <h2 class="title is-5 mb-1">{t(lang, 'detail.drive_title', { id: detail.drive_id })}</h2>
           <p class="is-size-7 has-text-grey">
             {detail.sampled && detail.total_points && detail.total_points > detail.ts.length
-              ? lang === 'zh'
-                ? `已抽样显示 ${detail.ts.length.toLocaleString()} / ${detail.total_points.toLocaleString()} 个点（GPX 导出含全部）`
-                : `Showing ${detail.ts.length.toLocaleString()} sampled of ${detail.total_points.toLocaleString()} points (GPX exports all)`
-              : `${detail.ts.length.toLocaleString()} ${lang === 'zh' ? '个轨迹采样点' : 'telemetry points'}`}
+              ? pickLang(
+                  lang,
+                  `已抽样显示 ${detail.ts.length.toLocaleString()} / ${detail.total_points.toLocaleString()} 个点（GPX 导出含全部）`,
+                  `Showing ${detail.ts.length.toLocaleString()} sampled of ${detail.total_points.toLocaleString()} points (GPX exports all)`,
+                  `Mostrando ${detail.ts.length.toLocaleString()} de ${detail.total_points.toLocaleString()} puntos muestreados (el GPX los exporta todos)`
+                )
+              : `${detail.ts.length.toLocaleString()} ${pickLang(lang, '个轨迹采样点', 'telemetry points', 'puntos de telemetría')}`}
             {detail.start_km != null && detail.end_km != null
               ? ` · ${fmtLen(detail.start_km, uLen, 0)} → ${fmtLen(detail.end_km, uLen, 0)}`
               : ''}
@@ -418,7 +425,7 @@ export function DriveDetailPanel({
             class="button is-small"
             href={apiUrl(`/api/drives/${detail.drive_id}/gpx`)}
             download={`teslamate-drive-${detail.drive_id}.gpx`}
-            title={lang === 'zh' ? '导出本次行程 GPX 轨迹 (WGS-84)' : 'Export this drive as GPX track (WGS-84)'}
+            title={pickLang(lang, '导出本次行程 GPX 轨迹 (WGS-84)', 'Export this drive as GPX track (WGS-84)', 'Exportar este trayecto como pista GPX (WGS-84)')}
             style={{ gap: '0.25rem' }}
           >
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -436,23 +443,23 @@ export function DriveDetailPanel({
 
       <div class="columns is-mobile is-multiline mb-0">
         <div class="column is-3-desktop is-6-mobile"><StatPanel title={t(lang, 'report.distance')} value={fmtLen(detail.distance_km, uLen, 2)} color={c.palette[0]} /></div>
-        <div class="column is-3-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '耗时' : 'Duration'} value={detail.duration_min != null ? `${detail.duration_min} min` : '—'} /></div>
-        <div class="column is-3-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '均速 / 极速' : 'Avg / Max Speed'} value={`${detail.avg_speed_kmh != null ? toLen(detail.avg_speed_kmh, uLen) : '—'} / ${detail.speed_max != null ? toLen(detail.speed_max, uLen) : '—'} ${uLen}/h`} color={c.palette[4]} /></div>
-        <div class="column is-3-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '消耗 / 动能回收' : 'Consumed / Regen'} value={`${detail.energy_consumed_kwh?.toFixed(2) ?? '—'} / ${detail.energy_recovered_kwh?.toFixed(2) ?? '—'} kWh`} color={c.palette[1]} /></div>
+        <div class="column is-3-desktop is-6-mobile"><StatPanel title={pickLang(lang, '耗时', 'Duration', 'Duración')} value={detail.duration_min != null ? `${detail.duration_min} min` : '—'} /></div>
+        <div class="column is-3-desktop is-6-mobile"><StatPanel title={pickLang(lang, '均速 / 极速', 'Avg / Max Speed', 'Vel. media / máx.')} value={`${detail.avg_speed_kmh != null ? toLen(detail.avg_speed_kmh, uLen) : '—'} / ${detail.speed_max != null ? toLen(detail.speed_max, uLen) : '—'} ${uLen}/h`} color={c.palette[4]} /></div>
+        <div class="column is-3-desktop is-6-mobile"><StatPanel title={pickLang(lang, '消耗 / 动能回收', 'Consumed / Regen', 'Consumido / Regen.')} value={`${detail.energy_consumed_kwh?.toFixed(2) ?? '—'} / ${detail.energy_recovered_kwh?.toFixed(2) ?? '—'} kWh`} color={c.palette[1]} /></div>
       </div>
 
       {hoverIdx != null && (
         <div class="notification is-link is-light py-2 px-3 is-size-7 is-tabular mb-0">
-          {new Date(detail.ts[hoverIdx]).toLocaleTimeString()} · {lang === 'zh' ? '车速' : 'Speed'}:{' '}
-          {toLen(detail.speed[hoverIdx], uLen) ?? '—'} {uLen}/h · {lang === 'zh' ? '功率' : 'Power'}:{' '}
-          {detail.power[hoverIdx] ?? '—'} kW · {lang === 'zh' ? '电量' : 'SoC'}: {detail.soc[hoverIdx] ?? '—'}% ·{' '}
-          {lang === 'zh' ? '海拔' : 'Elev'}:{' '}
+          {new Date(detail.ts[hoverIdx]).toLocaleTimeString()} · {pickLang(lang, '车速', 'Speed', 'Velocidad')}:{' '}
+          {toLen(detail.speed[hoverIdx], uLen) ?? '—'} {uLen}/h · {pickLang(lang, '功率', 'Power', 'Potencia')}:{' '}
+          {detail.power[hoverIdx] ?? '—'} kW · {pickLang(lang, '电量', 'SoC', 'SoC')}: {detail.soc[hoverIdx] ?? '—'}% ·{' '}
+          {pickLang(lang, '海拔', 'Elev', 'Altitud')}:{' '}
           {detail.elev[hoverIdx] != null
             ? uLen === 'mi'
               ? `${Math.round(detail.elev[hoverIdx]! * 3.28084)} ft`
               : `${detail.elev[hoverIdx]} m`
             : '—'}{' '}
-          · {lang === 'zh' ? '车外' : 'Outside'}:{' '}
+          · {pickLang(lang, '车外', 'Outside', 'Exterior')}:{' '}
           {fmtTemp(detail.outside_temp[hoverIdx], uTemp)}
         </div>
       )}
@@ -481,7 +488,7 @@ export function DriveDetailPanel({
         <div class="column is-4">
           <div class="gf-panel" style={{ height: '100%' }}>
             <div class="gf-panel-title">
-              {lang === 'zh' ? `车内外温度 (°${uTemp})` : `Outside & Inside Temp (°${uTemp})`}
+              {pickLang(lang, `车内外温度 (°${uTemp})`, `Outside & Inside Temp (°${uTemp})`, `Temp. exterior e interior (°${uTemp})`)}
             </div>
             <LazyEChart height={200} lang={lang} option={tempChartOption} />
           </div>
@@ -490,7 +497,7 @@ export function DriveDetailPanel({
         <div class="column is-4">
           <div class="gf-panel" style={{ height: '100%' }}>
             <div class="gf-panel-title">
-              {lang === 'zh' ? `四轮胎压 (${uPress})` : `TPMS Tire Pressure (${uPress})`}
+              {pickLang(lang, `四轮胎压 (${uPress})`, `TPMS Tire Pressure (${uPress})`, `Presión de neumáticos (${uPress})`)}
             </div>
             <LazyEChart height={200} lang={lang} option={tpmsChartOption} />
           </div>
@@ -499,7 +506,7 @@ export function DriveDetailPanel({
         <div class="column is-4">
           <div class="gf-panel gf-table-wrap" style={{ height: '100%' }}>
             <div class="gf-panel-title">
-              {lang === 'zh' ? '分速度区间能耗分布' : 'Speed Bands & Consumption'}
+              {pickLang(lang, '分速度区间能耗分布', 'Speed Bands & Consumption', 'Consumo por tramos de velocidad')}
             </div>
             {bandsErr ? (
               <div class="is-size-7 has-text-danger has-text-centered py-5">
@@ -511,8 +518,8 @@ export function DriveDetailPanel({
               <table class="table is-narrow is-fullwidth is-size-7">
                 <thead>
                   <tr>
-                    <th>{lang === 'zh' ? '速度区间' : 'Band'}</th>
-                    <th>{lang === 'zh' ? '里程' : 'Dist'}</th>
+                    <th>{pickLang(lang, '速度区间', 'Band', 'Tramo')}</th>
+                    <th>{pickLang(lang, '里程', 'Dist', 'Dist.')}</th>
                     <th>{`Wh/${uLen}`}</th>
                   </tr>
                 </thead>
@@ -549,8 +556,8 @@ export function DriveDetailPanel({
           />
         </div>
         <div class="has-text-grey">
-          {lang === 'zh' ? '峰值功率 / 动能回收' : 'Peak / Regen'}: {detail.power_max ?? '—'}/{detail.power_min ?? '—'} kW ·{' '}
-          {lang === 'zh' ? '累计爬升 / 下降' : 'Elevation'}:{' '}
+          {pickLang(lang, '峰值功率 / 动能回收', 'Peak / Regen', 'Potencia máx. / Regen.')}: {detail.power_max ?? '—'}/{detail.power_min ?? '—'} kW ·{' '}
+          {pickLang(lang, '累计爬升 / 下降', 'Elevation', 'Altitud')}:{' '}
           {uLen === 'mi'
             ? `↑${Math.round((detail.ascent ?? 0) * 3.28084)}ft ↓${Math.round((detail.descent ?? 0) * 3.28084)}ft`
             : `↑${detail.ascent ?? 0}m ↓${detail.descent ?? 0}m`}
@@ -560,7 +567,7 @@ export function DriveDetailPanel({
       {shareOpen && (
         <ShareCardModal
           data={{
-            eyebrow: lang === 'zh' ? `行程战报 #${detail.drive_id}` : `Drive #${detail.drive_id}`,
+            eyebrow: pickLang(lang, `行程战报 #${detail.drive_id}`, `Drive #${detail.drive_id}`, `Trayecto #${detail.drive_id}`),
             title: carName || `Car #${detail.drive_id}`,
             subtitle:
               detail.start_km != null && detail.end_km != null
@@ -570,11 +577,11 @@ export function DriveDetailPanel({
             routeSegments: polyData.poly.length >= 2 ? [polyData.poly] : undefined,
             stats: [
               { label: t(lang, 'report.distance'), value: fmtLen(detail.distance_km, uLen, 1), accent: true },
-              { label: lang === 'zh' ? '时长' : 'Duration', value: detail.duration_min != null ? `${detail.duration_min} min` : '—' },
-              { label: lang === 'zh' ? '耗电量' : 'Consumed', value: detail.energy_consumed_kwh != null ? `${detail.energy_consumed_kwh.toFixed(2)} kWh` : '—' },
-              { label: lang === 'zh' ? '均速' : 'Avg Speed', value: detail.avg_speed_kmh != null ? `${fmtLen(detail.avg_speed_kmh, uLen, 0)}/h` : '—' },
-              { label: lang === 'zh' ? '极速' : 'Max Speed', value: detail.speed_max != null ? `${fmtLen(detail.speed_max, uLen, 0)}/h` : '—' },
-              { label: lang === 'zh' ? '回收电量' : 'Regen', value: detail.energy_recovered_kwh != null ? `${detail.energy_recovered_kwh.toFixed(2)} kWh` : '—' },
+              { label: pickLang(lang, '时长', 'Duration', 'Duración'), value: detail.duration_min != null ? `${detail.duration_min} min` : '—' },
+              { label: pickLang(lang, '耗电量', 'Consumed', 'Consumido'), value: detail.energy_consumed_kwh != null ? `${detail.energy_consumed_kwh.toFixed(2)} kWh` : '—' },
+              { label: pickLang(lang, '均速', 'Avg Speed', 'Vel. media'), value: detail.avg_speed_kmh != null ? `${fmtLen(detail.avg_speed_kmh, uLen, 0)}/h` : '—' },
+              { label: pickLang(lang, '极速', 'Max Speed', 'Vel. máxima'), value: detail.speed_max != null ? `${fmtLen(detail.speed_max, uLen, 0)}/h` : '—' },
+              { label: pickLang(lang, '回收电量', 'Regen', 'Regenerado'), value: detail.energy_recovered_kwh != null ? `${detail.energy_recovered_kwh.toFixed(2)} kWh` : '—' },
             ],
             footerLeft: 'TeslaMate-RS',
             footerRight: detail.ts[0] ? new Date(detail.ts[0]).toISOString().slice(0, 10) : '',
@@ -720,7 +727,7 @@ export function ChargeDetailPanel({
       ],
       series: [
         {
-          name: lang === 'zh' ? '功率 (kW)' : 'Power (kW)',
+          name: pickLang(lang, '功率 (kW)', 'Power (kW)', 'Potencia (kW)'),
           type: 'line',
           xAxisIndex: 0,
           yAxisIndex: 0,
@@ -730,7 +737,7 @@ export function ChargeDetailPanel({
           data: curve.ts.map((ts, i) => [ts, curve.power[i]]),
         },
         {
-          name: lang === 'zh' ? '电流 (A)' : 'Current (A)',
+          name: pickLang(lang, '电流 (A)', 'Current (A)', 'Corriente (A)'),
           type: 'line',
           xAxisIndex: 0,
           yAxisIndex: 1,
@@ -739,7 +746,7 @@ export function ChargeDetailPanel({
           data: curve.ts.map((ts, i) => [ts, curve.current[i]]),
         },
         {
-          name: lang === 'zh' ? '电量 (%)' : 'SoC %',
+          name: pickLang(lang, '电量 (%)', 'SoC %', 'SoC %'),
           type: 'line',
           xAxisIndex: 1,
           yAxisIndex: 2,
@@ -748,7 +755,7 @@ export function ChargeDetailPanel({
           data: curve.ts.map((ts, i) => [ts, curve.soc[i]]),
         },
         {
-          name: lang === 'zh' ? '电压 (V)' : 'Voltage (V)',
+          name: pickLang(lang, '电压 (V)', 'Voltage (V)', 'Tensión (V)'),
           type: 'line',
           xAxisIndex: 1,
           yAxisIndex: 3,
@@ -807,17 +814,26 @@ export function ChargeDetailPanel({
   const parsedDraft = isStrictDecimal ? Number(trimmedDraft) : NaN;
   const draftValidationErr =
     trimmedDraft === ''
-      ? lang === 'zh'
-        ? '未填写（免费请明确输入 0）'
-        : 'Empty — enter 0 explicitly for free'
+      ? pickLang(
+          lang,
+          '未填写（免费请明确输入 0）',
+          'Empty — enter 0 explicitly for free',
+          'Vacío: introduce 0 explícitamente si es gratuita'
+        )
       : !isStrictDecimal || !Number.isFinite(parsedDraft) || parsedDraft < 0
-      ? lang === 'zh'
-        ? '金额必须为非负十进制数字（例如 0 或 12.50）'
-        : 'Value must be a non-negative decimal (e.g. 0 or 12.50)'
+      ? pickLang(
+          lang,
+          '金额必须为非负十进制数字（例如 0 或 12.50）',
+          'Value must be a non-negative decimal (e.g. 0 or 12.50)',
+          'El importe debe ser un decimal no negativo (p. ej., 0 o 12,50)'
+        )
       : costMode === 'per_kwh' && billingEnergy == null
-      ? lang === 'zh'
-        ? '缺少有效电量，无法按度电单价计算'
-        : 'No positive energy to calculate per-kWh total'
+      ? pickLang(
+          lang,
+          '缺少有效电量，无法按度电单价计算',
+          'No positive energy to calculate per-kWh total',
+          'No hay energía positiva para calcular el total por kWh'
+        )
       : null;
   const isDraftValid = draftValidationErr == null;
   const previewTotal = isDraftValid
@@ -844,7 +860,7 @@ export function ChargeDetailPanel({
       );
       const savedCost = res.cost == null ? NaN : Number(res.cost);
       if (!Number.isFinite(savedCost)) {
-        throw new Error(lang === 'zh' ? '服务端返回的电费无效' : 'Invalid cost returned by server');
+        throw new Error(pickLang(lang, '服务端返回的电费无效', 'Invalid cost returned by server', 'El servidor devolvió un coste no válido'));
       }
       setCurve((prev) => (prev ? { ...prev, cost: savedCost } : prev));
       setTotalDraft(String(savedCost));
@@ -853,9 +869,12 @@ export function ChargeDetailPanel({
       }
       setMsgIsErr(false);
       setMsg(
-        lang === 'zh'
-          ? `已保存电费：${savedCost.toFixed(2)}`
-          : `Saved cost: ${savedCost.toFixed(2)}`
+        pickLang(
+          lang,
+          `已保存电费：${savedCost.toFixed(2)}`,
+          `Saved cost: ${savedCost.toFixed(2)}`,
+          `Coste guardado: ${savedCost.toFixed(2)}`
+        )
       );
       onCostSaved?.();
     } catch (er: any) {
@@ -895,10 +914,13 @@ export function ChargeDetailPanel({
           </h2>
           <p class="is-size-7 has-text-grey">
             {curve.sampled && curve.total_points && curve.total_points > curve.ts.length
-              ? lang === 'zh'
-                ? `已抽样显示 ${curve.ts.length.toLocaleString()} / ${curve.total_points.toLocaleString()} 个采样点`
-                : `Showing ${curve.ts.length.toLocaleString()} sampled of ${curve.total_points.toLocaleString()} samples`
-              : `${curve.ts.length.toLocaleString()} ${lang === 'zh' ? '个采样点' : 'samples'}`}{' '}
+              ? pickLang(
+                  lang,
+                  `已抽样显示 ${curve.ts.length.toLocaleString()} / ${curve.total_points.toLocaleString()} 个采样点`,
+                  `Showing ${curve.ts.length.toLocaleString()} sampled of ${curve.total_points.toLocaleString()} samples`,
+                  `Mostrando ${curve.ts.length.toLocaleString()} de ${curve.total_points.toLocaleString()} muestras`
+                )
+              : `${curve.ts.length.toLocaleString()} ${pickLang(lang, '个采样点', 'samples', 'muestras')}`}{' '}
             · {fmtTemp(curve.outside_temp_avg, uTemp)}
           </p>
         </div>
@@ -910,12 +932,12 @@ export function ChargeDetailPanel({
       </div>
 
       <div class="columns is-mobile is-multiline mb-0">
-        <div class="column is-2-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '充电时长' : 'Duration'} value={curve.duration_min != null ? `${curve.duration_min} min` : '—'} /></div>
+        <div class="column is-2-desktop is-6-mobile"><StatPanel title={pickLang(lang, '充电时长', 'Duration', 'Duración')} value={curve.duration_min != null ? `${curve.duration_min} min` : '—'} /></div>
         <div class="column is-2-desktop is-6-mobile"><StatPanel title={t(lang, 'report.added')} value={curve.charge_energy_added != null ? `${curve.charge_energy_added.toFixed(2)} kWh` : '—'} color={c.palette[1]} /></div>
-        <div class="column is-2-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '消耗电量' : 'Used'} value={curve.charge_energy_used != null ? `${curve.charge_energy_used.toFixed(2)} kWh` : '—'} /></div>
-        <div class="column is-2-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '充电效率' : 'Efficiency'} value={effPct != null ? `${effPct.toFixed(1)}%` : '—'} color={c.palette[0]} /></div>
-        <div class="column is-2-desktop is-6-mobile"><StatPanel title="SoC" value={`${curve.start_battery_level ?? '?'}% → ${curve.end_battery_level ?? '?'}%`} sub={curve.avg_power_kw != null ? `${lang === 'zh' ? '均值' : 'Avg'} ${curve.avg_power_kw.toFixed(1)} kW` : undefined} /></div>
-        <div class="column is-2-desktop is-6-mobile"><StatPanel title={lang === 'zh' ? '续航增量' : 'Range Δ'} value={settings.preferred_range === 'rated' ? `${fmtLen(curve.start_rated_range_km, uLen, 0)} → ${fmtLen(curve.end_rated_range_km, uLen, 0)}` : `${fmtLen(curve.start_ideal_range_km, uLen, 0)} → ${fmtLen(curve.end_ideal_range_km, uLen, 0)}`} /></div>
+        <div class="column is-2-desktop is-6-mobile"><StatPanel title={pickLang(lang, '消耗电量', 'Used', 'Usado')} value={curve.charge_energy_used != null ? `${curve.charge_energy_used.toFixed(2)} kWh` : '—'} /></div>
+        <div class="column is-2-desktop is-6-mobile"><StatPanel title={pickLang(lang, '充电效率', 'Efficiency', 'Eficiencia')} value={effPct != null ? `${effPct.toFixed(1)}%` : '—'} color={c.palette[0]} /></div>
+        <div class="column is-2-desktop is-6-mobile"><StatPanel title="SoC" value={`${curve.start_battery_level ?? '?'}% → ${curve.end_battery_level ?? '?'}%`} sub={curve.avg_power_kw != null ? `${pickLang(lang, '均值', 'Avg', 'Media')} ${curve.avg_power_kw.toFixed(1)} kW` : undefined} /></div>
+        <div class="column is-2-desktop is-6-mobile"><StatPanel title={pickLang(lang, '续航增量', 'Range Δ', 'Δ autonomía')} value={settings.preferred_range === 'rated' ? `${fmtLen(curve.start_rated_range_km, uLen, 0)} → ${fmtLen(curve.end_rated_range_km, uLen, 0)}` : `${fmtLen(curve.start_ideal_range_km, uLen, 0)} → ${fmtLen(curve.end_ideal_range_km, uLen, 0)}`} /></div>
       </div>
 
       <div class="columns mb-0">
@@ -927,7 +949,7 @@ export function ChargeDetailPanel({
             <div class="is-flex is-flex-wrap-wrap is-align-items-center mb-2" style={{ gap: '0.45rem' }}>
               <div class="select is-small">
                 <select
-                  aria-label={lang === 'zh' ? '计费模式' : 'Cost mode'}
+                  aria-label={pickLang(lang, '计费模式', 'Cost mode', 'Modo de coste')}
                   value={costMode}
                   onChange={(e) => {
                     setMsg(null);
@@ -936,7 +958,7 @@ export function ChargeDetailPanel({
                   }}
                 >
                   <option value="total">{t(lang, 'detail.cost_total')}</option>
-                  <option value="per_kwh">{lang === 'zh' ? '度电单价' : 'Per kWh Rate'}</option>
+                  <option value="per_kwh">{pickLang(lang, '度电单价', 'Per kWh Rate', 'Tarifa por kWh')}</option>
                 </select>
               </div>
               <input
@@ -945,7 +967,7 @@ export function ChargeDetailPanel({
                 class="input is-small is-tabular"
                 style={{ flex: '1 1 110px', minWidth: '0' }}
                 placeholder={costMode === 'total' ? '0.00' : '0.0000'}
-                aria-label={costMode === 'total' ? t(lang, 'detail.cost_total') : lang === 'zh' ? '度电单价' : 'Per kWh Rate'}
+                aria-label={costMode === 'total' ? t(lang, 'detail.cost_total') : pickLang(lang, '度电单价', 'Per kWh Rate', 'Tarifa por kWh')}
                 value={activeDraft}
                 onInput={(e) => {
                   const v = (e.target as HTMLInputElement).value.replace(/[。，]/g, '.');
@@ -973,12 +995,18 @@ export function ChargeDetailPanel({
             <p class="is-size-7 has-text-grey mt-1">
               {previewTotal != null
                 ? costMode === 'per_kwh' && billingEnergy != null
-                  ? lang === 'zh'
-                    ? `预计提交总价：${previewTotal.toFixed(2)}（${parsedDraft} × ${billingEnergy.toFixed(2)} kWh）`
-                    : `Will submit total: ${previewTotal.toFixed(2)} (${parsedDraft} × ${billingEnergy.toFixed(2)} kWh)`
-                  : lang === 'zh'
-                  ? `将提交总价：${previewTotal.toFixed(2)}`
-                  : `Will submit total: ${previewTotal.toFixed(2)}`
+                  ? pickLang(
+                      lang,
+                      `预计提交总价：${previewTotal.toFixed(2)}（${parsedDraft} × ${billingEnergy.toFixed(2)} kWh）`,
+                      `Will submit total: ${previewTotal.toFixed(2)} (${parsedDraft} × ${billingEnergy.toFixed(2)} kWh)`,
+                      `Se enviará un total de: ${previewTotal.toFixed(2)} (${parsedDraft} × ${billingEnergy.toFixed(2)} kWh)`
+                    )
+                  : pickLang(
+                      lang,
+                      `将提交总价：${previewTotal.toFixed(2)}`,
+                      `Will submit total: ${previewTotal.toFixed(2)}`,
+                      `Se enviará un total de: ${previewTotal.toFixed(2)}`
+                    )
                 : draftValidationErr}
             </p>
             {msg && <p class={`is-size-7 mt-1 ${msgIsErr ? 'has-text-danger' : 'has-text-success'}`}>{msg}</p>}
@@ -1124,8 +1152,8 @@ export function MonthlyReportDashboardView({
         { type: 'value', name: 'kWh', axisLabel: { color: c.muted }, splitLine: { show: false } },
       ],
       series: [
-        { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: c.palette[0], borderRadius: [3, 3, 0, 0] }, data: rep.daily.map((d) => Number((uLen === 'mi' ? d.distance_km / 1.60934 : d.distance_km).toFixed(1))) },
-        { name: lang === 'zh' ? '充入 kWh' : 'Added kWh', type: 'line', yAxisIndex: 1, lineStyle: { color: c.palette[1] }, data: rep.daily.map((d) => Number(d.energy_added_kwh.toFixed(1))) },
+        { name: pickLang(lang, `里程 (${uLen})`, `Dist (${uLen})`, `Distancia (${uLen})`), type: 'bar', itemStyle: { color: c.palette[0], borderRadius: [3, 3, 0, 0] }, data: rep.daily.map((d) => Number((uLen === 'mi' ? d.distance_km / 1.60934 : d.distance_km).toFixed(1))) },
+        { name: pickLang(lang, '充入 kWh', 'Added kWh', 'Añadido kWh'), type: 'line', yAxisIndex: 1, lineStyle: { color: c.palette[1] }, data: rep.daily.map((d) => Number(d.energy_added_kwh.toFixed(1))) },
       ],
     };
   }, [rep, c.text, c.muted, c.grid, c.palette, uLen, lang]);
@@ -1142,7 +1170,7 @@ export function MonthlyReportDashboardView({
         { type: 'value', name: `Wh/${uLen}`, axisLabel: { color: c.muted }, splitLine: { show: false } },
       ],
       series: [
-        { name: lang === 'zh' ? `里程 (${uLen})` : `Dist (${uLen})`, type: 'bar', itemStyle: { color: c.palette[0], borderRadius: [3, 3, 0, 0] }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.distance_km / 1.60934 : m.distance_km).toFixed(0))) },
+        { name: pickLang(lang, `里程 (${uLen})`, `Dist (${uLen})`, `Distancia (${uLen})`), type: 'bar', itemStyle: { color: c.palette[0], borderRadius: [3, 3, 0, 0] }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.distance_km / 1.60934 : m.distance_km).toFixed(0))) },
         { name: `Wh/${uLen}`, type: 'line', yAxisIndex: 1, lineStyle: { color: c.palette[4] }, data: rep.trends_12m.map((m) => Number((uLen === 'mi' ? m.efficiency_wh_km * 1.60934 : m.efficiency_wh_km).toFixed(0))) },
       ],
     };
@@ -1174,7 +1202,7 @@ export function MonthlyReportDashboardView({
 
       {!validMonth ? (
         <div class="notification is-info is-light is-size-7 py-3 mb-0">
-          {lang === 'zh' ? '请选择月份以查看月报与足迹。' : 'Please select a month to view the report and footprint.'}
+          {pickLang(lang, '请选择月份以查看月报与足迹。', 'Please select a month to view the report and footprint.', 'Selecciona un mes para ver el informe y la huella.')}
         </div>
       ) : (
         <>
@@ -1197,25 +1225,25 @@ export function MonthlyReportDashboardView({
             <>
               <div class="columns is-mobile is-multiline mb-0" style={{ marginLeft: 0, marginRight: 0 }}>
                 <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.distance')} value={fmtLen(rep.overview.distance_km, uLen, 1)} color={c.palette[0]} /></div>
-                <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.drives')} value={`${rep.overview.drive_count}`} sub={lang === 'zh' ? `累计 ${Math.round(rep.overview.drive_duration_min / 60)} 小时` : `${Math.round(rep.overview.drive_duration_min / 60)} h`} /></div>
+                <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.drives')} value={`${rep.overview.drive_count}`} sub={pickLang(lang, `累计 ${Math.round(rep.overview.drive_duration_min / 60)} 小时`, `${Math.round(rep.overview.drive_duration_min / 60)} h`, `${Math.round(rep.overview.drive_duration_min / 60)} h`)} /></div>
                 <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.energy')} value={`${(uLen === 'mi' ? rep.overview.efficiency_wh_km * 1.60934 : rep.overview.efficiency_wh_km).toFixed(0)} Wh/${uLen}`} color={c.palette[1]} /></div>
                 <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.added')} value={`${rep.overview.energy_added_kwh.toFixed(1)} kWh`} sub={`${rep.overview.charge_count}×`} /></div>
                 <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={t(lang, 'report.cost')} value={rep.overview.total_cost.toFixed(2)} color={c.palette[4]} /></div>
-                <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={lang === 'zh' ? '最快超充峰值' : 'Fastest Charge'} value={rep.records.fastest_charge_kw != null ? `${rep.records.fastest_charge_kw} kW` : '—'} /></div>
+                <div class="column is-2-desktop is-6-mobile" style={{ minWidth: 0 }}><StatPanel title={pickLang(lang, '最快超充峰值', 'Fastest Charge', 'Carga más rápida')} value={rep.records.fastest_charge_kw != null ? `${rep.records.fastest_charge_kw} kW` : '—'} /></div>
               </div>
 
               <div class="columns mb-0" style={{ marginLeft: 0, marginRight: 0 }}>
                 <div class="column is-6" style={{ minWidth: 0 }}>
                   <div class="gf-panel" style={{ height: '100%' }}>
                     <div class="gf-panel-title">
-                      {lang === 'zh' ? `每日里程与充入电量 (${month})` : `Daily Distance & Charging (${month})`}
+                      {pickLang(lang, `每日里程与充入电量 (${month})`, `Daily Distance & Charging (${month})`, `Distancia y carga diarias (${month})`)}
                     </div>
                     <LazyEChart height={230} lang={lang} option={dailyChartOption} />
                   </div>
                 </div>
                 <div class="column is-6" style={{ minWidth: 0 }}>
                   <div class="gf-panel" style={{ height: '100%' }}>
-                    <div class="gf-panel-title">{lang === 'zh' ? '近 12 个月趋势' : '12-Month Trend'}</div>
+                    <div class="gf-panel-title">{pickLang(lang, '近 12 个月趋势', '12-Month Trend', 'Tendencia de 12 meses')}</div>
                     <LazyEChart height={230} lang={lang} option={trendChartOption} />
                   </div>
                 </div>
@@ -1241,9 +1269,12 @@ export function MonthlyReportDashboardView({
           ) : fp ? (
             <div class="box p-0" style={{ overflow: 'hidden' }}>
               <div class="px-4 py-2 is-size-7 has-text-weight-semibold">
-                {lang === 'zh'
-                  ? `本月出行足迹（${fp.drives_count} 次行程 · ${fp.total_points.toLocaleString()} 个坐标点）`
-                  : `Month GPS Footprint (${fp.drives_count} drives · ${fp.total_points.toLocaleString()} pts)`}
+                {pickLang(
+                  lang,
+                  `本月出行足迹（${fp.drives_count} 次行程 · ${fp.total_points.toLocaleString()} 个坐标点）`,
+                  `Month GPS Footprint (${fp.drives_count} drives · ${fp.total_points.toLocaleString()} pts)`,
+                  `Huella GPS del mes (${fp.drives_count} trayectos · ${fp.total_points.toLocaleString()} puntos)`
+                )}
               </div>
               <OsmMap polylines={fp.segments} height={320} showGcjToggle />
             </div>
@@ -1286,18 +1317,18 @@ export function MonthlyReportDashboardView({
               <table class="table is-narrow is-striped is-fullwidth is-size-7 tm-resp-table">
                 <thead>
                   <tr>
-                    <th>{lang === 'zh' ? '地点' : 'Place'}</th>
-                    <th>{lang === 'zh' ? '到达次数' : 'Arrivals'}</th>
-                    <th>{lang === 'zh' ? '累计停留' : 'Total Stay'}</th>
-                    <th>{lang === 'zh' ? '充电次数' : 'Charges'}</th>
-                    <th>{lang === 'zh' ? '累计充入' : 'Energy'}</th>
-                    {prefs.places_custom_enabled && <th class="has-text-right">{lang === 'zh' ? '操作' : 'Actions'}</th>}
+                    <th>{pickLang(lang, '地点', 'Place', 'Lugar')}</th>
+                    <th>{pickLang(lang, '到达次数', 'Arrivals', 'Llegadas')}</th>
+                    <th>{pickLang(lang, '累计停留', 'Total Stay', 'Estancia total')}</th>
+                    <th>{pickLang(lang, '充电次数', 'Charges', 'Cargas')}</th>
+                    <th>{pickLang(lang, '累计充入', 'Energy', 'Energía')}</th>
+                    {prefs.places_custom_enabled && <th class="has-text-right">{pickLang(lang, '操作', 'Actions', 'Acciones')}</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {places.slice(0, 16).map((p, i) => (
                     <tr key={p.loc_key || i} style={{ opacity: p.hidden ? 0.55 : 1 }}>
-                      <td data-label={lang === 'zh' ? '地点' : 'Place'}>
+                      <td data-label={pickLang(lang, '地点', 'Place', 'Lugar')}>
                         {p.pinned_home && (
                           <span class="tag is-link is-light is-small mr-1">{t(lang, 'place.home_badge')}</span>
                         )}
@@ -1306,12 +1337,12 @@ export function MonthlyReportDashboardView({
                         )}
                         {p.name}
                       </td>
-                      <td data-label={lang === 'zh' ? '到达次数' : 'Arrivals'}>{p.arrivals}</td>
-                      <td data-label={lang === 'zh' ? '累计停留' : 'Total Stay'} class="is-tabular">{p.total_stay_hours.toFixed(1)} h</td>
-                      <td data-label={lang === 'zh' ? '充电次数' : 'Charges'}>{p.charge_count}</td>
-                      <td data-label={lang === 'zh' ? '累计充入' : 'Energy'} class="is-tabular">{p.charge_energy_kwh.toFixed(1)} kWh</td>
+                      <td data-label={pickLang(lang, '到达次数', 'Arrivals', 'Llegadas')}>{p.arrivals}</td>
+                      <td data-label={pickLang(lang, '累计停留', 'Total Stay', 'Estancia total')} class="is-tabular">{p.total_stay_hours.toFixed(1)} h</td>
+                      <td data-label={pickLang(lang, '充电次数', 'Charges', 'Cargas')}>{p.charge_count}</td>
+                      <td data-label={pickLang(lang, '累计充入', 'Energy', 'Energía')} class="is-tabular">{p.charge_energy_kwh.toFixed(1)} kWh</td>
                       {prefs.places_custom_enabled && p.loc_key && (
-                        <td data-label={lang === 'zh' ? '操作' : 'Actions'} class="has-text-right" style={{ whiteSpace: 'nowrap' }}>
+                        <td data-label={pickLang(lang, '操作', 'Actions', 'Acciones')} class="has-text-right" style={{ whiteSpace: 'nowrap' }}>
                           <button
                             type="button"
                             class="button is-small is-light mr-1"
@@ -1389,7 +1420,7 @@ export function MonthlyReportDashboardView({
                         />
                       </div>
                       <div class="field">
-                        <label class="label is-small">{lang === 'zh' ? '充电分类覆盖' : 'Charge Category'}</label>
+                        <label class="label is-small">{pickLang(lang, '充电分类覆盖', 'Charge Category', 'Categoría de carga')}</label>
                         <div class="select is-small is-fullwidth">
                           <select value={placeCat} onChange={(e) => setPlaceCat((e.target as HTMLSelectElement).value as any)}>
                             <option value="auto">auto</option>
@@ -1434,9 +1465,9 @@ export function MonthlyReportDashboardView({
           {shareOpen && rep && (
             <ShareCardModal
               data={{
-                eyebrow: lang === 'zh' ? `${month} 月度报告` : `${month} Monthly Recap`,
+                eyebrow: pickLang(lang, `${month} 月度报告`, `${month} Monthly Recap`, `Resumen mensual de ${month}`),
                 title: carName || `Car #${carId}`,
-                subtitle: `${rep.overview.drive_count} ${lang === 'zh' ? '次行程' : 'drives'} · ${rep.overview.charge_count} ${lang === 'zh' ? '次充电' : 'charges'}`,
+                subtitle: `${rep.overview.drive_count} ${pickLang(lang, '次行程', 'drives', 'trayectos')} · ${rep.overview.charge_count} ${pickLang(lang, '次充电', 'charges', 'cargas')}`,
                 badge: month,
                 routeSegments: fp?.segments,
                 bars: rep.daily.map((d) => ({

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, Geofence, TariffRule, TariffRuleInput } from '../lib/api';
 import { getLiveSummariesSnapshot } from '../lib/liveStore';
 import { OsmMap } from '../components/GrafanaWidgets';
-import { Lang, t } from '../lib/i18n';
+import { Lang, pickLang, t } from '../lib/i18n';
 
 function minToTime(m: number): string {
   const clamped = ((Math.round(m) % 1440) + 1440) % 1440;
@@ -238,14 +238,14 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
   function applyTwoTierPreset() {
     setTouRules([
       {
-        label: lang === 'zh' ? '谷电 (夜间)' : 'Off-Peak',
+        label: pickLang(lang, '谷电 (夜间)', 'Off-Peak', 'Valle (nocturno)'),
         start_minute: 22 * 60,
         end_minute: 8 * 60,
         rateDraft: '0.32',
         days_mask: 127,
       },
       {
-        label: lang === 'zh' ? '峰电 (日间)' : 'Peak',
+        label: pickLang(lang, '峰电 (日间)', 'Peak', 'Punta (diurno)'),
         start_minute: 8 * 60,
         end_minute: 22 * 60,
         rateDraft: costDraft.trim() !== '' ? costDraft.trim() : '0.58',
@@ -258,21 +258,21 @@ export function GeofencesView({ geofences, lang, initialRoute, onNavigateHome, o
     const flatBase = costDraft.trim() !== '' ? costDraft.trim() : '0.53';
     setTouRules([
       {
-        label: lang === 'zh' ? '谷电' : 'Valley',
+        label: pickLang(lang, '谷电', 'Valley', 'Valle'),
         start_minute: 23 * 60,
         end_minute: 7 * 60,
         rateDraft: '0.31',
         days_mask: 127,
       },
       {
-        label: lang === 'zh' ? '平电' : 'Flat',
+        label: pickLang(lang, '平电', 'Flat', 'Llano'),
         start_minute: 7 * 60,
         end_minute: 17 * 60,
         rateDraft: flatBase,
         days_mask: 127,
       },
       {
-        label: lang === 'zh' ? '峰电' : 'Peak',
+        label: pickLang(lang, '峰电', 'Peak', 'Punta'),
         start_minute: 17 * 60,
         end_minute: 23 * 60,
         rateDraft: '0.82',

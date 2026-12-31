@@ -556,6 +556,8 @@ export function formatTimeRangeLabel(
     ? fmtCompactBound(resolved.to_ms, !sameYear)
     : lang === 'zh'
     ? '现在'
+    : lang === 'es'
+    ? 'ahora'
     : 'now';
   return `${fText} ~ ${tText}`;
 }

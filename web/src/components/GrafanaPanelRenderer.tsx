@@ -8,6 +8,7 @@ import {
   toFiniteNumber,
 } from '../lib/grafanaTransforms';
 import {
+  pickLang,
   t,
   translateDashboardTitle,
   translateGrafanaLabel,
@@ -441,7 +442,7 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
               title: pieTotalText
                 ? {
                     text: pieTotalText,
-                    subtext: lang === 'zh' ? '总计' : 'Total',
+                    subtext: pickLang(lang, '总计', 'Total', 'Total'),
                     left: 'center',
                     top: '41%',
                     itemGap: 2,
@@ -530,6 +531,8 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
       yLabels =
         lang === 'zh'
           ? ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+          : lang === 'es'
+          ? ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb']
           : ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
       const heat = new Map<string, number>();
       const timeIdx = table.columns.findIndex((c) => c.kind === 'time');
@@ -579,7 +582,7 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
             grid: { left: 56, right: 16, top: 18, bottom: 32 },
             xAxis: {
               type: 'category',
-              name: startIdx >= 0 ? (lang === 'zh' ? '起始电量' : 'Start %') : '',
+              name: startIdx >= 0 ? pickLang(lang, '起始电量', 'Start %', 'Inicio %') : '',
               nameLocation: 'middle',
               nameGap: 19,
               nameTextStyle: { color: theme.muted, fontSize: 10 },
@@ -588,7 +591,7 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
             },
             yAxis: {
               type: 'category',
-              name: endIdx >= 0 ? (lang === 'zh' ? '结束电量' : 'End %') : '',
+              name: endIdx >= 0 ? pickLang(lang, '结束电量', 'End %', 'Fin %') : '',
               nameTextStyle: { color: theme.muted, fontSize: 10 },
               data: yLabels,
               axisLabel: { color: theme.muted, fontSize: 10 },
@@ -682,6 +685,8 @@ export const GrafanaPanelRenderer = memo(function GrafanaPanelRenderer({
                   `<div style="font-weight:600;margin-bottom:4px">${escHtml(p?.axisValue ?? '')}</div>`,
                   lang === 'zh'
                     ? `最高气温：${fmt(highV)}<br/>85% 分位：${fmt(p85V)}<br/>15% 分位：${fmt(p15V)}<br/>最低气温：${fmt(lowV)}`
+                    : lang === 'es'
+                    ? `Máx.: ${fmt(highV)}<br/>P85: ${fmt(p85V)}<br/>P15: ${fmt(p15V)}<br/>Mín.: ${fmt(lowV)}`
                     : `Max: ${fmt(highV)}<br/>P85: ${fmt(p85V)}<br/>P15: ${fmt(p15V)}<br/>Min: ${fmt(lowV)}`,
                 ].join('');
               },

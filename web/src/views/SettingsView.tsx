@@ -22,7 +22,7 @@ import {
 import { DataManagementView } from './DataManagementView';
 import { FeatureSettingsTab } from './FeatureSettingsTab';
 import { THEME_SWATCHES } from '../App';
-import { Lang, t, translateDashboardTitle } from '../lib/i18n';
+import { Lang, pickLang, t, translateDashboardTitle } from '../lib/i18n';
 
 interface Props {
   bootstrap: BootstrapData;
@@ -549,9 +549,12 @@ export function SettingsView({
                         const parsed = Number(raw);
                         if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 500) {
                           setMsg(
-                            lang === 'zh'
-                              ? '新车可用容量必须为大于 0 的有效数字'
-                              : 'Usable battery capacity must be a positive number'
+                            pickLang(
+                              lang,
+                              '新车可用容量必须为大于 0 的有效数字',
+                              'Usable battery capacity must be a positive number',
+                              'La capacidad útil de la batería debe ser un número positivo'
+                            )
                           );
                           (e.target as HTMLInputElement).value = prevVal == null ? '' : String(prevVal);
                           return;
@@ -584,6 +587,7 @@ export function SettingsView({
                       >
                         <option value="en">English</option>
                         <option value="zh">简体中文</option>
+                        <option value="es">Español</option>
                       </select>
                     </div>
                   </div>
@@ -1563,9 +1567,12 @@ export function SettingsView({
                       try {
                         const res = await cloudBackupApi.prune();
                         setMsg(
-                          lang === 'zh'
-                            ? `清理完成：已移除 ${res.deleted_chunks} 个未引用分片（保留 ${res.kept_chunks} 个有效分片）。`
-                            : `GC complete: pruned ${res.deleted_chunks} unreferenced chunks (${res.kept_chunks} active kept).`
+                          pickLang(
+                            lang,
+                            `清理完成：已移除 ${res.deleted_chunks} 个未引用分片（保留 ${res.kept_chunks} 个有效分片）。`,
+                            `GC complete: pruned ${res.deleted_chunks} unreferenced chunks (${res.kept_chunks} active kept).`,
+                            `Limpieza completada: eliminados ${res.deleted_chunks} bloques sin referencia (${res.kept_chunks} activos conservados).`
+                          )
                         );
                       } catch (e: any) {
                         setMsg(e?.message || String(e));
@@ -1619,9 +1626,12 @@ export function SettingsView({
                             try {
                               const res = await cloudBackupApi.verify(s.id);
                               setMsg(
-                                lang === 'zh'
-                                  ? `校验通过 ${res.id}：${res.chunks_verified} 个分片（${fmtBytes(res.total_raw_bytes)}）完整。`
-                                  : `Verified ${res.id}: ${res.chunks_verified} chunks (${fmtBytes(res.total_raw_bytes)}) OK.`
+                                pickLang(
+                                  lang,
+                                  `校验通过 ${res.id}：${res.chunks_verified} 个分片（${fmtBytes(res.total_raw_bytes)}）完整。`,
+                                  `Verified ${res.id}: ${res.chunks_verified} chunks (${fmtBytes(res.total_raw_bytes)}) OK.`,
+                                  `Verificado ${res.id}: ${res.chunks_verified} bloques (${fmtBytes(res.total_raw_bytes)}) correctos.`
+                                )
                               );
                             } catch (e: any) {
                               setMsg(e?.message || String(e));
@@ -1640,7 +1650,7 @@ export function SettingsView({
                           disabled={busy}
                           class="button is-small is-danger is-light"
                           onClick={async () => {
-                            if (!confirm(lang === 'zh' ? `确认删除云端快照 ${s.id}？` : `Delete cloud snapshot ${s.id}? (Run Prune afterwards to reclaim chunk storage.)`)) return;
+                            if (!confirm(pickLang(lang, `确认删除云端快照 ${s.id}？`, `Delete cloud snapshot ${s.id}? (Run Prune afterwards to reclaim chunk storage.)`, `¿Eliminar la instantánea en la nube ${s.id}? (Ejecuta Purgar después para recuperar el espacio).`))) return;
                             setBusy(true);
                             try {
                               await cloudBackupApi.deleteSnapshot(s.id);

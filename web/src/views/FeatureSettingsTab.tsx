@@ -9,7 +9,7 @@ import {
   pushApi,
   PushSubSummary,
 } from '../lib/api';
-import { Lang, t } from '../lib/i18n';
+import { Lang, pickLang, t } from '../lib/i18n';
 
 interface Props {
   prefs: FeaturePrefs;
@@ -35,10 +35,10 @@ function arrayBufferToB64Url(buf: ArrayBuffer | null): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-const CARD_LABEL: Record<string, { zh: string; en: string }> = {
-  kpis: { zh: '核心 KPI 指标卡', en: '30-Day KPI Cards' },
-  temp_efficiency: { zh: '温度与能耗分布卡', en: 'Temperature & Efficiency Card' },
-  activity: { zh: '近期行程与充电记录', en: 'Recent Drives & Charges' },
+const CARD_LABEL: Record<string, { zh: string; en: string; es: string }> = {
+  kpis: { zh: '核心 KPI 指标卡', en: '30-Day KPI Cards', es: 'Tarjetas KPI de 30 días' },
+  temp_efficiency: { zh: '温度与能耗分布卡', en: 'Temperature & Efficiency Card', es: 'Tarjeta de temperatura y eficiencia' },
+  activity: { zh: '近期行程与充电记录', en: 'Recent Drives & Charges', es: 'Trayectos y cargas recientes' },
 };
 
 function Toggle({
@@ -168,7 +168,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
   async function subscribeBrowserPush() {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
-      setMsg(lang === 'zh' ? '当前浏览器不支持 Web Push。' : 'Web Push is not supported in this browser.');
+      setMsg(pickLang(lang, '当前浏览器不支持 Web Push。', 'Web Push is not supported in this browser.', 'Este navegador no admite Web Push.'));
       return;
     }
     setBusy(true);
@@ -177,7 +177,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
       const reg = await navigator.serviceWorker.register('./sw.js');
       const perm = await Notification.requestPermission();
       if (perm !== 'granted') {
-        throw new Error(lang === 'zh' ? '未授予浏览器通知权限。' : 'Notification permission denied.');
+        throw new Error(pickLang(lang, '未授予浏览器通知权限。', 'Notification permission denied.', 'Permiso de notificaciones denegado.'));
       }
       const key = vapidPub || (await pushApi.getConfig()).vapid_public_key;
       const sub = await reg.pushManager.subscribe({
@@ -192,7 +192,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
       });
       setPushLabel('');
       await refreshSecurityLists();
-      setMsg(lang === 'zh' ? '已成功订阅当前浏览器推送。' : 'Browser subscribed to Web Push.');
+      setMsg(pickLang(lang, '已成功订阅当前浏览器推送。', 'Browser subscribed to Web Push.', 'Navegador suscrito a Web Push.'));
     } catch (e: any) {
       setMsg(e?.message || String(e));
     } finally {
@@ -221,7 +221,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
       <CollapsibleBox id="feat-repark" title={t(lang, 'feat.repark')} defaultOpen>
         <Toggle disabled={busy}
-          label={lang === 'zh' ? '启用此功能' : 'Enable module'}
+          label={pickLang(lang, '启用此功能', 'Enable module', 'Activar módulo')}
           ariaLabel={t(lang, 'feat.repark')}
           desc={t(lang, 'feat.repark_desc')}
           checked={prefs.repark_collapse_enabled}
@@ -230,7 +230,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
         {prefs.repark_collapse_enabled && (
           <div class="columns is-mobile mt-2 mb-0">
             <div class="column is-6">
-              <label class="label is-small">{lang === 'zh' ? '最大间隔（分钟）' : 'Max gap (min)'}</label>
+              <label class="label is-small">{pickLang(lang, '最大间隔（分钟）', 'Max gap (min)', 'Intervalo máx. (min)')}</label>
               <input
                 type="number"
                 min={1}
@@ -245,7 +245,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
               />
             </div>
             <div class="column is-6">
-              <label class="label is-small">{lang === 'zh' ? '最大距离（km）' : 'Max distance (km)'}</label>
+              <label class="label is-small">{pickLang(lang, '最大距离（km）', 'Max distance (km)', 'Distancia máx. (km)')}</label>
               <input
                 type="number"
                 min={0.05}
@@ -266,23 +266,23 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
       <CollapsibleBox id="feat-home" title={t(lang, 'feat.home_widgets')} defaultOpen>
         <Toggle disabled={busy}
-          label={lang === 'zh' ? '24 小时时间轴弹窗' : '24h Day Timeline Drawer'}
+          label={pickLang(lang, '24 小时时间轴弹窗', '24h Day Timeline Drawer', 'Cajón de cronología de 24 h')}
           checked={prefs.home_day_timeline_enabled}
           onChange={(v) => patch({ home_day_timeline_enabled: v })}
         />
         <Toggle disabled={busy}
-          label={lang === 'zh' ? '首页温度与能耗分布卡' : 'Home Temperature & Efficiency Card'}
+          label={pickLang(lang, '首页温度与能耗分布卡', 'Home Temperature & Efficiency Card', 'Tarjeta de temperatura y eficiencia en inicio')}
           checked={prefs.home_temp_card_enabled}
           onChange={(v) => patch({ home_temp_card_enabled: v })}
         />
         <Toggle disabled={busy}
-          label={lang === 'zh' ? '首页胎压偏低告警角标 + 快捷趋势入口' : 'TPMS Low-Pressure Alert & Shortcuts'}
+          label={pickLang(lang, '首页胎压偏低告警角标 + 快捷趋势入口', 'TPMS Low-Pressure Alert & Shortcuts', 'Aviso de presión baja de neumáticos y accesos directos')}
           checked={prefs.home_tpms_alert_enabled}
           onChange={(v) => patch({ home_tpms_alert_enabled: v })}
         />
         {prefs.home_tpms_alert_enabled && (
           <div class="field mt-2" style={{ maxWidth: '220px' }}>
-            <label class="label is-small">{lang === 'zh' ? '低压告警阈值 (bar)' : 'Low alert threshold (bar)'}</label>
+            <label class="label is-small">{pickLang(lang, '低压告警阈值 (bar)', 'Low alert threshold (bar)', 'Umbral de aviso bajo (bar)')}</label>
             <input
               type="number"
               min={1.5}
@@ -301,24 +301,24 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
         <div class="mt-3 pt-2" style={{ borderTop: '1px solid var(--tm-border)' }}>
           <div class="is-flex is-justify-content-space-between is-align-items-center mb-2">
             <span class="is-size-7 has-text-weight-semibold">
-              {lang === 'zh' ? '首页卡片顺序' : 'Home Card Order'}
+              {pickLang(lang, '首页卡片顺序', 'Home Card Order', 'Orden de tarjetas de inicio')}
             </span>
             <button
               type="button"
               class="button is-small is-light"
               onClick={() => patch({ home_card_order: [...DEFAULT_FEATURE_PREFS.home_card_order] })}
             >
-              {lang === 'zh' ? '重置默认' : 'Reset'}
+              {pickLang(lang, '重置默认', 'Reset', 'Restablecer')}
             </button>
           </div>
           {(prefs.home_card_order || DEFAULT_FEATURE_PREFS.home_card_order).map((id, idx, arr) => (
             <div key={id} class="tm-feature-row">
               <span class="is-size-7">{CARD_LABEL[id]?.[lang] || id}</span>
               <div class="buttons has-addons mb-0">
-                <button type="button" class="button is-small" aria-label={lang === 'zh' ? '上移' : 'Move up'} disabled={idx === 0} onClick={() => moveCard(idx, -1)}>
+                <button type="button" class="button is-small" aria-label={pickLang(lang, '上移', 'Move up', 'Subir')} disabled={idx === 0} onClick={() => moveCard(idx, -1)}>
                   ↑
                 </button>
-                <button type="button" class="button is-small" aria-label={lang === 'zh' ? '下移' : 'Move down'} disabled={idx === arr.length - 1} onClick={() => moveCard(idx, 1)}>
+                <button type="button" class="button is-small" aria-label={pickLang(lang, '下移', 'Move down', 'Bajar')} disabled={idx === arr.length - 1} onClick={() => moveCard(idx, 1)}>
                   ↓
                 </button>
               </div>
@@ -327,10 +327,10 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
         </div>
       </CollapsibleBox>
 
-      <CollapsibleBox id="feat-modules" title={lang === 'zh' ? '分析与分享模块' : 'Analytics & Sharing Modules'} defaultOpen>
+      <CollapsibleBox id="feat-modules" title={pickLang(lang, '分析与分享模块', 'Analytics & Sharing Modules', 'Módulos de análisis y uso compartido')} defaultOpen>
         <Toggle disabled={busy}
           label={t(lang, 'feat.journeys')}
-          desc={lang === 'zh' ? '位于「设置 → 高级 · 数据与云备份」数据维护子项目中。' : 'Available under Settings → Advanced · Data Maintenance.'}
+          desc={pickLang(lang, '位于「设置 → 高级 · 数据与云备份」数据维护子项目中。', 'Available under Settings → Advanced · Data Maintenance.', 'Disponible en Ajustes → Avanzado · Mantenimiento de datos.')}
           checked={prefs.journeys_enabled}
           onChange={(v) => patch({ journeys_enabled: v })}
         />
@@ -358,7 +358,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
       <CollapsibleBox id="feat-mcp" title={t(lang, 'feat.mcp')} defaultOpen={prefs.mcp_enabled}>
         <Toggle disabled={busy}
-          label={lang === 'zh' ? '启用此功能' : 'Enable module'}
+          label={pickLang(lang, '启用此功能', 'Enable module', 'Activar módulo')}
           ariaLabel={t(lang, 'feat.mcp')}
           desc={t(lang, 'feat.mcp_desc')}
           checked={prefs.mcp_enabled}
@@ -367,7 +367,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
         {prefs.mcp_enabled && (
           <>
             <Toggle disabled={busy}
-              label={lang === 'zh' ? '强制要求 Bearer 只读令牌' : 'Require Bearer Read-Only Token'}
+              label={pickLang(lang, '强制要求 Bearer 只读令牌', 'Require Bearer Read-Only Token', 'Exigir token Bearer de solo lectura')}
               checked={prefs.mcp_require_token}
               onChange={(v) => patch({ mcp_require_token: v })}
             />
@@ -380,7 +380,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
       <CollapsibleBox id="feat-push" title={t(lang, 'feat.push')} defaultOpen={prefs.web_push_enabled}>
         <Toggle disabled={busy}
-          label={lang === 'zh' ? '启用此功能' : 'Enable module'}
+          label={pickLang(lang, '启用此功能', 'Enable module', 'Activar módulo')}
           ariaLabel={t(lang, 'feat.push')}
           desc={t(lang, 'feat.push_desc')}
           checked={prefs.web_push_enabled}
@@ -389,23 +389,23 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
         {prefs.web_push_enabled && (
           <div class="mt-2">
             <Toggle disabled={busy}
-              label={lang === 'zh' ? '行程结束推送摘要' : 'Notify on Drive Completion'}
+              label={pickLang(lang, '行程结束推送摘要', 'Notify on Drive Completion', 'Notificar al finalizar un trayecto')}
               checked={prefs.push_on_drive_end}
               onChange={(v) => patch({ push_on_drive_end: v })}
             />
             <Toggle disabled={busy}
-              label={lang === 'zh' ? '每月 1 日推送上月报告' : 'Notify on 1st with Monthly Report'}
+              label={pickLang(lang, '每月 1 日推送上月报告', 'Notify on 1st with Monthly Report', 'Notificar el día 1 con el informe mensual')}
               checked={prefs.push_on_monthly_report}
               onChange={(v) => patch({ push_on_monthly_report: v })}
             />
             <Toggle disabled={busy}
-              label={lang === 'zh' ? '停车异常掉电告警' : 'Parking Drain Alert'}
+              label={pickLang(lang, '停车异常掉电告警', 'Parking Drain Alert', 'Aviso de descarga al estacionar')}
               checked={prefs.push_on_parking_drain}
               onChange={(v) => patch({ push_on_parking_drain: v })}
             />
             {prefs.push_on_parking_drain && (
               <div class="field mt-1" style={{ maxWidth: '220px' }}>
-                <label class="label is-small">{lang === 'zh' ? '告警阈值 (%)' : 'Drain threshold (%)'}</label>
+                <label class="label is-small">{pickLang(lang, '告警阈值 (%)', 'Drain threshold (%)', 'Umbral de aviso (%)')}</label>
                 <input
                   type="number"
                   min={1}
@@ -426,13 +426,13 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                 type="text"
                 class="input is-small"
                 style={{ flex: '1 1 180px', minWidth: '0' }}
-                placeholder={lang === 'zh' ? '设备名称（可选）' : 'Device label (optional)'}
-                aria-label={lang === 'zh' ? '设备名称' : 'Device label'}
+                placeholder={pickLang(lang, '设备名称（可选）', 'Device label (optional)', 'Nombre del dispositivo (opcional)')}
+                aria-label={pickLang(lang, '设备名称', 'Device label', 'Nombre del dispositivo')}
                 value={pushLabel}
                 onInput={(e) => setPushLabel((e.target as HTMLInputElement).value)}
               />
               <button type="button" disabled={busy} class="button is-small is-link mb-0" onClick={subscribeBrowserPush}>
-                {lang === 'zh' ? '订阅当前浏览器' : 'Subscribe Browser'}
+                {pickLang(lang, '订阅当前浏览器', 'Subscribe Browser', 'Suscribir navegador')}
               </button>
               <button
                 type="button"
@@ -447,6 +447,8 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                     setMsg(
                       lang === 'zh'
                         ? `测试推送已发送：${okCount}/${res.results.length} 成功`
+                        : lang === 'es'
+                        ? `Notificación de prueba enviada: ${okCount}/${res.results.length} correctas`
                         : `Test push sent: ${okCount}/${res.results.length} succeeded`
                     );
                     await refreshSecurityLists();
@@ -457,7 +459,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                   }
                 }}
               >
-                {lang === 'zh' ? '发送测试' : 'Send Test'}
+                {pickLang(lang, '发送测试', 'Send Test', 'Enviar prueba')}
               </button>
             </div>
             {pushSubs.length > 0 && (
@@ -498,7 +500,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
 
       <CollapsibleBox id="feat-tokens" title={t(lang, 'feat.tokens')} defaultOpen={false}>
         <Toggle disabled={busy}
-          label={lang === 'zh' ? '启用此功能' : 'Enable module'}
+          label={pickLang(lang, '启用此功能', 'Enable module', 'Activar módulo')}
           ariaLabel={t(lang, 'feat.tokens')}
           desc={t(lang, 'feat.tokens_desc')}
           checked={prefs.device_tokens_enabled}
@@ -511,7 +513,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                 type="text"
                 class="input is-small"
                 style={{ width: '160px' }}
-                placeholder={lang === 'zh' ? '令牌备注' : 'Token label'}
+                placeholder={pickLang(lang, '令牌备注', 'Token label', 'Etiqueta del token')}
                 value={tokLabel}
                 onInput={(e) => setTokLabel((e.target as HTMLInputElement).value)}
               />
@@ -553,12 +555,12 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                   }
                 }}
               >
-                {lang === 'zh' ? '生成令牌' : 'Create Token'}
+                {pickLang(lang, '生成令牌', 'Create Token', 'Crear token')}
               </button>
             </div>
             {newPlainToken && (
               <div class="notification is-warning is-light is-size-7 mt-2 py-2 px-3">
-                <strong>{lang === 'zh' ? '仅显示一次，请立即复制：' : 'Shown once — copy now:'}</strong>
+                <strong>{pickLang(lang, '仅显示一次，请立即复制：', 'Shown once — copy now:', 'Se muestra una sola vez; cópialo ahora:')}</strong>
                 <div class="is-tabular mt-1" style={{ wordBreak: 'break-all' }}>
                   <code>{newPlainToken}</code>
                 </div>
@@ -569,7 +571,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                 <div key={tk.id} class="tm-feature-row">
                   <span class="is-size-7 is-tabular">
                     <strong>{tk.label}</strong> · <code>{tk.token_prefix}…</code> · <span class="tag is-light is-small">{tk.scope}</span>
-                    {tk.revoked_at && <span class="tag is-danger is-light ml-1">{lang === 'zh' ? '已吊销' : 'Revoked'}</span>}
+                    {tk.revoked_at && <span class="tag is-danger is-light ml-1">{pickLang(lang, '已吊销', 'Revoked', 'Revocado')}</span>}
                   </span>
                   {!tk.revoked_at && (
                     <button
@@ -589,7 +591,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                         }
                       }}
                     >
-                      {lang === 'zh' ? '吊销' : 'Revoke'}
+                      {pickLang(lang, '吊销', 'Revoke', 'Revocar')}
                     </button>
                   )}
                 </div>
@@ -602,7 +604,7 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                   type="text"
                   class="input is-small"
                   style={{ width: '160px' }}
-                  placeholder={lang === 'zh' ? '配对设备备注' : 'Pairing label'}
+                  placeholder={pickLang(lang, '配对设备备注', 'Pairing label', 'Etiqueta del emparejamiento')}
                   value={pairLabel}
                   onInput={(e) => setPairLabel((e.target as HTMLInputElement).value)}
                 />
@@ -648,12 +650,12 @@ export function FeatureSettingsTab({ prefs, lang, onPrefsChanged, CollapsibleBox
                     }
                   }}
                 >
-                  {lang === 'zh' ? '生成配对码' : 'Create Pairing Code'}
+                  {pickLang(lang, '生成配对码', 'Create Pairing Code', 'Crear código de emparejamiento')}
                 </button>
               </div>
               {newPairCode && (
                 <div class="notification is-success is-light is-size-7 mt-2 py-2 px-3">
-                  {lang === 'zh' ? '一次性配对码：' : 'One-time pairing code:'}{' '}
+                  {pickLang(lang, '一次性配对码：', 'One-time pairing code:', 'Código de emparejamiento de un solo uso:')}{' '}
                   <strong class="is-tabular">{newPairCode}</strong>
                 </div>
               )}

@@ -22,7 +22,7 @@ import { useThemeColors } from '../lib/themeStore';
 import { LazyEChart } from '../components/LazyEChart';
 import { DayTimelineDrawer } from '../components/DayTimelineDrawer';
 import { formatTeslaModelLabel, NavIcon, TeslaVehicleSvg, TpmsChassisWidget } from '../components/TeslaIcons';
-import { Lang, t, translateVehicleState } from '../lib/i18n';
+import { Lang, pickLang, t, translateVehicleState } from '../lib/i18n';
 import { pressableProps } from '../lib/a11y';
 
 interface Props {
@@ -48,6 +48,11 @@ function fmtStateDuration(sinceMs: number, lang: Lang): string {
     if (h > 0) return `${h}小时 ${m}分钟`;
     return `${m}分钟`;
   }
+  if (lang === 'es') {
+    if (d > 0) return `${d} d ${h} h`;
+    if (h > 0) return `${h} h ${m} min`;
+    return `${m} min`;
+  }
   if (d > 0) return `${d}d ${h}h`;
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
@@ -59,6 +64,7 @@ function fmtDurationHours(hours: number | null, lang: Lang): string {
   const h = Math.floor(totalMin / 60);
   const m = totalMin % 60;
   if (lang === 'zh') return h > 0 ? `${h}小时 ${m}分钟` : `${m}分钟`;
+  if (lang === 'es') return h > 0 ? `${h} h ${m} min` : `${m} min`;
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
@@ -456,7 +462,7 @@ function CarCard({
                 {prefs.home_tpms_alert_enabled && (
                   <div class="tm-tpms-shortcuts">
                     <span class="tm-tpms-shortcuts-label">
-                      {lang === 'zh' ? '胎压趋势' : 'Pressure trend'}
+                      {pickLang(lang, '胎压趋势', 'Pressure trend', 'Tendencia de presión')}
                     </span>
                     <div class="tm-tpms-pill-group">
                       {(['7d', '30d', '90d'] as const).map((r) => (
@@ -470,7 +476,7 @@ function CarCard({
                             })
                           }
                         >
-                          {lang === 'zh' ? r.replace('d', '天') : r}
+                          {lang === 'zh' ? r.replace('d', '天') : lang === 'es' ? r.replace('d', ' d') : r}
                         </button>
                       ))}
                     </div>
@@ -806,7 +812,7 @@ export function HomeView({
               <span>
                 {cars.length > 1 && (
                   <>
-                    {lang === 'zh' ? '统计车辆' : 'Summary'}: <strong>{summaryCarName}</strong>
+                    {pickLang(lang, '统计车辆', 'Summary', 'Resumen')}: <strong>{summaryCarName}</strong>
                     {!selectedCar.settings.enabled ? ` (${t(lang, 'common.disabled')})` : ''}
                   </>
                 )}
@@ -834,10 +840,10 @@ export function HomeView({
             {visibleOrder.map((secId, secIdx) => {
               const orderCtrl = reordering ? (
                 <div class="tm-bento-order-bar">
-                  <button type="button" class="button is-small" aria-label={lang === 'zh' ? '上移' : 'Move up'} disabled={secIdx === 0} onClick={() => moveHomeSection(secIdx, -1)}>
+                  <button type="button" class="button is-small" aria-label={pickLang(lang, '上移', 'Move up', 'Subir')} disabled={secIdx === 0} onClick={() => moveHomeSection(secIdx, -1)}>
                     ↑
                   </button>
-                  <button type="button" class="button is-small" aria-label={lang === 'zh' ? '下移' : 'Move down'} disabled={secIdx === visibleOrder.length - 1} onClick={() => moveHomeSection(secIdx, 1)}>
+                  <button type="button" class="button is-small" aria-label={pickLang(lang, '下移', 'Move down', 'Bajar')} disabled={secIdx === visibleOrder.length - 1} onClick={() => moveHomeSection(secIdx, 1)}>
                     ↓
                   </button>
                 </div>
@@ -1016,6 +1022,8 @@ export function HomeView({
                       const dist = fmtLen(b.distance_km, settings.unit_of_length, 1);
                       return lang === 'zh'
                         ? `<div style="font-variant-numeric:tabular-nums"><strong>${tempLabel}</strong><br/>能耗：<b>${wh} Wh/${distUnit}</b><br/>行程：${b.drive_count} 次 · ${dist}</div>`
+                        : lang === 'es'
+                        ? `<div style="font-variant-numeric:tabular-nums"><strong>${tempLabel}</strong><br/>Eficiencia: <b>${wh} Wh/${distUnit}</b><br/>Muestra: ${b.drive_count} trayectos · ${dist}</div>`
                         : `<div style="font-variant-numeric:tabular-nums"><strong>${tempLabel}</strong><br/>Efficiency: <b>${wh} Wh/${distUnit}</b><br/>Sample: ${b.drive_count} drives · ${dist}</div>`;
                     },
                   },
@@ -1055,7 +1063,7 @@ export function HomeView({
                   ],
                   series: [
                     {
-                      name: lang === 'zh' ? '样本里程' : 'Sample distance',
+                      name: pickLang(lang, '样本里程', 'Sample distance', 'Distancia de muestra'),
                       type: 'bar',
                       yAxisIndex: 1,
                       barMaxWidth: 16,
@@ -1121,12 +1129,12 @@ export function HomeView({
                         <div class="tm-temp-chips">
                           {best && (
                             <span class="tm-temp-chip is-best is-tabular">
-                              {lang === 'zh' ? '最佳' : 'Best'} {fmtTemp(best.temp_c, settings.unit_of_temperature)} · {vals[bestIdx]} Wh/{distUnit}
+                              {pickLang(lang, '最佳', 'Best', 'Mejor')} {fmtTemp(best.temp_c, settings.unit_of_temperature)} · {vals[bestIdx]} Wh/{distUnit}
                             </span>
                           )}
                           {spread >= 5 && (
                             <span class="tm-temp-chip is-tabular">
-                              {lang === 'zh' ? '温差' : 'Spread'} +{spread} Wh/{distUnit}
+                              {pickLang(lang, '温差', 'Spread', 'Diferencia')} +{spread} Wh/{distUnit}
                             </span>
                           )}
                           <button
@@ -1199,7 +1207,7 @@ export function HomeView({
                             <span class="tm-activity-meta is-tabular">
                               {fmtShortDate(d.start_date || d.start_date_ts)} · {d.duration_min ?? 0} min
                               {(d.collapsed_count ?? 0) > 0 && (
-                                <span class="tag is-light is-small ml-1" title={lang === 'zh' ? '已折叠短距离挪车' : 'Short reposition drives folded'}>
+                                <span class="tag is-light is-small ml-1" title={pickLang(lang, '已折叠短距离挪车', 'Short reposition drives folded', 'Reposicionamientos cortos plegados')}>
                                   +{d.collapsed_count}
                                 </span>
                               )}

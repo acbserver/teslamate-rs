@@ -18,7 +18,7 @@ import { simplifyTrackPolyline } from '../../lib/downsample';
 import { OsmMap } from '../../components/GrafanaWidgets';
 import { ShareCardModal } from '../../components/ShareCardModal';
 import { ShareCardData } from '../../lib/shareCard';
-import { Lang, t } from '../../lib/i18n';
+import { Lang, pickLang, t } from '../../lib/i18n';
 import { pressableProps, useEscapeKey } from '../../lib/a11y';
 
 interface Props {
@@ -47,6 +47,7 @@ function fmtDur(min: number, lang: Lang): string {
   const h = Math.floor(min / 60);
   const m = min % 60;
   if (lang === 'zh') return h > 0 ? `${h}小时 ${m}分` : `${m}分`;
+  if (lang === 'es') return h > 0 ? `${h} h ${m} min` : `${m} min`;
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
@@ -180,18 +181,18 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
     if (!aliveRef.current || carEpochRef.current !== reqEpoch) return;
     const w = weatherMap[j.id];
     const data: ShareCardData = {
-      eyebrow: lang === 'zh' ? '多段旅程战报' : 'Journey Recap',
+      eyebrow: pickLang(lang, '多段旅程战报', 'Journey Recap', 'Resumen del viaje'),
       title: j.title,
       subtitle: `${j.start_address || '—'} → ${j.end_address || '—'}`,
-      badge: w?.temp_c != null ? fmtTemp(w.temp_c, uTemp) : `${j.drive_count} ${lang === 'zh' ? '段' : 'legs'}`,
+      badge: w?.temp_c != null ? fmtTemp(w.temp_c, uTemp) : `${j.drive_count} ${pickLang(lang, '段', 'legs', 'etapas')}`,
       routeSegments: route?.segments,
       stats: [
-        { label: lang === 'zh' ? '总里程' : 'Distance', value: `${j.distance.toFixed(1)} ${uLen}`, accent: true },
-        { label: lang === 'zh' ? '总时长' : 'Duration', value: fmtDur(j.duration_min, lang) },
-        { label: lang === 'zh' ? '耗电量' : 'Consumed', value: `${j.consumption_kwh.toFixed(1)} kWh` },
-        { label: lang === 'zh' ? '平均能耗' : 'Efficiency', value: `${j.efficiency_wh_per_dist.toFixed(0)} Wh/${uLen}` },
-        { label: lang === 'zh' ? '途中充电' : 'Charging', value: `${j.charge_count}× · ${j.charge_energy_kwh.toFixed(1)} kWh` },
-        { label: lang === 'zh' ? '行程段数' : 'Legs', value: String(j.drive_count) },
+        { label: pickLang(lang, '总里程', 'Distance', 'Distancia'), value: `${j.distance.toFixed(1)} ${uLen}`, accent: true },
+        { label: pickLang(lang, '总时长', 'Duration', 'Duración'), value: fmtDur(j.duration_min, lang) },
+        { label: pickLang(lang, '耗电量', 'Consumed', 'Consumido'), value: `${j.consumption_kwh.toFixed(1)} kWh` },
+        { label: pickLang(lang, '平均能耗', 'Efficiency', 'Eficiencia'), value: `${j.efficiency_wh_per_dist.toFixed(0)} Wh/${uLen}` },
+        { label: pickLang(lang, '途中充电', 'Charging', 'Cargas'), value: `${j.charge_count}× · ${j.charge_energy_kwh.toFixed(1)} kWh` },
+        { label: pickLang(lang, '行程段数', 'Legs', 'Etapas'), value: String(j.drive_count) },
       ],
       footerLeft: `TeslaMate-RS · ${carName}`,
       footerRight: fmtLocalIso(j.start_date, true),
@@ -257,7 +258,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
   if (!prefs.journeys_enabled) {
     return (
       <div class="notification is-info is-light is-size-7">
-        {lang === 'zh' ? '多段旅程功能已在设置中关闭。' : 'Journeys module is disabled in Settings.'}
+        {pickLang(lang, '多段旅程功能已在设置中关闭。', 'Journeys module is disabled in Settings.', 'El módulo de viajes está desactivado en Ajustes.')}
       </div>
     );
   }
@@ -279,9 +280,12 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
           <div>
             <h2 class="title is-5 mb-0">{t(lang, 'jrn.title')}</h2>
             <p class="is-size-7 has-text-grey">
-              {lang === 'zh'
-                ? '将多段连贯出行合并为一次完整旅程，聚合里程、耗时、途中充电与路线预览。'
-                : 'Combine multi-leg drives into single journeys with combined stats, charging, and route preview.'}
+              {pickLang(
+                lang,
+                '将多段连贯出行合并为一次完整旅程，聚合里程、耗时、途中充电与路线预览。',
+                'Combine multi-leg drives into single journeys with combined stats, charging, and route preview.',
+                'Combina varios trayectos en un único viaje con estadísticas, cargas y vista previa de ruta.'
+              )}
             </p>
           </div>
           <button type="button" class="button is-small is-link" onClick={openCreateModal}>
@@ -315,7 +319,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                         <div class="is-flex is-align-items-center" style={{ gap: '0.5rem', flexWrap: 'wrap' }}>
                           <strong class="is-size-6">{j.title}</strong>
                           <span class="tag is-light is-tabular">
-                            {j.drive_count} {lang === 'zh' ? '段' : 'legs'}
+                            {j.drive_count} {pickLang(lang, '段', 'legs', 'etapas')}
                           </span>
                           {weather?.temp_c != null && (
                             <span class="tm-weather-pill is-tabular">
@@ -354,9 +358,12 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                           class="button is-small is-danger is-light"
                           onClick={async () => {
                             const confirmMsg =
-                              lang === 'zh'
-                                ? `确定删除旅程「${j.title}」吗？（不会删除原始行程记录）`
-                                : `Delete journey "${j.title}"? (Underlying drives will not be deleted.)`;
+                              pickLang(
+                              lang,
+                              `确定删除旅程「${j.title}」吗？（不会删除原始行程记录）`,
+                              `Delete journey "${j.title}"? (Underlying drives will not be deleted.)`,
+                              `¿Eliminar el viaje «${j.title}»? (Los trayectos originales no se eliminarán).`
+                            );
                             if (typeof window !== 'undefined' && !window.confirm(confirmMsg)) return;
                             setBusy(true);
                             try {
@@ -420,7 +427,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
             <div class="is-flex is-flex-wrap-wrap is-justify-content-space-between is-align-items-center mb-3" style={{ gap: '0.5rem' }}>
               <h3 class="title is-6 mb-0">{t(lang, 'jrn.suggestions')}</h3>
               <div class="is-flex is-align-items-center" style={{ gap: '0.4rem' }}>
-                <span class="is-size-7 has-text-grey">{lang === 'zh' ? '间隔上限' : 'Max gap'}:</span>
+                <span class="is-size-7 has-text-grey">{pickLang(lang, '间隔上限', 'Max gap', 'Separación máxima')}:</span>
                 <div class="select is-small">
                   <select value={gapHours} onChange={(e) => setGapHours(Number((e.target as HTMLSelectElement).value))}>
                     {[3, 6, 12, 24].map((h) => (
@@ -439,7 +446,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                     <div class="tm-activity-main">
                       <span class="tm-activity-route">{s.suggested_title}</span>
                       <span class="tm-activity-meta is-tabular">
-                        {s.drive_ids.length} {lang === 'zh' ? '段' : 'legs'} · {fmtLen(s.distance_km, uLen, 1)} · {fmtDur(s.duration_min, lang)}
+                        {s.drive_ids.length} {pickLang(lang, '段', 'legs', 'etapas')} · {fmtLen(s.distance_km, uLen, 1)} · {fmtDur(s.duration_min, lang)}
                       </span>
                     </div>
                     <button
@@ -468,7 +475,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
             </header>
             <section class="modal-card-body">
               <div class="field">
-                <label class="label is-small">{lang === 'zh' ? '标题' : 'Title'}</label>
+                <label class="label is-small">{pickLang(lang, '标题', 'Title', 'Título')}</label>
                 <input
                   type="text"
                   class="input is-small"
@@ -477,7 +484,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
                 />
               </div>
               <div class="field">
-                <label class="label is-small">{lang === 'zh' ? '备注' : 'Notes'}</label>
+                <label class="label is-small">{pickLang(lang, '备注', 'Notes', 'Notas')}</label>
                 <textarea
                   class="textarea is-small"
                   rows={3}
@@ -527,17 +534,17 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
             </header>
             <section class="modal-card-body">
               <div class="field">
-                <label class="label is-small">{lang === 'zh' ? '旅程标题' : 'Title'}</label>
+                <label class="label is-small">{pickLang(lang, '旅程标题', 'Title', 'Título del viaje')}</label>
                 <input
                   type="text"
                   class="input is-small"
-                  placeholder={lang === 'zh' ? '例如：周末自驾厦门' : 'e.g. Weekend Road Trip'}
+                  placeholder={pickLang(lang, '例如：周末自驾厦门', 'e.g. Weekend Road Trip', 'p. ej., escapada de fin de semana')}
                   value={newTitle}
                   onInput={(e) => setNewTitle((e.target as HTMLInputElement).value)}
                 />
               </div>
               <div class="field">
-                <label class="label is-small">{lang === 'zh' ? '备注（可选）' : 'Notes (optional)'}</label>
+                <label class="label is-small">{pickLang(lang, '备注（可选）', 'Notes (optional)', 'Notas (opcional)')}</label>
                 <input
                   type="text"
                   class="input is-small"
@@ -547,7 +554,7 @@ export function JourneysView({ carId, carName, settings, prefs, lang, embedded =
               </div>
               <div class="field">
                 <label class="label is-small">
-                  {lang === 'zh' ? `选择行程 (${pickedIds.length})` : `Select drives (${pickedIds.length})`}
+                  {pickLang(lang, `选择行程 (${pickedIds.length})`, `Select drives (${pickedIds.length})`, `Seleccionar trayectos (${pickedIds.length})`)}
                 </label>
                 <div style={{ maxHeight: '240px', overflowY: 'auto', border: '1px solid var(--tm-border)', borderRadius: '8px', padding: '0.4rem' }}>
                   {recentDrives.map((d) => {

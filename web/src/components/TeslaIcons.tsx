@@ -1,5 +1,5 @@
 import { CarInfo, fmtPress } from '../lib/api';
-import type { Lang } from '../lib/i18n';
+import { pickLang, type Lang } from '../lib/i18n';
 import carYJuniperWhite from '../assets/cars/y-juniper-white.webp';
 import carYJuniperGrey from '../assets/cars/y-juniper-grey.webp';
 import carYLegacyGrey from '../assets/cars/y-legacy-grey.webp';
@@ -307,10 +307,10 @@ export function TpmsChassisWidget({
   const cRl = pressureHealth(rl);
   const cRr = pressureHealth(rr);
 
-  const lFl = lang === 'zh' ? '左前' : 'FL';
-  const lFr = lang === 'zh' ? '右前' : 'FR';
-  const lRl = lang === 'zh' ? '左后' : 'RL';
-  const lRr = lang === 'zh' ? '右后' : 'RR';
+  const lFl = pickLang(lang, '左前', 'FL', 'DI');
+  const lFr = pickLang(lang, '右前', 'FR', 'DD');
+  const lRl = pickLang(lang, '左后', 'RL', 'TI');
+  const lRr = pickLang(lang, '右后', 'RR', 'TD');
 
   return (
     <div class={`tm-tpms-widget ${compact ? 'is-compact' : ''}`}>
