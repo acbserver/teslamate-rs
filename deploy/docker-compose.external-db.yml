@@ -37,7 +37,7 @@ services:
       TZ: ${TZ:-UTC}
       PORT: ${PORT:-4000}
       AUTH_USERNAME: ${AUTH_USERNAME:-admin}
-      AUTH_PASSWORD: ${AUTH_PASSWORD:-}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:?Set AUTH_PASSWORD in .env}
     volumes:
       - ../backups:/backups
       - ../import:/import

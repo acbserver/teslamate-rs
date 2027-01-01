@@ -198,7 +198,7 @@
 
 ### 4. GPX/CSV 导出、健康探针与 Basic Auth 访问保护
 - **数据导出**：支持单次行程 **GPX 1.1** 轨迹导出（含海拔 `<ele>`、UTC 时间、速度/功率/SOC 扩展字段），以及行程与充电记录 UTF-8 BOM **CSV 导出**（Excel 打开不乱码）。
-- **运维与安全**：提供 `/health` 与检查数据库连通性的 `/health/ready` 探针、看板 `ETag` / `304` 协商缓存、`/api/*` 自动 Gzip 压缩，以及可选 HTTP Basic Auth（`AUTH_USERNAME` / `AUTH_PASSWORD`，健康探针豁免）。
+- **运维与安全**：提供 `/health` 与检查数据库连通性的 `/health/ready` 探针、看板 `ETag` / `304` 协商缓存、`/api/*` 自动 Gzip 压缩，以及 HTTP Basic Auth（`AUTH_USERNAME` / `AUTH_PASSWORD`，健康探针豁免）。监听非回环地址时 `AUTH_PASSWORD` **必填**：应用会拒绝启动（回环绑定与 `HTTP_UNIX_SOCKET` 豁免），Docker Compose 在部署时同样强制要求。
 
 ### 5. 增量加密云备份与历史拼接清理
 所有数据工具集成在 **设置 → 高级 · 数据与云备份**：
@@ -380,7 +380,7 @@ cargo build --release --bin teslamate-rs
 | | `HTTP_UNIX_SOCKET` | *未设置* | 可选本地反代 Unix Domain Socket 监听路径 |
 | | `TRUST_PROXY_HEADERS` | `false` | 信任反代追加的 `X-Forwarded-*` / `X-Real-IP` 头（配置 `HTTP_UNIX_SOCKET` 时自动用于 CSRF 校验，Home Assistant 插件默认开启） |
 | | `AUTH_USERNAME` | `admin` | HTTP Basic Auth 用户名（配置了 `AUTH_PASSWORD` 后生效） |
-| | `AUTH_PASSWORD` | *未设置* | 可选网页访问密码（`/health` 与 `/health/ready` 探针豁免） |
+| | `AUTH_PASSWORD` | *未设置* | 网页访问密码——监听非回环地址时**必填**（`/health` 与 `/health/ready` 探针豁免）；仅在 `HTTP_BIND_ADDR=127.0.0.1` 或 `HTTP_UNIX_SOCKET` 时可留空 |
 | | `TZ` | `UTC` | 运行时区（如 `UTC`、`America/New_York`、`Europe/Berlin`、`Asia/Shanghai`） |
 | **采集与数据** | `IMPORT_DIR` | *未设置* | TeslaFi / CSV 历史导入目录 |
 | | `SRTM_CACHE_DIR` | *未设置* | 本地 `.hgt` 高程缓存目录 |

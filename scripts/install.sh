@@ -60,10 +60,10 @@ Install / Cloud / Reverse Proxy options:
   --with-mqtt              Enable built-in Mosquitto broker (--profile mqtt) & DISABLE_MQTT=false
   --external-db            Use deploy/docker-compose.external-db.yml (no local PostgreSQL)
   --db-host <host>         External PostgreSQL host for --external-db (default: host.docker.internal)
-  --with-auth              Enable HTTP Basic Auth in .env (auto-generates password if omitted)
+  --with-auth              Enable HTTP Basic Auth in .env (default: always on, password auto-generated)
   --auth-user <user>       Basic Auth username (default: admin)
-  --auth-password <pass>   Basic Auth password (implies --with-auth)
-  --no-auth                Skip automatic Basic Auth when using --domain / --cf-token / --quick-tunnel
+  --auth-password <pass>   Basic Auth password (default: auto-generated)
+  --no-auth                Removed: AUTH_PASSWORD is required; use --bind 127.0.0.1 for local-only installs
   --no-start               Download files and generate .env without starting containers
 
 Management actions:
@@ -215,6 +215,14 @@ fi
 
 if [ "$PURGE" -eq 1 ] && [ "$ACTION" != "uninstall" ]; then
   echo "Error: --purge can only be used together with --uninstall." >&2
+  exit 1
+fi
+
+if [ "$NO_AUTH" -eq 1 ]; then
+  echo "Error: --no-auth is no longer supported: AUTH_PASSWORD is required." >&2
+  echo "       The app refuses to listen on a non-loopback address without a password." >&2
+  echo "       For local-only use without a password, bind to loopback instead:" >&2
+  echo "       --bind 127.0.0.1 (or --domain / --cf-token / --quick-tunnel, which already bind to 127.0.0.1)." >&2
   exit 1
 fi
 
@@ -745,23 +753,21 @@ EXT_NEEDS_CONFIG=0
 if [ -f "$ENV_FILE" ]; then
   echo "Existing ${ENV_FILE} found; preserving credentials and configuration."
   cur_auth_user=$(read_env_var "$ENV_FILE" "AUTH_USERNAME")
+  cur_auth=$(read_env_var "$ENV_FILE" "AUTH_PASSWORD")
   if [ "$AUTH_PASS_EXPLICIT" -eq 1 ]; then
     if [ "$AUTH_USER_SET" -eq 1 ] || [ -z "$cur_auth_user" ]; then
       upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
     fi
     upsert_env_var "$ENV_FILE" "AUTH_PASSWORD" "$AUTH_PASS"
-  elif [ "$ACTION" != "upgrade" ] && { [ "$PUBLIC_INGRESS" -eq 1 ] || [ "$WITH_AUTH" -eq 1 ]; } && [ "$NO_AUTH" -eq 0 ]; then
-    cur_auth=$(read_env_var "$ENV_FILE" "AUTH_PASSWORD")
-    if [ -z "$cur_auth" ]; then
-      AUTH_PASS=$(gen_secret)
-      AUTH_GENERATED="$AUTH_PASS"
-      if [ "$AUTH_USER_SET" -eq 1 ] || [ -z "$cur_auth_user" ]; then
-        upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
-      fi
-      upsert_env_var "$ENV_FILE" "AUTH_PASSWORD" "$AUTH_PASS"
-    elif [ "$AUTH_USER_SET" -eq 1 ]; then
+  elif [ -z "$cur_auth" ]; then
+    # AUTH_PASSWORD is now required for non-loopback deployments: backfill a
+    # generated password into existing installs (including --upgrade).
+    AUTH_PASS=$(gen_secret)
+    AUTH_GENERATED="$AUTH_PASS"
+    if [ "$AUTH_USER_SET" -eq 1 ] || [ -z "$cur_auth_user" ]; then
       upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
     fi
+    upsert_env_var "$ENV_FILE" "AUTH_PASSWORD" "$AUTH_PASS"
   elif [ "$AUTH_USER_SET" -eq 1 ]; then
     upsert_env_var "$ENV_FILE" "AUTH_USERNAME" "$AUTH_USER"
   fi
@@ -773,7 +779,7 @@ else
     DISABLE_MQTT_VAL="true"
   fi
 
-  if { [ "$WITH_AUTH" -eq 1 ] || [ "$PUBLIC_INGRESS" -eq 1 ]; } && [ "$NO_AUTH" -eq 0 ] && [ -z "$AUTH_PASS" ]; then
+  if [ -z "$AUTH_PASS" ]; then
     AUTH_PASS=$(gen_secret)
     AUTH_GENERATED="$AUTH_PASS"
   fi

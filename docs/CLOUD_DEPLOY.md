@@ -111,4 +111,4 @@ Inspect https://github.com/elvin-li/teslamate-rs and deploy TeslaMate-RS on this
   ```
 - **Optional automatic app updates (`--with-watchtower`)**: [`deploy/docker-compose.watchtower.yml`](../deploy/docker-compose.watchtower.yml) runs `nickfedor/watchtower:latest` daily at `04:30` with `--label-enable`. Only `teslamate-rs` carries `com.centurylinklabs.watchtower.enable=true` — **PostgreSQL (`database`) is never auto-upgraded**.
 - **24/7 Mac mini host tip**: In **System Settings → Energy**, disable automatic sleep and enable **Start up automatically after a power failure**.
-- **Cloud firewall & off-site `.env` safety**: Use SSH key authentication (`PasswordAuthentication no`), keep `AUTH_PASSWORD` enabled (or Cloudflare Access / Tailscale), and back up `ENCRYPTION_KEY` in a password manager off-server.
+- **Cloud firewall & off-site `.env` safety**: Use SSH key authentication (`PasswordAuthentication no`), keep `AUTH_PASSWORD` set (required for the default `0.0.0.0` bind — `docker-compose.yml` refuses to start without it; Cloudflare Access / Tailscale can add a second layer), and back up `ENCRYPTION_KEY` in a password manager off-server.

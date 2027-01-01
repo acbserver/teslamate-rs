@@ -316,6 +316,31 @@ impl AppConfig {
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty())
     }
+
+    /// Startup guard: refuse to listen on a non-loopback TCP address without a
+    /// non-empty `AUTH_PASSWORD`. Loopback binds (`127.0.0.0/8`, `::1`) and Unix
+    /// domain sockets are exempt (local dev, reverse proxy, socket activation).
+    /// Mirrors the `${AUTH_PASSWORD:?...}` requirement in the bundled Docker
+    /// Compose files.
+    pub fn validate_http_auth(&self) -> Result<(), String> {
+        if self.http_unix_socket().is_some() {
+            return Ok(());
+        }
+        let addr = self.http_socket_addr()?;
+        if addr.ip().is_loopback() {
+            return Ok(());
+        }
+        if self
+            .auth_password
+            .as_deref()
+            .is_some_and(|pass| !pass.trim().is_empty())
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "AUTH_PASSWORD is required when listening on {addr} (non-loopback); set a non-empty AUTH_PASSWORD, or bind to 127.0.0.1 / use HTTP_UNIX_SOCKET for local-only use"
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +454,72 @@ mod tests {
             sock_cfg.http_unix_socket(),
             Some(std::path::Path::new("/tmp/test.sock"))
         );
+    }
+
+    #[test]
+    fn validate_http_auth_requires_password_off_loopback() {
+        // Default bind is 0.0.0.0 -> password required when unset
+        let public_no_pass =
+            AppConfig::try_parse_from(["teslamate-rs"]).unwrap().normalized();
+        let err = public_no_pass.validate_http_auth().unwrap_err();
+        assert!(err.contains("AUTH_PASSWORD"), "{err}");
+
+        // Explicit non-loopback binds without a password
+        let v4 =
+            AppConfig::try_parse_from(["teslamate-rs", "--http-binding-address", "0.0.0.0"])
+                .unwrap()
+                .normalized();
+        assert!(v4.validate_http_auth().is_err());
+        let v6 =
+            AppConfig::try_parse_from(["teslamate-rs", "--http-binding-address", "::"])
+                .unwrap()
+                .normalized();
+        assert!(v6.validate_http_auth().is_err());
+
+        // Whitespace-only password counts as empty
+        let ws =
+            AppConfig::try_parse_from(["teslamate-rs", "--auth-password", "   "])
+                .unwrap()
+                .normalized();
+        assert!(ws.validate_http_auth().is_err());
+
+        // Non-loopback with a password -> ok
+        let public_pass = AppConfig::try_parse_from([
+            "teslamate-rs",
+            "--http-binding-address",
+            "0.0.0.0",
+            "--auth-password",
+            "s3cret",
+        ])
+        .unwrap()
+        .normalized();
+        assert!(public_pass.validate_http_auth().is_ok());
+
+        // Loopback binds -> ok without a password
+        for bind in ["127.0.0.1", "127.8.3.1", "::1"] {
+            let cfg =
+                AppConfig::try_parse_from(["teslamate-rs", "--http-binding-address", bind])
+                    .unwrap()
+                    .normalized();
+            assert!(cfg.validate_http_auth().is_ok(), "{bind}");
+        }
+
+        // Unix socket -> ok without a password even if the TCP bind is public
+        let sock = AppConfig::try_parse_from([
+            "teslamate-rs",
+            "--http-binding-address",
+            "0.0.0.0",
+            "--http-unix-socket",
+            "/tmp/tm.sock",
+        ])
+        .unwrap()
+        .normalized();
+        assert!(sock.validate_http_auth().is_ok());
+
+        // Invalid bind address propagates the parse error
+        let bad =
+            AppConfig::try_parse_from(["teslamate-rs", "--http-binding-address", "nope"]).unwrap();
+        assert!(bad.validate_http_auth().is_err());
     }
 
     #[test]

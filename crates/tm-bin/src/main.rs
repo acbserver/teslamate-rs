@@ -57,6 +57,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = AppConfig::parse().normalized();
+    // Fail fast before the runtime or database is touched: a non-loopback TCP
+    // bind without AUTH_PASSWORD would expose an unauthenticated UI.
+    cfg.validate_http_auth().map_err(std::io::Error::other)?;
 
     // Explicit ultra-lean 2-worker Tokio runtime (avoids 8~16 OS thread stack & per-thread malloc arena bloat)
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -479,12 +482,6 @@ async fn async_main(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         let addr = cfg.http_socket_addr().map_err(std::io::Error::other)?;
-        if cfg.auth_password.as_deref().unwrap_or("").is_empty() && !addr.ip().is_loopback() {
-            warn!(
-                %addr,
-                "HTTP Basic Auth is disabled while listening on a non-loopback address; set AUTH_PASSWORD or keep behind a VPN/reverse proxy"
-            );
-        }
         let listener = tokio::net::TcpListener::bind(addr).await?;
         info!(
             %addr,

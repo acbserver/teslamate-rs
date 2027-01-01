@@ -111,4 +111,4 @@ curl -fsSL https://raw.githubusercontent.com/elvin-li/teslamate-rs/main/scripts/
   ```
 - **可选应用自动更新（`--with-watchtower`）**：[`deploy/docker-compose.watchtower.yml`](../deploy/docker-compose.watchtower.yml) 使用积极维护的 `nickfedor/watchtower:latest` 每天 `04:30` 检查更新。因配置了 `--label-enable` 且仅 `teslamate-rs` 带有该标签，**绝对不会静默升级 PostgreSQL（`database`）**。
 - **Mac mini 长期运行提示**：在「系统设置 → 节能」中关闭自动休眠，并开启「断电后自动启动」。
-- **安全检查**：建议 VPS 使用 SSH 密钥登录、保持 `AUTH_PASSWORD`（或 Cloudflare Access / Tailscale）开启，并把 `.env` 中的 `ENCRYPTION_KEY` 异地保存至密码管理器。
+- **安全检查**：建议 VPS 使用 SSH 密钥登录、保持 `AUTH_PASSWORD` 开启（默认 `0.0.0.0` 绑定下必填，`docker-compose.yml` 无密码会拒绝启动；Cloudflare Access / Tailscale 可作为第二层防护），并把 `.env` 中的 `ENCRYPTION_KEY` 异地保存至密码管理器。
