@@ -6,7 +6,7 @@
 
 **基于原生 PostgreSQL 的极限效率单二进制 [TeslaMate](https://github.com/teslamate-org/teslamate) Rust 重构版** —— 彻底淘汰 Elixir BEAM 虚拟机、Phoenix LiveView 与外部 Grafana 容器（空闲仅 **`4.1 MB` 内存**、单二进制 **`~7.8–10 MB`**），同时保持与官方库结构（`public.schema_migrations`）及加密令牌（`private.tokens` / `AES.GCM.V1`）的 **100% 双向兼容**。
 
-[English](README.md) | **简体中文**
+[English](README.md) | **简体中文** | [Español](README.es.md)
 
 [核心优势](#核心优势) · [为什么这么快](#为什么这么快) · [界面与主题](#界面展示与主题矩阵) · [功能特性](#核心功能一览) · [30秒无损迁移](#30-秒无损平滑迁移随时回滚) · [安装部署](#部署方式选择) · [接口与环境变量](#常用-http-api-接口) · [常见问题](#常见问题) · [安全自证](#安全自证与零信任核验) · [架构原理](#架构原理与-workspace-模块)
 

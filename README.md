@@ -6,7 +6,7 @@
 
 **Ultra-lean single-binary Rust drop-in replacement for [TeslaMate](https://github.com/teslamate-org/teslamate)** — eliminates the Elixir BEAM VM, Phoenix LiveView, and external Grafana container (**`4.1 MB` idle RAM**, **`~7.8–10 MB` binary**) while staying **100% bidirectionally compatible** with the official PostgreSQL schema (`public.schema_migrations`) and encrypted `private.tokens` (`AES.GCM.V1`).
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [简体中文](README.zh-CN.md) | [Español](README.es.md)
 
 [Why TeslaMate-RS](#why-teslamate-rs) · [Performance](#why-its-so-fast) · [Screenshots](#screenshots--theme-gallery) · [Features](#key-features) · [30s Migration](#30-second-lossless-migration-instant-rollback) · [Install](#deployment-options) · [API & Env](#key-http-api-endpoints) · [FAQ](#faq) · [Security](#security--zero-trust-verification) · [Architecture](#architecture--working-principle)
 
