@@ -1913,6 +1913,20 @@ const GRAFANA_LABELS_ZH: Record<string, string> = {
   driving: '行驶中',
   offline: '离线',
   updating: '系统更新中',
+  // Dashboard variable labels, data-link titles and table headers.
+  Car: '车辆',
+  'temperature unit': '温度单位',
+  'length unit': '长度单位',
+  'Show charge details': '查看充电详情',
+  'Review incomplete charges': '查看未完成的充电记录',
+  'Review incomplete drives': '查看未完成的行程记录',
+  Trip: '行程',
+  'Charging stats': '充电统计',
+  'Starting at': '起始时间',
+  'In cold weather, the estimated range loss cannot be estimated correctly and is therefore hidden.':
+    '在寒冷天气下，预估续航损失无法准确计算，因此会被隐藏。',
+  'Show every day in ${__data.fields.City}': '查看${__data.fields.City}中每一天的到访记录',
+  '${__data.fields[version]} release notes': '${__data.fields[version]} 版本发布说明',
 };
 
 const GRAFANA_LABELS_ES: Record<string, string> = {
@@ -2302,6 +2316,20 @@ const GRAFANA_LABELS_ES: Record<string, string> = {
   driving: 'conduciendo',
   offline: 'sin conexión',
   updating: 'actualizando',
+  // Dashboard variable labels, data-link titles and table headers.
+  Car: 'Coche',
+  'temperature unit': 'Unidad de temperatura',
+  'length unit': 'Unidad de longitud',
+  'Show charge details': 'Ver detalles de la carga',
+  'Review incomplete charges': 'Revisar cargas incompletas',
+  'Review incomplete drives': 'Revisar trayectos incompletos',
+  Trip: 'Viaje',
+  'Charging stats': 'Estadísticas de carga',
+  'Starting at': 'A partir de',
+  'In cold weather, the estimated range loss cannot be estimated correctly and is therefore hidden.':
+    'Con frío, la pérdida de autonomía estimada no puede calcularse correctamente y por eso se oculta.',
+  'Show every day in ${__data.fields.City}': 'Ver todos los días en ${__data.fields.City}',
+  '${__data.fields[version]} release notes': '${__data.fields[version]} notas de la versión',
 };
 
 export function translateGrafanaLabel(lang: Lang, raw: string): string {
@@ -2648,6 +2676,16 @@ const DESC_PHRASES_ZH: [RegExp, string][] = [
   [/^Days in the selected city for the car/is, '列出曾到访所选城市的每一天，点击日期可跳转查看当天行程明细。'],
   [/Based on the actual consumption divided by.*$/is, '按实际耗电量与净电池能量变化计算行驶能效。'],
   [/The battery capacity is estimated based on.*$/is, '电池可用容量根据单次较长充电过程充入电量与续航变化动态估算。'],
+  [/^Latest reading, regardless of the selected time range\./is, '最新一次读数，不受所选时间范围限制。'],
+  [/^Pressure at the start of drives after 3\+ hours parked/is, '行程开始时的胎压（停车 3 小时后），按车外温度 20 °C（68 °F）归一化，以消除季节与行驶发热的影响。'],
+  [/^Difference between tires\./is, '各轮胎之间的差值。差值持续增大通常意味着缓慢漏气。'],
+  [/^Data used to calculate Moving Average \/ Percentiles is unevenly sampled/is, '用于计算移动平均和百分位的数据在 TeslaMate 中采样不均匀。为避免偏向采样较频繁的值，数据会按区间分桶；无采样的区间沿用最后一次观测值。分桶不做时间加权，仅为简单平均；桶宽越大，精度损失越多。'],
+  [/^Type a text contained in Location/is, '输入地点中包含的文本'],
+  [/^Comma separated list of locations to exclude/is, '用逗号分隔的要排除的地点列表，例如：home、work'],
+  [/^Type a text contained in Start or Destination Location/is, '输入起点或目的地位置中包含的文本'],
+  [/^Select how Efficiency ratings should be calculated/is, '选择能效评分的计算方式。\n\n「by distance」（按距离）：仅根据行驶距离与途中损失的续航做简单对比。\n\n「slope-adjusted」（坡度修正）：考虑行程的爬坡/下坡并相应调整能耗；动能回收效率按 85% 计，车辆重量按 2100 kg 计。'],
+  [/^When enabled "Ø Consumption \(gross\)" will be calculated via Positions/is, '启用后，「平均能耗（毛值）」将通过位置数据计算，而不是充电过程和行程数据。\n\n结果更精确（短时间段尤其明显），但在性能较弱的设备上会比较慢。'],
+  [/^A high level overview of your car/is, '车辆的整体概览'],
 ];
 
 const DESC_PHRASES_ES: [RegExp, string][] = [
@@ -2683,6 +2721,16 @@ const DESC_PHRASES_ES: [RegExp, string][] = [
   [/^Days in the selected city for the car/is, 'Muestra cada día en que el vehículo estuvo en la ciudad seleccionada; haz clic en una fecha para ver los trayectos de ese día.'],
   [/Based on the actual consumption divided by.*$/is, 'Eficiencia de conducción calculada a partir del consumo real dividido por el cambio neto de energía de la batería.'],
   [/The battery capacity is estimated based on.*$/is, 'La capacidad útil de la batería se estima dinámicamente a partir de la energía añadida y el cambio de autonomía en cargas largas.'],
+  [/^Latest reading, regardless of the selected time range\./is, 'Última lectura, independientemente del intervalo de tiempo seleccionado.'],
+  [/^Pressure at the start of drives after 3\+ hours parked/is, 'Presión al inicio de los trayectos tras 3+ horas aparcado, normalizada a una temperatura exterior de 20 °C (68 °F); elimina las variaciones estacionales y por calor de rodadura.'],
+  [/^Difference between tires\./is, 'Diferencia entre neumáticos. Una diferencia que crece de forma constante suele indicar una pérdida lenta de presión.'],
+  [/^Data used to calculate Moving Average \/ Percentiles is unevenly sampled/is, 'Los datos para medias móviles y percentiles se muestrean de forma desigual en TeslaMate. Para evitar sesgos hacia los valores muestreados con más frecuencia, los datos se agrupan en intervalos; en los intervalos sin muestras se arrastra el último valor observado. La agrupación no pondera por tiempo: es una media simple. Cuanto mayor es la anchura del intervalo, mayor es la pérdida de precisión.'],
+  [/^Type a text contained in Location/is, 'Escribe un texto contenido en la ubicación'],
+  [/^Comma separated list of locations to exclude/is, 'Lista de ubicaciones a excluir, separadas por comas. Ej.: casa, trabajo'],
+  [/^Type a text contained in Start or Destination Location/is, 'Escribe un texto contenido en la ubicación de inicio o de destino'],
+  [/^Select how Efficiency ratings should be calculated/is, 'Elige cómo deben calcularse las valoraciones de eficiencia.\n\n«by distance» (por distancia): comparación simple basada en la distancia recorrida y la autonomía perdida mientras se conduce.\n\n«slope-adjusted» (ajustada por pendiente): tiene en cuenta las subidas y bajadas del trayecto y ajusta el consumo en consecuencia; la eficiencia en frenado regenerativo se fija en el 85 % y se asume un peso del vehículo de 2100 kg.'],
+  [/^When enabled "Ø Consumption \(gross\)" will be calculated via Positions/is, 'Si se activa, «Consumo medio (bruto)» se calculará a partir de las posiciones en lugar de de los procesos de carga y los trayectos.\n\nEs más preciso (sobre todo en periodos cortos), pero puede ir lento en hardware modesto.'],
+  [/^A high level overview of your car/is, 'Una vista general de tu vehículo'],
 ];
 
 export function translatePanelDescription(lang: Lang, raw: string): string {

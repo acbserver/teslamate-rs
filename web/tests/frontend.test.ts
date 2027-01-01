@@ -46,7 +46,7 @@ import {
   safeSetItem,
 } from '../src/lib/storage';
 import { fmtLen, fmtPress, fmtTemp, type ColumnarDataFrame } from '../src/lib/api';
-import { getUiDictionaries } from '../src/lib/i18n';
+import { getUiDictionaries, translateGrafanaLabel, translatePanelDescription } from '../src/lib/i18n';
 import {
   CHUNK_RELOAD_COOLDOWN_MS,
   canTriggerChunkReload,
@@ -764,4 +764,60 @@ test('lazyChunk unifies dynamic import caching, stale-deployment skew detection,
   assert.equal(r1, r2);
   assert.equal(calls, 3);
   assert.deepEqual(loader.getCached(), { view: 'GeofencesView' });
+});
+
+test('dashboard i18n covers variable labels, data-link titles and panel descriptions in es and zh', () => {
+  const labels = [
+    'Car',
+    'temperature unit',
+    'length unit',
+    'Show charge details',
+    'Review incomplete charges',
+    'Review incomplete drives',
+    'Trip',
+    'Charging stats',
+    'Starting at',
+    'In cold weather, the estimated range loss cannot be estimated correctly and is therefore hidden.',
+    'Show every day in ${__data.fields.City}',
+    '${__data.fields[version]} release notes',
+  ];
+  for (const raw of labels) {
+    const es = translateGrafanaLabel('es', raw);
+    const zh = translateGrafanaLabel('zh', raw);
+    assert.notEqual(es, raw, `es label missing: ${raw}`);
+    assert.notEqual(zh, raw, `zh label missing: ${raw}`);
+  }
+
+  const descs = [
+    'Latest reading, regardless of the selected time range.',
+    'Pressure at the start of drives after 3+ hours parked, normalized to 20 °C (68 °F) outside temperature. Removes seasonal and driving-heat swings.',
+    'Difference between tires. A steadily growing gap usually means a slow leak.',
+    'Data used to calculate Moving Average / Percentiles is unevenly sampled in TeslaMate. To avoid biases towards more frequently sampled values, the data is bucketed. For buckets without sampled values, the last observed value is carried forward. Bucketing is not time-weighted but is a simple average. Increasing the bucket width results in a loss of accuracy.',
+    'Type a text contained in Location',
+    'Comma separated list of locations to exclude. Ex: home, work',
+    'Type a text contained in Start or Destination Location',
+    'Select how Efficiency ratings should be calculated.\n\n"by distance" is doing a simple comparison based on distance driven and range lost while driving.\n\n"slope-adjusted" takes ascent / descent of the drive into account and adjusts the energy consumed accordingly. regen breaking efficiency is set to 85% and the vehicle is assumed to have a weight of 2100 kg.',
+    'When enabled "Ø Consumption (gross)" will be calculated via Positions instead of Charging Processes and Drives.\n\nWhile being more accurate (especially for shorter periods) this will be slow on slow hardware!',
+    'A high level overview of your car',
+  ];
+  for (const raw of descs) {
+    const es = translatePanelDescription('es', raw);
+    const zh = translatePanelDescription('zh', raw);
+    assert.notEqual(es, raw, `es description missing: ${raw.slice(0, 50)}`);
+    assert.notEqual(zh, raw, `zh description missing: ${raw.slice(0, 50)}`);
+  }
+
+  // Template-based data-link titles keep their placeholders and translate the words.
+  assert.equal(
+    translateGrafanaLabel('es', 'Show every day in ${__data.fields.City}'),
+    'Ver todos los días en ${__data.fields.City}'
+  );
+  assert.equal(
+    translateGrafanaLabel('es', '${__data.fields[version]} release notes'),
+    '${__data.fields[version]} notas de la versión'
+  );
+  assert.equal(
+    translatePanelDescription('es', 'Latest reading, regardless of the selected time range.'),
+    'Última lectura, independientemente del intervalo de tiempo seleccionado.'
+  );
 });
