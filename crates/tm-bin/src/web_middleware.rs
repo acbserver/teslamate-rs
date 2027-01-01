@@ -336,7 +336,7 @@ pub(crate) async fn optional_basic_auth(
         .config
         .auth_password
         .as_deref()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
     else {
         req.extensions_mut()
             .insert(crate::device_auth::AuthPrincipal::Admin);

@@ -168,7 +168,7 @@ TeslaMate-RS 同时通过 **特斯拉实时流（已完整支持 Text 与 Binary
 <details>
 <summary><strong>如何开启网页密码保护，同时不影响 Docker 与 Uptime Kuma 健康监控？</strong></summary>
 
-在 `.env` 中设置 `AUTH_USERNAME`（默认 `admin`）与强密码 `AUTH_PASSWORD`（或安装时传 `--with-auth`）。开启后所有页面、API 与 WebSocket 均受 HTTP Basic Auth 保护，仅 **4 个健康探针豁免免密访问**：
+在 `.env` 中设置 `AUTH_USERNAME`（默认 `admin`）与强密码 `AUTH_PASSWORD`（安装脚本会自动生成）。监听非回环地址时 `AUTH_PASSWORD` **必填**：应用会拒绝启动，`docker-compose.yml` 同样强制要求；仅本机使用时可设 `HTTP_BIND_ADDR=127.0.0.1`（或 `HTTP_UNIX_SOCKET`）免密。开启后所有页面、API 与 WebSocket 均受 HTTP Basic Auth 保护，仅 **4 个健康探针豁免免密访问**：
 - `/health`、`/health/ready`、`/api/health`、`/api/health/ready`
 
 公网访问前请务必通过 Nginx、Caddy、Traefik、Cloudflare Tunnel 或 Tailscale 启用 HTTPS 加密！关于海外云主机一键自动 HTTPS、Cloudflare 隧道与 `cloud-init` 零接触部署，详见 [云服务器与公网部署指南](CLOUD_DEPLOY.zh-CN.md)。
@@ -350,15 +350,15 @@ sudo -u postgres psql -c "ALTER ROLE teslamate WITH SUPERUSER;"
 <details>
 <summary><strong>忘记网页 Basic Auth 密码 / 特斯拉接口返回 401</strong></summary>
 
-- **重置网页密码**：修改 `.env` 中的 `AUTH_PASSWORD=...`（或留空 `AUTH_PASSWORD=` 关闭认证），然后重启服务生效。
+- **重置网页密码**：修改 `.env` 中的 `AUTH_PASSWORD=...`，然后重启服务生效。留空 `AUTH_PASSWORD=` 仅在绑定 `127.0.0.1`（或使用 `HTTP_UNIX_SOCKET`）时可用；非回环监听无密码会拒绝启动。
 - **特斯拉 API 401 / Token 失效**：前往 **设置 → 账号管理** 查看过期状态，使用 [Tesla Auth](https://github.com/adriankumpf/tesla_auth) 重新生成令牌后粘贴更新即可。
 
 </details>
 
 <details>
-<summary><strong>容器无法启动：提示 "Set ENCRYPTION_KEY in .env" 或 "Set POSTGRES_PASSWORD or DATABASE_PASS in .env"</strong></summary>
+<summary><strong>容器无法启动：提示 "Set ENCRYPTION_KEY in .env"、"Set POSTGRES_PASSWORD or DATABASE_PASS in .env" 或 "Set AUTH_PASSWORD in .env"</strong></summary>
 
-`docker-compose.yml` 与 `deploy/docker-compose.external-db.yml` 均要求在 `.env` 中配置非空密钥。可直接运行 `./scripts/install.sh` 自动生成 `.env`，或复制 `.env.example` 为 `.env` 后手动填入 `ENCRYPTION_KEY` 与 `DATABASE_PASS` / `POSTGRES_PASSWORD`。
+`docker-compose.yml` 与 `deploy/docker-compose.external-db.yml` 均要求在 `.env` 中配置非空密钥。可直接运行 `./scripts/install.sh` 自动生成 `.env`，或复制 `.env.example` 为 `.env` 后手动填入 `ENCRYPTION_KEY`、`DATABASE_PASS` / `POSTGRES_PASSWORD` 与 `AUTH_PASSWORD`（除非容器仅通过 `HTTP_BIND_ADDR=127.0.0.1` 绑定回环）。
 
 </details>
 

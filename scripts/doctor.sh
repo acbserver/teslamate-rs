@@ -117,6 +117,7 @@ ENV_SRTM_CACHE_DIR=""
 ENV_TZ=""
 ENV_PORT=""
 ENV_HTTP_BIND_ADDR=""
+ENV_HTTP_UNIX_SOCKET=""
 ENV_PG_DUMP_BIN=""
 ENV_AUTH_USERNAME=""
 ENV_AUTH_PASSWORD=""
@@ -178,6 +179,7 @@ parse_env_file() {
           TZ) ENV_TZ="$v" ;;
           PORT) ENV_PORT="$v" ;;
           HTTP_BIND_ADDR|HTTP_BINDING_ADDRESS) ENV_HTTP_BIND_ADDR="$v" ;;
+          HTTP_UNIX_SOCKET) ENV_HTTP_UNIX_SOCKET="$v" ;;
           PG_DUMP_BIN) ENV_PG_DUMP_BIN="$v" ;;
           AUTH_USERNAME) ENV_AUTH_USERNAME="$v" ;;
           AUTH_PASSWORD) ENV_AUTH_PASSWORD="$v" ;;
@@ -263,7 +265,20 @@ if [ -n "$ENV_FILE" ] && [ -r "$ENV_FILE" ]; then
 
   case "$ENV_AUTH_PASSWORD" in
     '')
-      info "HTTP Basic Auth disabled (AUTH_PASSWORD empty — recommended to keep behind VPN or set AUTH_PASSWORD before exposing publicly)"
+      # Mirror the app's startup guard: an empty password is only acceptable on
+      # loopback binds or a Unix socket; anything else refuses to start.
+      if [ -n "$ENV_HTTP_UNIX_SOCKET" ]; then
+        info "AUTH_PASSWORD empty; acceptable with HTTP_UNIX_SOCKET (${ENV_HTTP_UNIX_SOCKET})"
+      else
+        case "$ENV_HTTP_BIND_ADDR" in
+          127.*|::1)
+            info "AUTH_PASSWORD empty; acceptable while bound to ${ENV_HTTP_BIND_ADDR} (loopback) — set it before exposing publicly"
+            ;;
+          *)
+            fail "AUTH_PASSWORD is empty in ${ENV_FILE} while bound to '${ENV_HTTP_BIND_ADDR:-0.0.0.0}' — required for non-loopback listeners (set AUTH_PASSWORD, or use HTTP_BIND_ADDR=127.0.0.1 / HTTP_UNIX_SOCKET)"
+            ;;
+        esac
+      fi
       ;;
     replace_with*)
       fail "AUTH_PASSWORD still uses placeholder value in ${ENV_FILE}"

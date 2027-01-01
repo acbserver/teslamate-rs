@@ -283,6 +283,7 @@ if [ "$WITH_SYSTEMD" -eq 1 ]; then
   if [ ! -f "$ENV_FILE" ]; then
     NEW_ENV=1
     ENC_KEY=$(gen_secret)
+    AUTH_PASS_VAL=$(gen_secret)
     TZ_VAL=$(detect_tz)
     cat > "${TMP_DIR}/teslamate.env" <<EOF
 ENCRYPTION_KEY=${ENC_KEY}
@@ -309,10 +310,10 @@ TZ=${TZ_VAL}
 PORT=4000
 
 AUTH_USERNAME=admin
-AUTH_PASSWORD=
+AUTH_PASSWORD=${AUTH_PASS_VAL}
 EOF
     $SUDO install -o teslamate -g teslamate -m 0600 "${TMP_DIR}/teslamate.env" "$ENV_FILE"
-    echo "Created ${ENV_FILE} (mode 600). Replace DATABASE_PASS before starting."
+    echo "Created ${ENV_FILE} (mode 600) with generated ENCRYPTION_KEY and AUTH_PASSWORD. Replace DATABASE_PASS before starting."
   else
     echo "Existing ${ENV_FILE} preserved."
   fi

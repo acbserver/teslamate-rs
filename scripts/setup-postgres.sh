@@ -336,6 +336,7 @@ validate_no_newlines "--encryption-key" "$ENCRYPTION_KEY_ARG"
 if [[ -z "$ENCRYPTION_KEY_ARG" ]]; then
   ENCRYPTION_KEY_ARG="$(gen_secret 32)"
 fi
+AUTH_PASS_VAL="$(gen_secret 24)"
 
 install_postgres() {
   if [[ "$OS_KIND" == "Darwin" ]]; then
@@ -713,9 +714,9 @@ BACKUP_RETENTION_COUNT=14
 TZ=${TZ_VAL}
 PORT=4000
 
-# Optional HTTP Basic Auth (leave AUTH_PASSWORD empty to disable)
+# HTTP Basic Auth (required unless bound to 127.0.0.1 or using HTTP_UNIX_SOCKET)
 AUTH_USERNAME=admin
-AUTH_PASSWORD=
+AUTH_PASSWORD=${AUTH_PASS_VAL}
 ENV
   )
   $NEED_ENV_SUDO install -m 0600 "$TMP_NEW_ENV" "$ENV_FILE"

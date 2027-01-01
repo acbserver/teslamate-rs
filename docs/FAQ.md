@@ -168,7 +168,7 @@ Built-in Leaflet 1.9 uses standard `WGS-84` OpenStreetMap tiles (no API key need
 <details>
 <summary><strong>How do I enable login protection without breaking Docker / Uptime Kuma healthchecks?</strong></summary>
 
-Set `AUTH_USERNAME` (default `admin`) and a strong `AUTH_PASSWORD` in `.env` (or install with `install.sh --with-auth`). All UI routes, APIs, and WebSockets require HTTP Basic Auth when `AUTH_PASSWORD` is non-empty, while **health probes remain exempt**:
+Set `AUTH_USERNAME` (default `admin`) and a strong `AUTH_PASSWORD` in `.env` — the installer generates one automatically (`install.sh`). `AUTH_PASSWORD` is **required whenever the app listens on a non-loopback address**: the app refuses to start without it, and the bundled `docker-compose.yml` enforces it too. For local-only use without a password, set `HTTP_BIND_ADDR=127.0.0.1` (or `HTTP_UNIX_SOCKET`). All UI routes, APIs, and WebSockets require HTTP Basic Auth when `AUTH_PASSWORD` is non-empty, while **health probes remain exempt**:
 - `/health`, `/health/ready`, `/api/health`, `/api/health/ready`
 
 If you expose TeslaMate-RS publicly, **always** terminate TLS/HTTPS in front of it (via Nginx, Caddy, Traefik, Cloudflare Tunnel, or Tailscale). For one-command VPS setup (`--domain`, `--cf-token`, `--quick-tunnel`, `cloud-init`), see the [Cloud & VPS Deployment Guide](CLOUD_DEPLOY.md).
@@ -348,16 +348,16 @@ The Docker image runs hardened (`read_only: true`, `cap_drop: [ALL]`) with host 
 </details>
 
 <details>
-<summary><strong>Container fails to start: "Set ENCRYPTION_KEY in .env" or "Set POSTGRES_PASSWORD or DATABASE_PASS in .env"</strong></summary>
+<summary><strong>Container fails to start: "Set ENCRYPTION_KEY in .env", "Set POSTGRES_PASSWORD or DATABASE_PASS in .env", or "Set AUTH_PASSWORD in .env"</strong></summary>
 
-Both `docker-compose.yml` and `deploy/docker-compose.external-db.yml` require non-empty secrets from `.env`. Either run `./scripts/install.sh` to auto-generate `.env`, or copy `.env.example` to `.env` and fill in `ENCRYPTION_KEY` and `DATABASE_PASS` / `POSTGRES_PASSWORD`.
+Both `docker-compose.yml` and `deploy/docker-compose.external-db.yml` require non-empty secrets from `.env`. Either run `./scripts/install.sh` to auto-generate `.env`, or copy `.env.example` to `.env` and fill in `ENCRYPTION_KEY`, `DATABASE_PASS` / `POSTGRES_PASSWORD`, and `AUTH_PASSWORD` (required unless the container only binds `127.0.0.1` via `HTTP_BIND_ADDR`).
 
 </details>
 
 <details>
 <summary><strong>Resetting a forgotten AUTH_PASSWORD or fixing HTTP 401 errors</strong></summary>
 
-- **Forgot Web UI Basic Auth password**: Update `AUTH_PASSWORD=...` in `.env` (or clear it to `AUTH_PASSWORD=` to disable Basic Auth temporarily) and restart (`docker compose up -d` or `sudo systemctl restart teslamate-rs`).
+- **Forgot Web UI Basic Auth password**: Update `AUTH_PASSWORD=...` in `.env` and restart (`docker compose up -d` or `sudo systemctl restart teslamate-rs`). Clearing it to `AUTH_PASSWORD=` disables Basic Auth only while bound to `127.0.0.1` (or with `HTTP_UNIX_SOCKET`); a non-loopback listener refuses to start without a password.
 - **Tesla API `401 Unauthorized` / expired token**: Open **Settings → Accounts**, check token expiry status, and re-paste a fresh OAuth refresh/access token pair from [Tesla Auth](https://github.com/adriankumpf/tesla_auth).
 
 </details>

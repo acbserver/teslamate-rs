@@ -196,9 +196,9 @@ Alongside the **Classic Blue (`default`)** Light theme and **Sea Salt Mist (`oce
 - **Full WebSocket Streaming & Instant Elevation Backfill**: Decodes both `Text` and `Binary` Tesla Streaming WebSocket JSON frames (`tm-crypto-api`), automatically falls back to local SRTM `.hgt` reads (`8-byte` `read_exact_at` offsets, **0 bytes** heap resident) if streaming is silent (`>60s`), and wakes the terrain backfill worker immediately whenever a drive closes (clearing Grafana cache on completion).
 - **Graceful Shutdown & Crash Continuity**: Adopts open `drives` and `charging_processes` on startup, flushes buffered `positions` cleanly on `SIGINT`/`SIGTERM`, and closes WebSocket clients gracefully.
 
-### 4. GPX/CSV Exports, Health Probes & Optional Basic Auth
+### 4. GPX/CSV Exports, Health Probes & Required Basic Auth
 - **Data Exports**: Single-drive WGS-84 **GPX 1.1** tracks (`<ele>`, `<time>`, `<tm:speed_kmh>`, `<tm:power_kw>`, `<tm:soc>`) plus UTF-8 BOM RFC-4180 **CSV exports** for Drives and Charges directly from toolbar buttons.
-- **Operations & Security**: Dedicated `/health` and DB-checked `/health/ready` readiness probes, `ETag`/`304` dashboard caching, automatic gzip on `/api/*` JSON responses, and optional HTTP Basic Auth (`AUTH_USERNAME` / `AUTH_PASSWORD`, keeping health probes exempt).
+- **Operations & Security**: Dedicated `/health` and DB-checked `/health/ready` readiness probes, `ETag`/`304` dashboard caching, automatic gzip on `/api/*` JSON responses, and HTTP Basic Auth (`AUTH_USERNAME` / `AUTH_PASSWORD`, keeping health probes exempt). `AUTH_PASSWORD` is **required whenever the server listens on a non-loopback address** — the app refuses to start without it (loopback binds and `HTTP_UNIX_SOCKET` are exempt), and the bundled Docker Compose files enforce it at deploy time too.
 
 ### 5. FastCDC Encrypted Cloud Backup & History Merge
 All backup and cleanup tools live under **Settings → Advanced · Data & Cloud Backup**:
@@ -380,7 +380,7 @@ All environment variables are parsed by [`crates/tm-bin/src/config.rs`](crates/t
 | | `HTTP_UNIX_SOCKET` | *unset* | Optional Unix domain socket path for local reverse proxies |
 | | `TRUST_PROXY_HEADERS` | `false` | Trust proxy-appended `X-Forwarded-*` / `X-Real-IP` headers (auto-enabled for CSRF when `HTTP_UNIX_SOCKET` is set, and enabled by default in the Home Assistant Add-on) |
 | | `AUTH_USERNAME` | `admin` | HTTP Basic Auth username (active when `AUTH_PASSWORD` is non-empty) |
-| | `AUTH_PASSWORD` | *unset* | Optional HTTP Basic Auth password (`/health` and `/health/ready` stay exempt) |
+| | `AUTH_PASSWORD` | *unset* | HTTP Basic Auth password — **required for non-loopback binds** (`/health` and `/health/ready` stay exempt); empty only with `HTTP_BIND_ADDR=127.0.0.1` or `HTTP_UNIX_SOCKET` |
 | | `TZ` | `UTC` | Runtime timezone (e.g. `UTC`, `America/New_York`, `Europe/Berlin`, `Asia/Shanghai`) |
 | **Telemetry & Data** | `IMPORT_DIR` | *unset* | TeslaFi / CSV import directory |
 | | `SRTM_CACHE_DIR` | *unset* | Local `.hgt` elevation cache directory |
