@@ -7,6 +7,21 @@ export function normalizeLang(raw?: string | null): Lang {
   return 'en';
 }
 
+/**
+ * Maps the visitor's preferred languages (e.g. `navigator.languages`) to a
+ * supported UI language. Returns `null` when none of the preferred languages
+ * is translated, so callers can fall back to their stored/default choice.
+ */
+export function detectBrowserLang(
+  languages?: Array<string | undefined | null> | null,
+): Lang | null {
+  for (const raw of languages ?? []) {
+    const lang = normalizeLang(raw);
+    if (lang !== 'en') return lang;
+  }
+  return null;
+}
+
 const ZH_UI: Record<string, string> = {
   // Navigation & global chrome
   'nav.dashboards': '仪表盘',

@@ -1,0 +1,107 @@
+<!doctype html>
+<!--
+  TeslaMate-RS — language door (GitHub Pages)
+
+  Detects the visitor's browser language and redirects to the matching
+  README. Enable via: repo Settings -> Pages -> "Deploy from a branch"
+  -> branch `i18n-es` (or `main` once merged there) -> folder `/docs`.
+
+  If the target README does not exist on the configured branch yet, it
+  falls back to the English one.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="robots" content="noindex" />
+<title>TeslaMate-RS — choose your language</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: light-dark(#f6f8fa, #0d1117); color: light-dark(#1f2328, #e6edf3);
+  }
+  main { max-width: 34rem; padding: 2rem; text-align: center; }
+  img { width: 64px; height: 64px; }
+  h1 { font-size: 1.35rem; margin: 0.75rem 0 0.25rem; }
+  p.hint { opacity: 0.75; margin: 0 0 1.25rem; }
+  ul { list-style: none; padding: 0; display: flex; gap: 0.6rem; justify-content: center; flex-wrap: wrap; }
+  a.btn {
+    display: inline-block; padding: 0.55rem 1.1rem; border-radius: 8px; text-decoration: none;
+    border: 1px solid light-dark(#d0d7de, #30363d); background: light-dark(#ffffff, #161b22);
+    color: light-dark(#1f2328, #e6edf3);
+  }
+  a.btn:hover { border-color: light-dark(#0969da, #58a6ff); }
+  a.btn[data-picked="1"] { border-color: #0969da; box-shadow: 0 0 0 2px rgba(9, 105, 218, 0.25); }
+  footer { margin-top: 1.5rem; font-size: 0.8rem; opacity: 0.6; }
+</style>
+</head>
+<body>
+<main>
+  <img src="https://raw.githubusercontent.com/acbserver/teslamate-rs/i18n-es/web/public/favicon.svg" alt="" onerror="this.style.display='none'" />
+  <h1>TeslaMate-RS</h1>
+  <p class="hint" id="hint">Detecting your language…</p>
+  <ul>
+    <li><a class="btn" id="lnk-en" href="https://github.com/acbserver/teslamate-rs/blob/i18n-es/README.md">English</a></li>
+    <li><a class="btn" id="lnk-zh" href="https://github.com/acbserver/teslamate-rs/blob/i18n-es/README.zh-CN.md">简体中文</a></li>
+    <li><a class="btn" id="lnk-es" href="https://github.com/acbserver/teslamate-rs/blob/i18n-es/README.es.md">Español</a></li>
+  </ul>
+  <footer>Opening the README automatically&hellip;</footer>
+</main>
+<script>
+  // Configuration: update BRANCH if the localized READMEs live elsewhere.
+  var OWNER_REPO = "acbserver/teslamate-rs";
+  var BRANCH = "i18n-es";
+
+  var FILES = {
+    en: { file: "README.md", hint: "Your browser language is not translated yet — opening the English README." },
+    zh: { file: "README.zh-CN.md", hint: "Idioma del navegador detectado: chino — abriendo el README en chino." },
+    es: { file: "README.es.md", hint: "Idioma del navegador detectado: español — abriendo el README en español." }
+  };
+
+  function pickLang() {
+    var list = (navigator.languages && navigator.languages.length)
+      ? navigator.languages
+      : [navigator.language || ""];
+    for (var i = 0; i < list.length; i++) {
+      var tag = String(list[i] || "").toLowerCase();
+      if (tag.indexOf("zh") === 0) return "zh";
+      if (tag === "es" || tag.indexOf("es-") === 0 || tag.indexOf("es_") === 0) return "es";
+    }
+    return "en";
+  }
+
+  function rawUrl(file) {
+    return "https://raw.githubusercontent.com/" + OWNER_REPO + "/" + BRANCH + "/" + file;
+  }
+
+  function blobUrl(file) {
+    return "https://github.com/" + OWNER_REPO + "/blob/" + BRANCH + "/" + file;
+  }
+
+  function exists(file) {
+    return fetch(rawUrl(file), { method: "HEAD" })
+      .then(function (r) { return r.ok; })
+      .catch(function () { return true; }); // network error -> optimistic redirect
+  }
+
+  (function () {
+    // Keep the static fallback links in sync with BRANCH.
+    for (var key in FILES) {
+      var el = document.getElementById("lnk-" + key);
+      if (el) el.setAttribute("href", blobUrl(FILES[key].file));
+    }
+    var lang = pickLang();
+    var entry = FILES[lang];
+    var link = document.getElementById("lnk-" + lang);
+    if (link) link.setAttribute("data-picked", "1");
+    document.getElementById("hint").textContent = entry.hint;
+    exists(entry.file).then(function (ok) {
+      var target = ok ? entry.file : FILES.en.file;
+      location.replace(blobUrl(target));
+    });
+  })();
+</script>
+</body>
+</html>
