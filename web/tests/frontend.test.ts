@@ -46,7 +46,7 @@ import {
   safeSetItem,
 } from '../src/lib/storage';
 import { fmtLen, fmtPress, fmtTemp, type ColumnarDataFrame } from '../src/lib/api';
-import { getUiDictionaries, translateGrafanaLabel, translatePanelDescription } from '../src/lib/i18n';
+import { detectBrowserLang, getUiDictionaries, translateGrafanaLabel, translatePanelDescription } from '../src/lib/i18n';
 import {
   CHUNK_RELOAD_COOLDOWN_MS,
   canTriggerChunkReload,
@@ -820,4 +820,20 @@ test('dashboard i18n covers variable labels, data-link titles and panel descript
     translatePanelDescription('es', 'Latest reading, regardless of the selected time range.'),
     'Última lectura, independientemente del intervalo de tiempo seleccionado.'
   );
+});
+
+test('detectBrowserLang maps browser preferences to supported UI languages', () => {
+  // Preferred languages win in order; first translated match is used.
+  assert.equal(detectBrowserLang(['es-ES', 'es', 'en-US']), 'es');
+  assert.equal(detectBrowserLang(['en-US', 'es-419']), 'es');
+  assert.equal(detectBrowserLang(['en', 'zh-CN']), 'zh');
+  assert.equal(detectBrowserLang(['zh-TW']), 'zh');
+  // Untranslated or empty preferences fall through to the caller's default.
+  assert.equal(detectBrowserLang(['en-US', 'de-DE', 'fr-FR']), null);
+  assert.equal(detectBrowserLang(['en']), null);
+  assert.equal(detectBrowserLang([]), null);
+  assert.equal(detectBrowserLang(null), null);
+  assert.equal(detectBrowserLang(undefined), null);
+  // Sparse/odd entries are tolerated.
+  assert.equal(detectBrowserLang([undefined, null, 'es-MX']), 'es');
 });

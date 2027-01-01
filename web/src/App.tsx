@@ -13,7 +13,7 @@ import { initLiveSummaries, patchLiveSummary, useLiveCarSummary } from './lib/li
 import { preloadOsmMap, TmLogoSvg } from './components/GrafanaWidgets';
 import { preloadEChart } from './components/LazyEChart';
 import { NavIcon, NavIconName, TeslaBrandEmblem, TeslaVehicleSvg } from './components/TeslaIcons';
-import { Lang, normalizeLang, t, translateDashboardTitle, translateVehicleState } from './lib/i18n';
+import { Lang, detectBrowserLang, normalizeLang, t, translateDashboardTitle, translateVehicleState } from './lib/i18n';
 import { HomeView } from './views/HomeView';
 
 type DashboardsHostProps = Parameters<typeof import('./views/dashboards/DashboardsHost').DashboardsHost>[0];
@@ -310,7 +310,20 @@ export function App() {
   );
   const [langOverride, setLangOverride] = useState<Lang | null>(() => {
     const saved = safeGetItem('tm-lang');
-    return saved === 'zh' || saved === 'en' || saved === 'es' ? saved : null;
+    if (saved === 'zh' || saved === 'en' || saved === 'es') return saved;
+    // First visit on this browser: follow the browser's language when it is
+    // one of the translated ones; otherwise fall back to the stored setting.
+    // The resolved language is persisted to `tm-lang` below, so this only
+    // ever runs once per browser profile.
+    try {
+      const preferred =
+        navigator.languages && navigator.languages.length
+          ? Array.from(navigator.languages)
+          : [navigator.language];
+      return detectBrowserLang(preferred);
+    } catch {
+      return null;
+    }
   });
 
   const lang: Lang = langOverride ?? normalizeLang(boot?.settings.language);
