@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.16
+
+- **Spanish UI (`web`)**: full es-ES translation of the cockpit — navigation, settings, geofence/TOU tariffs, accounts, monthly report, all 25 built-in dashboards (variable labels, data-link titles, panel descriptions), vehicle illustrations and error messages. The UI language follows the browser on first visit (stored afterwards; manual switch still wins).
+- **AUTH_PASSWORD required for non-loopback binds (`tm-bin`)**: the app refuses to start without `AUTH_PASSWORD` unless it listens on loopback or a Unix socket; bundled Docker Compose files and `scripts/install.sh --with-auth` enforce it at deploy time. Health probes stay exempt.
+- **Spanish README & language door (`docs`)**: `README.es.md` added and linked from every README; `docs/index.html` (GitHub Pages) auto-redirects visitors to the README matching their browser language.
+
 ## 0.9.15
 
 - **Stat Panels: Info Button No Longer Shifts Content (`web`)**: on panels without a title, the description `i` button and partial-data badge float in the top-right corner (`.gf-panel-head.is-floating`) instead of taking a header row, so the values stay vertically centred (e.g. Visited "Countries / Cities").

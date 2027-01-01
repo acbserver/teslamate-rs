@@ -39,11 +39,11 @@
 
 ---
 
-## TeslaMate oficial frente a TeslaMate-RS (`v0.9.15`)
+## TeslaMate oficial frente a TeslaMate-RS (`v0.9.16`)
 
 Verificado contra una base de datos PostgreSQL de producción (`11,27 M+` de filas en `positions`, `4,4 M+` de filas en una ventana de 1 año):
 
-| Dimensión | TeslaMate oficial (Elixir + Grafana) | TeslaMate-RS (`v0.9.15`) |
+| Dimensión | TeslaMate oficial (Elixir + Grafana) | TeslaMate-RS (`v0.9.16`) |
 | --- | --- | --- |
 | **Tiempo de ejecución y binario** | VM BEAM de Elixir + Phoenix + contenedor externo de Grafana | Binario estático de **`~7,8 MB`** en macOS / **`~8,4–10,0 MiB`** en Linux (`rustls`, cero OpenSSL, Tokio de 2 workers con pila de `512 KiB`) |
 | **Stack y tamaño del frontend** | Phoenix LiveView + Grafana independiente (`~300 MB+`) | SPA **Preact 10 + Bulma 1.0 (PurgeCSS) + ECharts 6 + Leaflet 1.9** embebida con Brotli-11 en tiempo de compilación (**`452,9 KiB`**, `463 787 bytes`, ECharts 6 con carga diferida + Leaflet 1.9 fragmentado) |
